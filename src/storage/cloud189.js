@@ -6,9 +6,17 @@ function apiBase(cfg) {
   return String(cfg.apiBase || DEFAULT_API_BASE).trim().replace(/\/+$/, '');
 }
 
+function formatCookie(raw) {
+  const s = String(raw || '').trim().replace(/^["']|["']$/g, '');
+  if (!s) return '';
+  // Allow pasting either full Cookie header or just the COOKIE_LOGIN_USER value
+  if (!s.includes('=')) return `COOKIE_LOGIN_USER=${s}`;
+  return s;
+}
+
 function cloudHeaders(cfg) {
   return {
-    Cookie: String(cfg.cookie || '').trim(),
+    Cookie: formatCookie(cfg.cookie),
     Accept: 'application/json;charset=UTF-8',
     'Sign-Type': '1',
     Referer: 'https://cloud.189.cn/',
@@ -94,15 +102,20 @@ export async function remove({ channel, storageKey, meta }) {
 
 export async function test({ channel }) {
   const cfg = channel.config;
-  if (!cfg.cookie) return { ok: false, message: '请填写天翼云盘 Cookie（在 cloud.189.cn F12 抓包获取）' };
+  const cookie = formatCookie(cfg.cookie);
+  if (!cookie) return { ok: false, message: '请填写天翼云盘 COOKIE_LOGIN_USER 或完整 Cookie' };
+  if (!cookie.includes('COOKIE_LOGIN_USER=')) {
+    return { ok: false, message: 'Cookie 中缺少 COOKIE_LOGIN_USER（该字段为 HttpOnly，请按 F12 → Application → Cookies → https://cloud.189.cn 复制 COOKIE_LOGIN_USER 的值，不要用 document.cookie）' };
+  }
   const folderId = String(cfg.rootFolderId || '-11').trim() || '-11';
   const res = await fetch(
-    `${apiBase(cfg)}/file/listFiles.action?folderId=${encodeURIComponent(folderId)}&pageSize=1&pageNum=1`,
+    `${apiBase(cfg)}/file/listFiles.action?pageSize=1&pageNum=1&mediaType=0&folderId=${encodeURIComponent(folderId)}&iconOption=5&orderBy=lastOpTime&descending=true`,
     { headers: cloudHeaders(cfg) }
   );
   const data = await res.json().catch(() => ({}));
-  if (!res.ok || (data.res_code !== undefined && data.res_code !== 0)) {
-    return { ok: false, message: `天翼云盘连接失败 (${res.status}): ${data.res_message || '请检查 Cookie 是否有效'}` };
+  if (!res.ok || (data.res_code !== undefined && data.res_code !== 0) || data.errorCode) {
+    const detail = data.errorMsg || data.res_message || data.errorCode || '请检查 COOKIE_LOGIN_USER 是否过期';
+    return { ok: false, message: `天翼云盘连接失败 (${res.status}): ${detail}` };
   }
   return { ok: true, message: `电信天翼云盘连接正常 (目录 ${folderId})` };
 }

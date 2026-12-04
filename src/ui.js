@@ -1614,7 +1614,7 @@ function openChannelModal(existing) {
         <label>自定义 API 地址（可选）</label><input id="cfApiBase" value="\${esc(cfg.apiBase || '')}" placeholder="https://panservice.mail.wo.cn/api-file/api/v1">\`;
     }
     if (type === 'cloud189') {
-      return \`<label>天翼云盘 Cookie（在 cloud.189.cn F12 抓包复制完整 Cookie）</label><input id="cfCookie" type="password" placeholder="\${secretHint || 'COOKIE_LOGIN_USER=...'}">
+      return \`<label>天翼云盘 COOKIE_LOGIN_USER（F12 → Application → Cookies → cloud.189.cn 复制值，支持直接贴纯值或完整 Cookie）</label><input id="cfCookie" type="password" placeholder="\${secretHint || '直接粘贴 COOKIE_LOGIN_USER 的值'}">
         <label>根目录 ID（个人云根目录默认 -11）</label><input id="cfRootId" value="\${esc(cfg.rootFolderId || '-11')}">
         <label>自定义 API 地址（可选）</label><input id="cfApiBase" value="\${esc(cfg.apiBase || '')}" placeholder="https://cloud.189.cn/api/open">\`;
     }
