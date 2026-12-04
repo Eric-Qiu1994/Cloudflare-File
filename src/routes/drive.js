@@ -771,12 +771,29 @@ export async function handleApiRoute(request, env, url) {
     // Channels CRUD + Test
     if (path === '/api/admin/channels' && method === 'GET') {
       const { results } = await db.prepare('SELECT * FROM channels ORDER BY is_default DESC, id ASC').all();
+      const { results: usageRows } = await db
+        .prepare('SELECT channel_id, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_size FROM files GROUP BY channel_id')
+        .all();
+      const usageMap = new Map(
+        (usageRows || []).map((u) => [
+          u.channel_id ? Number(u.channel_id) : 0,
+          { file_count: Number(u.cnt || 0), used_bytes: Number(u.total_size || 0) },
+        ])
+      );
       return jsonResponse({
         ok: true,
         supported_types: SUPPORTED_CHANNEL_TYPES,
         channels: (results || []).map((r) => {
           const parsed = parseChannelRow(r);
-          return { ...parsed, config: maskChannelConfig(parsed.type, parsed.config) };
+          const usage = usageMap.get(parsed.id) || { file_count: 0, used_bytes: 0 };
+          const quotaGb = Math.max(0, Number(parsed.config?.quotaGb || 0) || 0);
+          return {
+            ...parsed,
+            config: maskChannelConfig(parsed.type, parsed.config),
+            file_count: usage.file_count,
+            used_bytes: usage.used_bytes,
+            quota_gb: quotaGb,
+          };
         }),
       });
     }

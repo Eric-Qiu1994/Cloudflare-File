@@ -800,5 +800,11 @@ describe('Cloudflare-File Worker', () => {
       env
     );
     assert.equal(editDenied.status, 403);
+
+    // Channel list reports accurate file_count, used_bytes, and quota_gb
+    const chList = await (await worker.fetch(new Request('https://drive.test/api/admin/channels', { headers: auth }), env)).json();
+    const r2Chan = chList.channels.find((c) => c.type === 'r2');
+    assert.equal(r2Chan.file_count, 2);
+    assert.equal(r2Chan.used_bytes, 'UPDATED-KEY-VALUE'.length + '{"a":1}'.length);
   });
 });

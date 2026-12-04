@@ -63,6 +63,10 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .tab-btn{background:#f1f5f9;color:var(--muted);border:0;padding:8px 15px;border-radius:10px;cursor:pointer;font-size:13.5px;font-weight:600;transition:.15s}
   .tab-btn:hover{background:#e2e8f0;color:var(--text)}
   .tab-btn.active{background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff;box-shadow:0 4px 12px rgba(79,70,229,.25)}
+  .bar{height:6px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin-top:5px;max-width:180px}
+  .bar > span{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--primary),var(--primary2))}
+  .bar > span.warn{background:#f59e0b}
+  .bar > span.full{background:var(--danger)}
   .crumbs{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:13px;margin-bottom:12px}
   .crumbs a{color:var(--primary);text-decoration:none;cursor:pointer;font-weight:600}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
@@ -706,21 +710,34 @@ function renderProfile() {
       <h4 style="margin:8px 0 10px">按存储渠道分布</h4>
       <table><thead><tr><th>渠道类型</th><th>文件数</th><th>占用空间</th></tr></thead><tbody>\${chRows}</tbody></table>\`;
   } else if (S.profileTab === 'channels' && isAdmin) {
-    const rows = (S.adminChannels || []).map((c) => \`<tr>
+    const rows = (S.adminChannels || []).map((c) => {
+      const used = Number(c.used_bytes || 0);
+      const filesCnt = Number(c.file_count || 0);
+      const quotaGb = Number(c.quota_gb || 0);
+      let capHtml = \`<div><strong>\${fmtSize(used)}</strong> <span class="muted">/ 不限</span></div><div class="muted" style="font-size:11.5px">\${filesCnt} 个文件</div>\`;
+      if (quotaGb > 0) {
+        const pct = Math.min(100, (used / (quotaGb * 1024 * 1024 * 1024)) * 100);
+        const cls = pct >= 95 ? 'full' : (pct >= 80 ? 'warn' : '');
+        capHtml = \`<div><strong>\${fmtSize(used)}</strong> <span class="muted">/ \${quotaGb} GB (\${pct.toFixed(1)}%)</span></div><div class="bar"><span class="\${cls}" style="width:\${Math.max(pct > 0 ? 2 : 0, pct)}%"></span></div><div class="muted" style="font-size:11.5px">\${filesCnt} 个文件</div>\`;
+      }
+      return \`<tr>
       <td><strong>\${esc(c.name)}</strong> \${c.is_default?'<span class="badge">默认</span>':''}</td>
       <td><span class="\${badgeClass(c.type)}">\${esc(c.type)}</span></td>
+      <td>\${capHtml}</td>
       <td>\${c.enabled ? '✅ 启用' : '⛔ 禁用'}</td>
       <td>
         <div class="row" style="gap:6px">
           <button class="btn btn-sm btn-ghost" onclick="testChan(\${c.id})">测试</button>
+          <button class="btn btn-sm btn-ghost" onclick="editChanQuota(\${c.id}, \${quotaGb})">容量</button>
           \${!c.is_default ? \`<button class="btn btn-sm btn-ghost" onclick="setDefaultChan(\${c.id})">设为默认</button>\` : ''}
           <button class="btn btn-sm btn-ghost" onclick="toggleChan(\${c.id}, \${!c.enabled})">\${c.enabled?'禁用':'启用'}</button>
           <button class="btn btn-sm btn-danger" onclick="delChan(\${c.id})">删除</button>
         </div>
       </td>
-    </tr>\`).join('') || '<tr><td colspan="4" class="muted">暂无存储渠道，请添加</td></tr>';
+    </tr>\`;
+    }).join('') || '<tr><td colspan="5" class="muted">暂无存储渠道，请添加</td></tr>';
     tabContent = \`<div class="row" style="margin-bottom:12px"><h3 style="margin:0">多渠道存储配置</h3><span class="spacer"></span><button class="btn" onclick="openAddChannelModal()">+ 新增存储渠道</button></div>
-      <table><thead><tr><th>名称</th><th>类型</th><th>状态</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table>\`;
+      <table><thead><tr><th>名称</th><th>类型</th><th>已用 / 容量</th><th>状态</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table>\`;
   } else if (S.profileTab === 'users' && isAdmin) {
     const rows = (S.adminUsers || []).map((u) => \`<tr>
       <td><strong>\${esc(u.username)}</strong>\${u.nickname ? ' <span class="muted">(' + esc(u.nickname) + ')</span>' : ''}</td>
@@ -865,13 +882,18 @@ window.openAddChannelModal = () => {
     <label>渠道类型</label>
     <select id="chType"><option value="r2">Cloudflare R2</option><option value="telegram">Telegram Bot</option><option value="s3">S3 兼容存储</option><option value="webdav">WebDAV</option><option value="huggingface">Hugging Face</option></select>
     <div id="chFields">\${fieldsByType.r2}</div>
+    <label>容量上限（GB，留空或填 0 表示不限）</label><input id="chQuota" type="number" min="0" step="0.1" value="10" placeholder="例如 R2 免费版 10，HF 100，0 为不限">
     <label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input id="chDef" type="checkbox" style="width:auto"> 设为默认上传渠道</label>
     <div class="row" style="margin-top:16px;justify-content:flex-end">
       <button class="btn btn-ghost" onclick="closeModal()">取消</button>
       <button class="btn" id="chSave">保存</button>
     </div>
   \`);
-  $('#chType').onchange = (e) => { $('#chFields').innerHTML = fieldsByType[e.target.value]; };
+  const defaultQuotas = { r2: '10', telegram: '0', s3: '0', webdav: '0', huggingface: '100' };
+  $('#chType').onchange = (e) => {
+    $('#chFields').innerHTML = fieldsByType[e.target.value];
+    $('#chQuota').value = defaultQuotas[e.target.value] ?? '0';
+  };
   $('#chSave').onclick = async () => {
     const type = $('#chType').value;
     let config = {};
@@ -880,6 +902,7 @@ window.openAddChannelModal = () => {
     if (type === 's3') config = { endpoint: $('#cfEndpoint').value.trim(), bucket: $('#cfBucket').value.trim(), region: $('#cfRegion').value.trim() || 'auto', accessKeyId: $('#cfAk').value.trim(), secretAccessKey: $('#cfSk').value.trim(), prefix: $('#cfPrefix').value.trim() };
     if (type === 'webdav') config = { url: $('#cfUrl').value.trim(), username: $('#cfUser').value.trim(), password: $('#cfPass').value, basePath: $('#cfBasePath').value.trim() };
     if (type === 'huggingface') config = { token: $('#cfHfToken').value.trim(), repo: $('#cfHfRepo').value.trim(), repoType: $('#cfHfType').value, isPrivate: $('#cfHfPrivate').checked, branch: $('#cfHfBranch').value.trim() || 'main', prefix: $('#cfPrefix').value.trim(), apiBase: $('#cfApiBase').value.trim() };
+    config.quotaGb = Math.max(0, Number($('#chQuota').value) || 0);
     try {
       await api('/api/admin/channels', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: $('#chName').value.trim(), type, config, is_default: $('#chDef').checked }) });
       closeModal(); toast('渠道已添加'); await boot(false); loadAdmin();
@@ -889,6 +912,19 @@ window.openAddChannelModal = () => {
 
 window.testChan = async (id) => {
   try { const r = await api('/api/admin/channels/' + id + '/test', { method: 'POST' }); toast(r.message || '连接正常'); } catch (e) { toast(e.message); }
+};
+window.editChanQuota = async (id, currentGb) => {
+  const input = prompt('设置该渠道容量上限（单位：GB，填 0 表示不限）：', String(currentGb || 0));
+  if (input === null) return;
+  const quotaGb = Math.max(0, Number(input) || 0);
+  try {
+    await api('/api/admin/channels/' + id, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ config: { quotaGb } })
+    });
+    toast('容量设置已更新');
+    loadProfile();
+  } catch (e) { toast(e.message); }
 };
 window.setDefaultChan = async (id) => {
   try { await api('/api/admin/channels/' + id, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ is_default: true }) }); toast('已设为默认'); await boot(false); loadAdmin(); } catch (e) { toast(e.message); }
