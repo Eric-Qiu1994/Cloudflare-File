@@ -517,13 +517,75 @@ function xhrUpload(url, { method = 'POST', body, onProgress, onRegisterAbort }) 
       let data = {};
       try { data = JSON.parse(xhr.responseText || '{}'); } catch { data = { ok: false, error: 'HTTP ' + xhr.status }; }
       if (xhr.status >= 200 && xhr.status < 300 && data.ok !== false) resolve(data);
-      else reject(new Error(data.error || data.message || ('请求失败 ' + xhr.status)));
+      else reject(Object.assign(new Error(data.error || data.message || ('请求失败 ' + xhr.status)), { status: xhr.status, expired: Boolean(data.expired) }));
     };
-    xhr.onerror = () => reject(new Error('网络错误'));
+    xhr.onerror = () => reject(Object.assign(new Error('网络错误'), { status: 0, network: true }));
+    xhr.ontimeout = () => reject(Object.assign(new Error('请求超时'), { status: 0, network: true }));
     xhr.onabort = () => reject(Object.assign(new Error('ABORTED'), { aborted: true }));
     xhr.send(body);
   });
 }
+
+function isRetryableErr(err) {
+  if (!err || err.aborted) return false;
+  if (err.network || err.status === 0 || err.status === 408 || err.status === 429) return true;
+  if (err.status >= 500 && err.status < 600) return true;
+  return false;
+}
+
+function sleepAbortable(ms, tx) {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => { tx._abort = null; resolve(); }, ms);
+    tx._abort = () => { clearTimeout(t); tx._abort = null; reject(Object.assign(new Error('ABORTED'), { aborted: true })); };
+  });
+}
+
+async function xhrUploadWithRetry(tx, url, opts, maxRetries = 5) {
+  let attempt = 0;
+  while (true) {
+    if (tx.status !== 'uploading') throw Object.assign(new Error('ABORTED'), { aborted: true });
+    try {
+      return await xhrUpload(url, opts);
+    } catch (err) {
+      tx._abort = null;
+      if (!isRetryableErr(err) || attempt >= maxRetries) throw err;
+      attempt++;
+      const delaySec = Math.min(10, Math.pow(2, attempt - 1));
+      tx.statusText = \`网络波动，\${delaySec}s 后自动重试 (\${attempt}/\${maxRetries})...\`;
+      updateTransferDom(tx);
+      await sleepAbortable(delaySec * 1000, tx);
+    }
+  }
+}
+
+function resumeStorageKey(prefix, tx, targetFolderId) {
+  const f = tx.file;
+  return \`cf_resume_\${prefix}:\${tx.channelId || 0}:\${targetFolderId || 0}:\${f.name}:\${f.size}:\${f.lastModified || 0}\`;
+}
+function saveCheckpoint(key, data, ttlMs) {
+  try { localStorage.setItem(key, JSON.stringify({ ...data, exp: Date.now() + ttlMs })); } catch {}
+}
+function loadCheckpoint(key) {
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return null;
+    const obj = JSON.parse(raw);
+    if (!obj || (obj.exp && obj.exp < Date.now())) { localStorage.removeItem(key); return null; }
+    return obj;
+  } catch { return null; }
+}
+function clearCheckpoint(key) {
+  try { if (key) localStorage.removeItem(key); } catch {}
+}
+
+window.addEventListener('online', () => {
+  const toResume = (S.transfers || []).filter((t) => t.status === 'error' && t.autoRetryOnOnline);
+  if (!toResume.length) return;
+  toResume.forEach((t) => { t.status = 'queued'; t.statusText = '网络已恢复，续传中...'; t.autoRetryOnOnline = false; });
+  toast('网络已恢复，自动继续断点续传');
+  if (S.view === 'transfers') renderTransfers();
+  processTransferQueue();
+});
 
 function updateTransferDom(tx) {
   const row = document.getElementById('tx-row-' + tx.id);
@@ -625,6 +687,7 @@ function removeTxList(predicate) {
   for (const tx of toRemove) {
     tx.status = 'removed';
     if (tx._abort) { const fn = tx._abort; tx._abort = null; fn(); }
+    clearCheckpoint(tx.resumeKey);
     if (tx.mpState?.upload_id) {
       fetch('/api/files/multipart/abort', {
         method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
@@ -644,14 +707,257 @@ window.resumeSelectedTransfers = () => { S.transfers.filter((t) => t.selected).f
 window.removeSelectedTransfers = () => { removeTxList((t) => t.selected); };
 
 async function runSingleTransfer(tx, batchPolicy, folderCtx) {
-  const CHUNK_THRESHOLD = 20 * 1024 * 1024;
-  const CHUNK_SIZE = 10 * 1024 * 1024;
+  const CHUNK_THRESHOLD = 10 * 1024 * 1024; // 10 MB -> enables resumable chunked upload
+  const CHUNK_SIZE = 5 * 1024 * 1024;       // 5 MB per part (R2 minimum part size)
 
   let targetFolderId = tx.baseFolderId;
   if (tx.dirParts && tx.dirParts.length) {
     targetFolderId = await folderCtx.ensureDir(tx.baseFolderId, tx.dirParts);
   }
   if (tx.status !== 'uploading') return;
+
+  const file = tx.file;
+
+  // R2 Resumable Multipart Upload (with persistent checkpoint + auto-retry)
+  if (file.size > CHUNK_THRESHOLD && tx.channelType === 'r2') {
+    const ckKey = resumeStorageKey('r2', tx, targetFolderId);
+    tx.resumeKey = ckKey;
+    if (!tx.mpState) {
+      const saved = loadCheckpoint(ckKey);
+      if (saved?.upload_id && saved?.storage_key) {
+        tx.mpState = saved;
+        if (!tx.resolved && saved.resolved) tx.resolved = saved.resolved;
+        tx.loaded = Math.min(file.size, (saved.nextPart - 1) * CHUNK_SIZE);
+        tx.statusText = \`检测到断点，从分片 \${saved.nextPart} 续传...\`;
+        updateTransferDom(tx);
+      }
+    }
+    if (!tx.resolved) {
+      tx.resolved = await resolveConflict(tx.filename, targetFolderId, batchPolicy);
+      if (tx.resolved.action === 'skip') { tx.status = 'skipped'; tx.statusText = '已跳过'; return; }
+    }
+    if (tx.status !== 'uploading') return;
+    const resolved = tx.resolved;
+
+    for (let restartTry = 0; restartTry < 2; restartTry++) {
+      if (!tx.mpState) {
+        tx.statusText = '初始化分片...';
+        updateTransferDom(tx);
+        const init = await api('/api/files/multipart/init', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filename: resolved.filename,
+            size: file.size,
+            mime_type: file.type || '',
+            folder_id: targetFolderId,
+            channel_id: tx.channelId ? Number(tx.channelId) : null,
+          })
+        });
+        tx.mpState = { ...init, parts: [], nextPart: 1, resolved };
+        saveCheckpoint(ckKey, tx.mpState, 24 * 3600 * 1000);
+      }
+      const mp = tx.mpState;
+      const totalParts = Math.ceil(file.size / CHUNK_SIZE);
+      let sessionExpired = false;
+      for (let partNum = mp.nextPart; partNum <= totalParts; partNum++) {
+        if (tx.status !== 'uploading') return;
+        const start = (partNum - 1) * CHUNK_SIZE;
+        const end = Math.min(file.size, start + CHUNK_SIZE);
+        const chunk = file.slice(start, end);
+        tx.statusText = \`分片 \${partNum}/\${totalParts}\`;
+        updateTransferDom(tx);
+        const pQs = new URLSearchParams({
+          upload_id: mp.upload_id,
+          storage_key: mp.storage_key,
+          part_number: String(partNum),
+        });
+        try {
+          const pRes = await xhrUploadWithRetry(tx, '/api/files/multipart/part?' + pQs.toString(), {
+            method: 'PUT',
+            body: chunk,
+            onRegisterAbort: (fn) => { tx._abort = fn; },
+            onProgress: (loaded) => {
+              tx.loaded = start + loaded;
+              updateTransferDom(tx);
+            },
+          });
+          tx._abort = null;
+          mp.parts.push({ partNumber: pRes.partNumber, etag: pRes.etag });
+          mp.nextPart = partNum + 1;
+          tx.loaded = end;
+          saveCheckpoint(ckKey, mp, 24 * 3600 * 1000);
+          updateTransferDom(tx);
+        } catch (err) {
+          if ((err?.expired || err?.status === 404) && restartTry === 0) {
+            clearCheckpoint(ckKey);
+            tx.mpState = null;
+            tx.loaded = 0;
+            sessionExpired = true;
+            break;
+          }
+          throw err;
+        }
+      }
+      if (sessionExpired) continue;
+      if (tx.status !== 'uploading') return;
+      tx.statusText = '合并分片中...';
+      updateTransferDom(tx);
+      await api('/api/files/multipart/complete', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          upload_id: mp.upload_id,
+          storage_key: mp.storage_key,
+          saved_name: mp.saved_name,
+          filename: resolved.filename,
+          size: file.size,
+          mime_type: mp.mime_type,
+          folder_id: targetFolderId,
+          channel_id: mp.channel_id,
+          parts: mp.parts,
+          overwrite_file_id: resolved.overwriteId || 0,
+        })
+      });
+      clearCheckpoint(ckKey);
+      tx.mpState = null;
+      tx.loaded = file.size;
+      tx.status = 'done';
+      tx.statusText = '';
+      return;
+    }
+  }
+
+  // Hugging Face Resumable LFS Multipart Upload (with persistent checkpoint + auto-retry)
+  if (file.size > CHUNK_THRESHOLD && tx.channelType === 'huggingface') {
+    const ckKey = resumeStorageKey('hf', tx, targetFolderId);
+    tx.resumeKey = ckKey;
+    if (!tx.hfState) {
+      const saved = loadCheckpoint(ckKey);
+      if (saved?.oid && saved?.storage_key) {
+        tx.hfState = saved;
+        if (!tx.resolved && saved.resolved) tx.resolved = saved.resolved;
+        if (saved.mode === 'multipart' && saved.chunk_size) {
+          tx.loaded = Math.min(file.size, (saved.nextIdx || 0) * saved.chunk_size);
+        }
+        tx.statusText = \`检测到 HF 断点，从分片 \${(saved.nextIdx || 0) + 1} 续传...\`;
+        updateTransferDom(tx);
+      }
+    }
+    if (!tx.resolved) {
+      tx.resolved = await resolveConflict(tx.filename, targetFolderId, batchPolicy);
+      if (tx.resolved.action === 'skip') { tx.status = 'skipped'; tx.statusText = '已跳过'; return; }
+    }
+    if (tx.status !== 'uploading') return;
+    const resolved = tx.resolved;
+
+    for (let restartTry = 0; restartTry < 2; restartTry++) {
+      if (!tx.hfState) {
+        tx.statusText = '计算 SHA-256...';
+        updateTransferDom(tx);
+        const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+        const oid = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+        if (tx.status !== 'uploading') return;
+        tx.statusText = '初始化 HF LFS 分片...';
+        updateTransferDom(tx);
+        const init = await api('/api/files/hf-lfs/init', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filename: resolved.filename,
+            size: file.size,
+            oid,
+            mime_type: file.type || '',
+            folder_id: targetFolderId,
+            channel_id: tx.channelId ? Number(tx.channelId) : null,
+          })
+        });
+        tx.hfState = { ...init, oid, uploadedParts: [], nextIdx: 0, resolved };
+        saveCheckpoint(ckKey, tx.hfState, 50 * 60 * 1000);
+      }
+      const hf = tx.hfState;
+      let tokenExpired = false;
+      if (hf.mode === 'multipart') {
+        const totalParts = hf.parts.length;
+        const chunkSize = hf.chunk_size;
+        for (let i = hf.nextIdx; i < totalParts; i++) {
+          if (tx.status !== 'uploading') return;
+          const p = hf.parts[i];
+          const start = (p.partNumber - 1) * chunkSize;
+          const end = Math.min(file.size, start + chunkSize);
+          const chunk = file.slice(start, end);
+          tx.statusText = \`HF 分片 \${p.partNumber}/\${totalParts}\`;
+          updateTransferDom(tx);
+          try {
+            const pRes = await xhrUploadWithRetry(tx, '/api/files/hf-lfs/part?pt=' + encodeURIComponent(p.token), {
+              method: 'PUT',
+              body: chunk,
+              onRegisterAbort: (fn) => { tx._abort = fn; },
+              onProgress: (loaded) => {
+                tx.loaded = start + loaded;
+                updateTransferDom(tx);
+              },
+            });
+            tx._abort = null;
+            hf.uploadedParts.push({ partNumber: p.partNumber, etag: pRes.etag });
+            hf.nextIdx = i + 1;
+            tx.loaded = end;
+            saveCheckpoint(ckKey, hf, 50 * 60 * 1000);
+            updateTransferDom(tx);
+          } catch (err) {
+            if (err?.status === 403 && restartTry === 0) {
+              clearCheckpoint(ckKey);
+              tx.hfState = null;
+              tx.loaded = 0;
+              tokenExpired = true;
+              break;
+            }
+            throw err;
+          }
+        }
+      } else if (hf.mode === 'basic') {
+        tx.statusText = 'HF LFS 上传中...';
+        updateTransferDom(tx);
+        await xhrUploadWithRetry(tx, '/api/files/hf-lfs/part?pt=' + encodeURIComponent(hf.upload_token), {
+          method: 'PUT',
+          body: file,
+          onRegisterAbort: (fn) => { tx._abort = fn; },
+          onProgress: (loaded) => {
+            tx.loaded = Math.min(file.size, loaded);
+            updateTransferDom(tx);
+          },
+        });
+        tx._abort = null;
+      }
+      if (tokenExpired) continue;
+      if (tx.status !== 'uploading') return;
+      tx.statusText = '提交到 Hugging Face...';
+      updateTransferDom(tx);
+      await api('/api/files/hf-lfs/complete', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: hf.mode,
+          channel_id: hf.channel_id,
+          repo: hf.repo,
+          repo_type: hf.repo_type,
+          storage_key: hf.storage_key,
+          saved_name: hf.saved_name,
+          filename: resolved.filename,
+          size: file.size,
+          oid: hf.oid,
+          mime_type: hf.mime_type,
+          folder_id: targetFolderId,
+          overwrite_file_id: resolved.overwriteId || 0,
+          completion_token: hf.completion_token || '',
+          parts: hf.uploadedParts || [],
+          verify_token: hf.verify_token || '',
+        })
+      });
+      clearCheckpoint(ckKey);
+      tx.hfState = null;
+      tx.loaded = file.size;
+      tx.status = 'done';
+      tx.statusText = '';
+      return;
+    }
+  }
 
   if (!tx.resolved) {
     tx.resolved = await resolveConflict(tx.filename, targetFolderId, batchPolicy);
@@ -662,173 +968,7 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
     }
   }
   if (tx.status !== 'uploading') return;
-
-  const file = tx.file;
   const resolved = tx.resolved;
-
-  if (file.size > CHUNK_THRESHOLD && tx.channelType === 'r2') {
-    if (!tx.mpState) {
-      tx.statusText = '初始化分片...';
-      updateTransferDom(tx);
-      const init = await api('/api/files/multipart/init', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          filename: resolved.filename,
-          size: file.size,
-          mime_type: file.type || '',
-          folder_id: targetFolderId,
-          channel_id: tx.channelId ? Number(tx.channelId) : null,
-        })
-      });
-      tx.mpState = { ...init, parts: [], nextPart: 1 };
-    }
-    const mp = tx.mpState;
-    const totalParts = Math.ceil(file.size / CHUNK_SIZE);
-    for (let partNum = mp.nextPart; partNum <= totalParts; partNum++) {
-      if (tx.status !== 'uploading') return;
-      const start = (partNum - 1) * CHUNK_SIZE;
-      const end = Math.min(file.size, start + CHUNK_SIZE);
-      const chunk = file.slice(start, end);
-      tx.statusText = \`分片 \${partNum}/\${totalParts}\`;
-      updateTransferDom(tx);
-      const pQs = new URLSearchParams({
-        upload_id: mp.upload_id,
-        storage_key: mp.storage_key,
-        part_number: String(partNum),
-      });
-      const pRes = await xhrUpload('/api/files/multipart/part?' + pQs.toString(), {
-        method: 'PUT',
-        body: chunk,
-        onRegisterAbort: (fn) => { tx._abort = fn; },
-        onProgress: (loaded) => {
-          tx.loaded = start + loaded;
-          updateTransferDom(tx);
-        },
-      });
-      tx._abort = null;
-      mp.parts.push({ partNumber: pRes.partNumber, etag: pRes.etag });
-      mp.nextPart = partNum + 1;
-      tx.loaded = end;
-      updateTransferDom(tx);
-    }
-    if (tx.status !== 'uploading') return;
-    tx.statusText = '合并分片中...';
-    updateTransferDom(tx);
-    await api('/api/files/multipart/complete', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        upload_id: mp.upload_id,
-        storage_key: mp.storage_key,
-        saved_name: mp.saved_name,
-        filename: resolved.filename,
-        size: file.size,
-        mime_type: mp.mime_type,
-        folder_id: targetFolderId,
-        channel_id: mp.channel_id,
-        parts: mp.parts,
-        overwrite_file_id: resolved.overwriteId || 0,
-      })
-    });
-    tx.mpState = null;
-    tx.loaded = file.size;
-    tx.status = 'done';
-    tx.statusText = '';
-    return;
-  }
-
-  // Hugging Face LFS Multipart Upload (>20MB, supports >100MB multi-GB files)
-  if (file.size > CHUNK_THRESHOLD && tx.channelType === 'huggingface') {
-    if (!tx.hfState) {
-      tx.statusText = '计算 SHA-256...';
-      updateTransferDom(tx);
-      const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
-      const oid = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
-      if (tx.status !== 'uploading') return;
-      tx.statusText = '初始化 HF LFS 分片...';
-      updateTransferDom(tx);
-      const init = await api('/api/files/hf-lfs/init', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          filename: resolved.filename,
-          size: file.size,
-          oid,
-          mime_type: file.type || '',
-          folder_id: targetFolderId,
-          channel_id: tx.channelId ? Number(tx.channelId) : null,
-        })
-      });
-      tx.hfState = { ...init, oid, uploadedParts: [], nextIdx: 0 };
-    }
-    const hf = tx.hfState;
-    if (hf.mode === 'multipart') {
-      const totalParts = hf.parts.length;
-      const chunkSize = hf.chunk_size;
-      for (let i = hf.nextIdx; i < totalParts; i++) {
-        if (tx.status !== 'uploading') return;
-        const p = hf.parts[i];
-        const start = (p.partNumber - 1) * chunkSize;
-        const end = Math.min(file.size, start + chunkSize);
-        const chunk = file.slice(start, end);
-        tx.statusText = \`HF 分片 \${p.partNumber}/\${totalParts}\`;
-        updateTransferDom(tx);
-        const pRes = await xhrUpload('/api/files/hf-lfs/part?pt=' + encodeURIComponent(p.token), {
-          method: 'PUT',
-          body: chunk,
-          onRegisterAbort: (fn) => { tx._abort = fn; },
-          onProgress: (loaded) => {
-            tx.loaded = start + loaded;
-            updateTransferDom(tx);
-          },
-        });
-        tx._abort = null;
-        hf.uploadedParts.push({ partNumber: p.partNumber, etag: pRes.etag });
-        hf.nextIdx = i + 1;
-        tx.loaded = end;
-        updateTransferDom(tx);
-      }
-    } else if (hf.mode === 'basic') {
-      tx.statusText = 'HF LFS 上传中...';
-      updateTransferDom(tx);
-      await xhrUpload('/api/files/hf-lfs/part?pt=' + encodeURIComponent(hf.upload_token), {
-        method: 'PUT',
-        body: file,
-        onRegisterAbort: (fn) => { tx._abort = fn; },
-        onProgress: (loaded) => {
-          tx.loaded = Math.min(file.size, loaded);
-          updateTransferDom(tx);
-        },
-      });
-      tx._abort = null;
-    }
-    if (tx.status !== 'uploading') return;
-    tx.statusText = '提交到 Hugging Face...';
-    updateTransferDom(tx);
-    await api('/api/files/hf-lfs/complete', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        mode: hf.mode,
-        channel_id: hf.channel_id,
-        repo: hf.repo,
-        repo_type: hf.repo_type,
-        storage_key: hf.storage_key,
-        saved_name: hf.saved_name,
-        filename: resolved.filename,
-        size: file.size,
-        oid: hf.oid,
-        mime_type: hf.mime_type,
-        folder_id: targetFolderId,
-        overwrite_file_id: resolved.overwriteId || 0,
-        completion_token: hf.completion_token || '',
-        parts: hf.uploadedParts || [],
-        verify_token: hf.verify_token || '',
-      })
-    });
-    tx.hfState = null;
-    tx.loaded = file.size;
-    tx.status = 'done';
-    tx.statusText = '';
-    return;
-  }
 
   const fd = new FormData();
   fd.append('file', file);
@@ -836,7 +976,7 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
   if (resolved.overwriteId) fd.append('overwrite_file_id', String(resolved.overwriteId));
   if (targetFolderId) fd.append('folder_id', String(targetFolderId));
   if (tx.channelId) fd.append('channel_id', String(tx.channelId));
-  await xhrUpload('/api/files/upload', {
+  await xhrUploadWithRetry(tx, '/api/files/upload', {
     method: 'POST',
     body: fd,
     onRegisterAbort: (fn) => { tx._abort = fn; },
@@ -900,7 +1040,8 @@ async function processTransferQueue() {
           if (next.status === 'uploading') next.status = 'paused';
         } else {
           next.status = 'error';
-          next.statusText = err.message || '上传失败';
+          next.autoRetryOnOnline = isRetryableErr(err);
+          next.statusText = (err.message || '上传失败') + (next.autoRetryOnOnline ? '（网络恢复后自动续传）' : '');
           toast(next.filename + ': ' + next.statusText);
         }
       }

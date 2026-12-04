@@ -683,8 +683,14 @@ export async function handleApiRoute(request, env, url) {
       return jsonResponse({ ok: false, error: '缺少分片参数' }, 400);
     }
     const mp = env.R2_BUCKET.resumeMultipartUpload(storageKey, uploadId);
-    const part = await mp.uploadPart(partNumber, request.body);
-    return jsonResponse({ ok: true, partNumber: part.partNumber, etag: part.etag });
+    try {
+      const part = await mp.uploadPart(partNumber, request.body);
+      return jsonResponse({ ok: true, partNumber: part.partNumber, etag: part.etag });
+    } catch (err) {
+      const msg = err?.message || '分片上传失败';
+      const expired = /NoSuchUpload|not found|expired/i.test(msg);
+      return jsonResponse({ ok: false, error: msg, expired }, expired ? 404 : 502);
+    }
   }
 
   if (path === '/api/files/multipart/complete' && method === 'POST') {
