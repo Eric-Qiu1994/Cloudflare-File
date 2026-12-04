@@ -685,5 +685,58 @@ describe('Cloudflare-File Worker', () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+    // Test Hugging Face auto-create private repo on upload when repo doesn't exist yet (short repo name without owner)
+    const hfAuto = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: 'HF Auto Private',
+            type: 'huggingface',
+            config: { token: 'hf_writetoken', repo: 'File', repoType: 'dataset', isPrivate: true },
+          }),
+        }),
+        env
+      )
+    ).json();
+
+    let repoCreated = false;
+    const origFetch2 = globalThis.fetch;
+    globalThis.fetch = async (input, init = {}) => {
+      const u = typeof input === 'string' ? input : input.url;
+      if (u === 'https://huggingface.co/api/whoami-v2') {
+        return new Response(JSON.stringify({ name: 'miao199402' }), { status: 200 });
+      }
+      if (u.includes('/api/datasets/miao199402/File/preupload/')) {
+        if (!repoCreated) return new Response(JSON.stringify({ error: 'Repository not found' }), { status: 404 });
+        return new Response(JSON.stringify({ files: [{ uploadMode: 'regular' }] }), { status: 200 });
+      }
+      if (u === 'https://huggingface.co/api/repos/create') {
+        const body = JSON.parse(init.body);
+        assert.equal(body.name, 'File');
+        assert.equal(body.type, 'dataset');
+        assert.equal(body.private, true);
+        repoCreated = true;
+        return new Response(JSON.stringify({ url: 'https://huggingface.co/datasets/miao199402/File' }), { status: 200 });
+      }
+      if (u.includes('/api/datasets/miao199402/File/commit/')) {
+        return new Response(JSON.stringify({ commitOid: 'new123' }), { status: 200 });
+      }
+      throw new Error(`Unexpected HF fetch: ${u}`);
+    };
+    try {
+      const fd2 = new FormData();
+      fd2.append('file', new File(['hello private hf'], 'note.txt', { type: 'text/plain' }));
+      fd2.append('channel_id', String(hfAuto.id));
+      const upHf = await worker.fetch(
+        new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd2 }),
+        env
+      );
+      assert.equal(upHf.status, 200);
+      assert.equal(repoCreated, true);
+    } finally {
+      globalThis.fetch = origFetch2;
+    }
   });
 });

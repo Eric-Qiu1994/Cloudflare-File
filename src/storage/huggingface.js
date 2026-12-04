@@ -106,27 +106,78 @@ async function uploadLfsObject(cfg, oid, bytes) {
   }
 }
 
+async function getWhoamiName(base, token) {
+  const res = await fetch(`${base}/api/whoami-v2`, {
+    headers: { Authorization: `Bearer ${token}` },
+  }).catch(() => null);
+  if (!res?.ok) return '';
+  const data = await res.json().catch(() => null);
+  return data?.name || '';
+}
+
+async function resolveFullRepo(base, token, cfg) {
+  const norm = normalizeRepo(cfg);
+  if (norm.repo && !norm.repo.includes('/')) {
+    const user = await getWhoamiName(base, token);
+    if (user) norm.repo = `${user}/${norm.repo}`;
+  }
+  return norm;
+}
+
+async function tryCreateRepo(base, token, repoType, repo, isPrivate = true) {
+  const parts = repo.split('/');
+  if (parts.length !== 2) return { ok: false, status: 400, detail: '仓库名格式应为 用户名/仓库名' };
+  const [owner, name] = parts;
+  const whoamiName = await getWhoamiName(base, token);
+  const payload = { type: repoType, name, private: isPrivate !== false };
+  if (whoamiName && whoamiName.toLowerCase() !== owner.toLowerCase()) {
+    payload.organization = owner;
+  }
+  const createRes = await fetch(`${base}/api/repos/create`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (createRes.ok) return { ok: true, created: true };
+  const errJson = await createRes.json().catch(() => null);
+  return { ok: false, status: createRes.status, detail: errJson?.error || errJson?.message || `HTTP ${createRes.status}` };
+}
+
 export async function upload({ channel, key, bytes }) {
   const cfg = channel.config;
   const token = cleanToken(cfg);
-  const { repo, plural } = normalizeRepo(cfg);
-  if (!token || !repo || !repo.includes('/')) {
-    throw new Error('Hugging Face channel requires token and repo (format: username/repo).');
-  }
   const base = getBase(cfg);
+  const { repo, repoType, plural } = await resolveFullRepo(base, token, cfg);
+  if (!token || !repo || !repo.includes('/')) {
+    throw new Error('Hugging Face channel requires token and repo (format: username/repo or repo).');
+  }
   const branch = String(cfg.branch || 'main').trim() || 'main';
   const prefix = String(cfg.prefix || '').replace(/^\/+|\/+$/g, '');
   const storageKey = prefix ? `${prefix}/${key}` : key;
   const auth = { Authorization: `Bearer ${token}` };
+  const isPrivate = cfg.isPrivate !== false;
 
-  // 1. Preupload check to determine regular vs LFS mode
-  const preRes = await fetch(`${base}/api/${plural}/${repo}/preupload/${encodeURIComponent(branch)}`, {
+  // 1. Preupload check; auto-create private repo if 404
+  const preUrl = `${base}/api/${plural}/${repo}/preupload/${encodeURIComponent(branch)}`;
+  const preBody = JSON.stringify({
+    files: [{ path: storageKey, size: bytes.byteLength, sample: bytesToBase64(bytes.subarray(0, 512)) }],
+  });
+  let preRes = await fetch(preUrl, {
     method: 'POST',
     headers: { ...auth, 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      files: [{ path: storageKey, size: bytes.byteLength, sample: bytesToBase64(bytes.subarray(0, 512)) }],
-    }),
+    body: preBody,
   });
+  if (preRes.status === 404) {
+    const created = await tryCreateRepo(base, token, repoType, repo, isPrivate);
+    if (!created.ok && created.status !== 409) {
+      throw new Error(`Hugging Face auto-create repo failed (${created.status}): ${created.detail}`);
+    }
+    preRes = await fetch(preUrl, {
+      method: 'POST',
+      headers: { ...auth, 'Content-Type': 'application/json' },
+      body: preBody,
+    });
+  }
   let uploadMode = 'regular';
   if (preRes.ok) {
     const preData = await preRes.json().catch(() => ({}));
@@ -142,7 +193,7 @@ export async function upload({ channel, key, bytes }) {
   let fileLine;
   if (uploadMode === 'lfs') {
     const oid = await sha256Hex(bytes);
-    await uploadLfsObject(cfg, oid, bytes);
+    await uploadLfsObject({ ...cfg, repo, repoType }, oid, bytes);
     fileLine = JSON.stringify({
       key: 'lfsFile',
       value: { path: storageKey, algo: 'sha256', oid, size: bytes.byteLength },
@@ -163,18 +214,20 @@ export async function upload({ channel, key, bytes }) {
     throw new Error(`Hugging Face commit failed (${commitRes.status}): ${await commitRes.text().catch(() => '')}`);
   }
 
-  return { storageKey, meta: { uploadMode } };
+  return { storageKey, meta: { uploadMode, repo, repoType } };
 }
 
-export async function download({ channel, storageKey, request }) {
-  const cfg = channel.config;
+export async function download({ channel, storageKey, meta, request }) {
+  const cfg = meta?.repo ? { ...channel.config, repo: meta.repo, repoType: meta.repoType || channel.config.repoType } : channel.config;
   const token = cleanToken(cfg);
+  const base = getBase(cfg);
+  const resolved = await resolveFullRepo(base, token, cfg);
   const headers = {};
   if (token) headers.Authorization = `Bearer ${token}`;
   const range = request?.headers?.get('Range');
   if (range) headers.Range = range;
 
-  const res = await fetch(resolveFileUrl(cfg, storageKey), {
+  const res = await fetch(resolveFileUrl({ ...cfg, repo: resolved.repo, repoType: resolved.repoType }, storageKey), {
     method: 'GET',
     headers,
     redirect: 'follow',
@@ -197,12 +250,12 @@ export async function download({ channel, storageKey, request }) {
   };
 }
 
-export async function remove({ channel, storageKey }) {
-  const cfg = channel.config;
+export async function remove({ channel, storageKey, meta }) {
+  const cfg = meta?.repo ? { ...channel.config, repo: meta.repo, repoType: meta.repoType || channel.config.repoType } : channel.config;
   const token = cleanToken(cfg);
-  const { repo, plural } = normalizeRepo(cfg);
-  if (!token || !repo) return;
   const base = getBase(cfg);
+  const { repo, plural } = await resolveFullRepo(base, token, cfg);
+  if (!token || !repo) return;
   const branch = String(cfg.branch || 'main').trim() || 'main';
   const body =
     JSON.stringify({ key: 'header', value: { summary: `Delete ${storageKey}`, description: '' } }) +
@@ -220,39 +273,15 @@ export async function remove({ channel, storageKey }) {
   }).catch(() => {});
 }
 
-async function tryCreatePrivateRepo(base, token, repoType, repo) {
-  const parts = repo.split('/');
-  if (parts.length !== 2) return { ok: false, status: 400, detail: '仓库名格式应为 用户名/仓库名' };
-  const [owner, name] = parts;
-  // Check whoami so we only pass organization when owner differs from current user
-  let whoamiName = '';
-  const whoRes = await fetch(`${base}/api/whoami-v2`, { headers: { Authorization: `Bearer ${token}` } }).catch(() => null);
-  if (whoRes?.ok) {
-    const who = await whoRes.json().catch(() => null);
-    whoamiName = who?.name || '';
-  }
-  const payload = { type: repoType, name, private: true };
-  if (whoamiName && whoamiName.toLowerCase() !== owner.toLowerCase()) {
-    payload.organization = owner;
-  }
-  const createRes = await fetch(`${base}/api/repos/create`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
-  if (createRes.ok) return { ok: true, created: true };
-  const errJson = await createRes.json().catch(() => null);
-  return { ok: false, status: createRes.status, detail: errJson?.error || errJson?.message || `HTTP ${createRes.status}` };
-}
-
 export async function test({ channel }) {
   const cfg = channel.config;
   const token = cleanToken(cfg);
-  const { repo, repoType, plural } = normalizeRepo(cfg);
-  if (!token || !repo || !repo.includes('/')) {
-    return { ok: false, message: '请填写有效的 Access Token 和仓库名（格式：用户名/仓库名，如 alice/my-drive）' };
-  }
   const base = getBase(cfg);
+  const { repo, repoType, plural } = await resolveFullRepo(base, token, cfg);
+  if (!token || !repo || !repo.includes('/')) {
+    return { ok: false, message: '请填写有效的 Access Token（Write 权限）和仓库名（如 my-drive 或 username/my-drive）' };
+  }
+  const isPrivate = cfg.isPrivate !== false;
   const res = await fetch(`${base}/api/${plural}/${repo}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
@@ -260,15 +289,14 @@ export async function test({ channel }) {
     return { ok: true, message: `Hugging Face ${repoType} 仓库 ${repo} 连接正常` };
   }
   if (res.status === 404) {
-    // Auto-create private repo if it does not exist yet
-    const created = await tryCreatePrivateRepo(base, token, repoType, repo);
+    const created = await tryCreateRepo(base, token, repoType, repo, isPrivate);
     if (created.ok) {
-      return { ok: true, message: `仓库 ${repo} 不存在，已自动创建私有 ${repoType} 仓库并连接成功` };
+      return { ok: true, message: `仓库 ${repo} 不存在，已自动创建${isPrivate ? '私有' : '公开'} ${repoType} 仓库并连接成功` };
     }
     if (created.status === 409) {
       return { ok: false, message: `仓库 ${repo} 已存在，但当前 Token 无权访问该私有仓库（请使用 Write 权限 Token 或在细粒度 Token 中授权该仓库）` };
     }
-    return { ok: false, message: `仓库 ${repo} 不存在，且自动创建失败 (${created.status}: ${created.detail})；请先在 huggingface.co 手动新建同名 ${repoType} 仓库` };
+    return { ok: false, message: `仓库 ${repo} 不存在，且自动创建失败 (${created.status}: ${created.detail})；请确认 Token 具备 Write 权限` };
   }
   const errJson = await res.json().catch(() => null);
   const detail = errJson?.error || errJson?.message || `HTTP ${res.status}`;
