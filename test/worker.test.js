@@ -215,6 +215,11 @@ describe('Cloudflare-File Worker', () => {
       type: 'webdav',
       config: { url: 'https://dav.mock.local/dav', username: 'u', password: 'p' },
     });
+    const hfId = await addChan({
+      name: 'HF Dataset',
+      type: 'huggingface',
+      config: { token: 'hf_testtoken123', repo: 'alice/my-drive', repoType: 'dataset', branch: 'main', prefix: 'uploads' },
+    });
 
     // Mock global fetch for Telegram, S3, and WebDAV
     const origFetch = globalThis.fetch;
@@ -272,6 +277,40 @@ describe('Cloudflare-File Worker', () => {
         }
       }
 
+      // Hugging Face (LFS preupload + batch + commit + resolve)
+      if (url.startsWith('https://huggingface.co/')) {
+        if (url.includes('/preupload/')) {
+          return new Response(JSON.stringify({ files: [{ uploadMode: 'lfs' }] }), { status: 200 });
+        }
+        if (url.includes('/info/lfs/objects/batch')) {
+          const reqBody = JSON.parse(init.body);
+          const oid = reqBody.objects[0].oid;
+          return new Response(
+            JSON.stringify({
+              objects: [{ oid, actions: { upload: { href: `https://lfs.mock.local/${oid}`, header: {} } } }],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes('/commit/')) {
+          const lines = String(init.body).trim().split('\n').map((l) => JSON.parse(l));
+          const op = lines[1];
+          if (op.key === 'lfsFile') remoteFiles.set(op.value.path, remoteFiles.get(`lfs:${op.value.oid}`));
+          if (op.key === 'deletedFile') remoteFiles.delete(op.value.path);
+          return new Response(JSON.stringify({ commitOid: 'abc123' }), { status: 200 });
+        }
+        if (url.includes('/resolve/main/')) {
+          const key = decodeURIComponent(url.split('/resolve/main/')[1]);
+          const data = remoteFiles.get(key);
+          return data ? new Response(data, { status: 200 }) : new Response('', { status: 404 });
+        }
+      }
+      if (url.startsWith('https://lfs.mock.local/')) {
+        const oid = url.split('/').pop();
+        remoteFiles.set(`lfs:${oid}`, new Uint8Array(init.body));
+        return new Response('', { status: 200 });
+      }
+
       throw new Error(`Unexpected fetch: ${method} ${url}`);
     };
 
@@ -280,6 +319,7 @@ describe('Cloudflare-File Worker', () => {
         [tgId, 'telegram', 'tg-payload'],
         [s3Id, 's3', 's3-payload'],
         [davId, 'webdav', 'dav-payload'],
+        [hfId, 'huggingface', 'hf-lfs-payload'],
       ]) {
         const fd = new FormData();
         fd.append('file', new File([content], `${expectedType}.txt`, { type: 'text/plain' }));
@@ -420,5 +460,28 @@ describe('Cloudflare-File Worker', () => {
     const dlRes = await worker.fetch(new Request(`https://drive.test/file/${up.saved_name}`), customEnv);
     assert.equal(dlRes.status, 200);
     assert.equal(await dlRes.text(), 'bound via D1+R2');
+  });
+
+  it('allows admin login when ADMIN_PASSWORD env secret is updated after DB init', async () => {
+    // First boot without ADMIN_PASSWORD -> DB gets default admin123456
+    const db = createMockD1();
+    const initEnv = { D1: db, ADMIN_USERNAME: 'admin' };
+    const meRes = await worker.fetch(new Request('https://drive.test/api/auth/me'), initEnv);
+    assert.equal(meRes.status, 200);
+
+    // Later user sets ADMIN_PASSWORD in Cloudflare Dashboard
+    const updatedEnv = { D1: db, ADMIN_USERNAME: 'admin', ADMIN_PASSWORD: 'Software=1207' };
+    const loginRes = await worker.fetch(
+      new Request('https://drive.test/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: 'Software=1207' }),
+      }),
+      updatedEnv
+    );
+    assert.equal(loginRes.status, 200);
+    const data = await loginRes.json();
+    assert.equal(data.ok, true);
+    assert.equal(data.user.role, 'admin');
   });
 });

@@ -2,8 +2,9 @@ import * as r2 from './r2.js';
 import * as telegram from './telegram.js';
 import * as s3 from './s3.js';
 import * as webdav from './webdav.js';
+import * as huggingface from './huggingface.js';
 
-export const ADAPTERS = { r2, telegram, s3, webdav };
+export const ADAPTERS = { r2, telegram, s3, webdav, huggingface };
 export const SUPPORTED_CHANNEL_TYPES = Object.keys(ADAPTERS);
 
 export function parseChannelRow(row) {

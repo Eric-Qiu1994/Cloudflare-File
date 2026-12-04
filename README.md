@@ -108,6 +108,7 @@ npm run deploy
    - **Telegram Bot**：填写 `Bot Token`、`Chat ID`（频道或群组 ID，如 `-1001234567890`），可选自定义 API 反代地址。
    - **S3 兼容存储**：填写 `Endpoint`、`Bucket`、`Region`、`Access Key ID`、`Secret Access Key` 与对象前缀。
    - **WebDAV**：填写 `WebDAV URL`、`用户名`、`密码` 与基础目录。
+   - **Hugging Face**：填写具有 `Write` 权限的 `Access Token`（`hf_...`）、仓库名（如 `username/my-drive`，推荐新建私有 `Dataset` 仓库）、分支（默认 `main`），自动支持普通提交与 Git LFS 大文件上传。
    - 添加后可点击 **测试** 验证连通性，并点击 **设为默认** 指定默认上传渠道。
 3. **管理用户与分享**：可在后台新增普通用户、禁用账号，或在「分享管理」中查看浏览/下载次数与撤销分享链接。
 

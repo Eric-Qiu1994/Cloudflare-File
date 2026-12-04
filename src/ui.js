@@ -39,6 +39,7 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .badge-tg{background:#e0f2fe;color:#0284c7}
   .badge-s3{background:#fef3c7;color:#b45309}
   .badge-webdav{background:#dcfce7;color:#15803d}
+  .badge-hf{background:#fef9c3;color:#a16207}
   .crumbs{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:13px;margin-bottom:12px}
   .crumbs a{color:var(--primary);text-decoration:none;cursor:pointer;font-weight:600}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
@@ -116,6 +117,7 @@ function badgeClass(type) {
   if (type === 'telegram') return 'badge badge-tg';
   if (type === 's3') return 'badge badge-s3';
   if (type === 'webdav') return 'badge badge-webdav';
+  if (type === 'huggingface') return 'badge badge-hf';
   return 'badge';
 }
 
@@ -203,21 +205,32 @@ function renderLogin() {
         <h2 style="margin:0 0 6px">登录私有云盘</h2>
         <p class="muted" style="margin:0 0 14px">基于 Cloudflare Workers · 多渠道存储 · API 兼容</p>
         <form id="loginForm">
+          <div id="loginErr" style="display:none;background:#fee2e2;color:#b91c1c;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px"></div>
           <label>用户名</label><input id="lu" required autocomplete="username" placeholder="admin">
           <label>密码</label><input id="lp" type="password" required autocomplete="current-password">
-          <div style="margin-top:16px"><button class="btn" style="width:100%;justify-content:center" type="submit">登录</button></div>
+          <div style="margin-top:16px"><button id="loginBtn" class="btn" style="width:100%;justify-content:center" type="submit">登录</button></div>
         </form>
       </div>
     </div>\`;
   $('#loginForm').onsubmit = async (e) => {
     e.preventDefault();
+    const btn = $('#loginBtn'), errEl = $('#loginErr');
+    errEl.style.display = 'none';
+    btn.disabled = true;
+    btn.textContent = '登录中...';
     try {
       await api('/api/auth/login', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ username: $('#lu').value.trim(), password: $('#lp').value })
       });
       await boot();
-    } catch (err) { toast(err.message); }
+    } catch (err) {
+      errEl.textContent = err.message;
+      errEl.style.display = 'block';
+      toast(err.message);
+      btn.disabled = false;
+      btn.textContent = '登录';
+    }
   };
 }
 
@@ -528,13 +541,14 @@ window.openAddChannelModal = () => {
     r2: '<label>对象键前缀（可选）</label><input id="cfPrefix" value="uploads">',
     telegram: '<label>Bot Token</label><input id="cfBotToken" placeholder="123456:ABC..."><label>Chat ID / 频道 ID</label><input id="cfChatId" placeholder="-1001234567890"><label>自定义 API 反代（可选）</label><input id="cfApiBase" placeholder="https://api.telegram.org">',
     s3: '<label>Endpoint</label><input id="cfEndpoint" placeholder="https://s3.amazonaws.com"><label>Bucket</label><input id="cfBucket"><label>Region</label><input id="cfRegion" value="auto"><label>Access Key ID</label><input id="cfAk"><label>Secret Access Key</label><input id="cfSk" type="password"><label>对象前缀（可选）</label><input id="cfPrefix" value="uploads">',
-    webdav: '<label>WebDAV URL</label><input id="cfUrl" placeholder="https://dav.example.com/dav"><label>用户名</label><input id="cfUser"><label>密码</label><input id="cfPass" type="password"><label>基础目录（可选）</label><input id="cfBasePath" value="uploads">'
+    webdav: '<label>WebDAV URL</label><input id="cfUrl" placeholder="https://dav.example.com/dav"><label>用户名</label><input id="cfUser"><label>密码</label><input id="cfPass" type="password"><label>基础目录（可选）</label><input id="cfBasePath" value="uploads">',
+    huggingface: '<label>Access Token（需 Write 权限）</label><input id="cfHfToken" type="password" placeholder="hf_..."><label>仓库名（用户名/仓库名）</label><input id="cfHfRepo" placeholder="username/my-drive"><label>仓库类型</label><select id="cfHfType"><option value="dataset" selected>Dataset（数据集，推荐）</option><option value="model">Model（模型）</option><option value="space">Space</option></select><label>分支</label><input id="cfHfBranch" value="main"><label>目录前缀（可选）</label><input id="cfPrefix" value="uploads"><label>自定义反代地址（可选）</label><input id="cfApiBase" placeholder="https://huggingface.co">'
   };
   openModal(\`
     <h3 style="margin:0 0 10px">新增存储渠道</h3>
-    <label>渠道名称</label><input id="chName" placeholder="例如：Telegram 图床 / MinIO S3">
+    <label>渠道名称</label><input id="chName" placeholder="例如：Telegram 图床 / Hugging Face">
     <label>渠道类型</label>
-    <select id="chType"><option value="r2">Cloudflare R2</option><option value="telegram">Telegram Bot</option><option value="s3">S3 兼容存储</option><option value="webdav">WebDAV</option></select>
+    <select id="chType"><option value="r2">Cloudflare R2</option><option value="telegram">Telegram Bot</option><option value="s3">S3 兼容存储</option><option value="webdav">WebDAV</option><option value="huggingface">Hugging Face</option></select>
     <div id="chFields">\${fieldsByType.r2}</div>
     <label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input id="chDef" type="checkbox" style="width:auto"> 设为默认上传渠道</label>
     <div class="row" style="margin-top:16px;justify-content:flex-end">
@@ -550,6 +564,7 @@ window.openAddChannelModal = () => {
     if (type === 'telegram') config = { botToken: $('#cfBotToken').value.trim(), chatId: $('#cfChatId').value.trim(), apiBase: $('#cfApiBase').value.trim() };
     if (type === 's3') config = { endpoint: $('#cfEndpoint').value.trim(), bucket: $('#cfBucket').value.trim(), region: $('#cfRegion').value.trim() || 'auto', accessKeyId: $('#cfAk').value.trim(), secretAccessKey: $('#cfSk').value.trim(), prefix: $('#cfPrefix').value.trim() };
     if (type === 'webdav') config = { url: $('#cfUrl').value.trim(), username: $('#cfUser').value.trim(), password: $('#cfPass').value, basePath: $('#cfBasePath').value.trim() };
+    if (type === 'huggingface') config = { token: $('#cfHfToken').value.trim(), repo: $('#cfHfRepo').value.trim(), repoType: $('#cfHfType').value, branch: $('#cfHfBranch').value.trim() || 'main', prefix: $('#cfPrefix').value.trim(), apiBase: $('#cfApiBase').value.trim() };
     try {
       await api('/api/admin/channels', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: $('#chName').value.trim(), type, config, is_default: $('#chDef').checked }) });
       closeModal(); toast('渠道已添加'); await boot(false); loadAdmin();

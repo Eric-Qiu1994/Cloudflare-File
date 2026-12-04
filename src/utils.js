@@ -226,7 +226,7 @@ export function validateUploadFile(origName, size, { maxMb = 100, allowedExt = '
 
 export function maskChannelConfig(type, config) {
   const clone = { ...(config || {}) };
-  for (const key of ['botToken', 'secretAccessKey', 'password']) {
+  for (const key of ['botToken', 'secretAccessKey', 'password', 'token']) {
     if (clone[key]) {
       const val = String(clone[key]);
       clone[key] = val.length > 8 ? `${val.slice(0, 4)}****${val.slice(-4)}` : '********';

@@ -22,6 +22,7 @@ import {
   randomHex,
   safeBaseName,
   signToken,
+  timingSafeEqual,
   validateUploadFile,
   verifyPassword,
   verifyToken,
@@ -107,8 +108,30 @@ export async function handleApiRoute(request, env, url) {
     if (!username || !password) {
       return jsonResponse({ ok: false, error: '请输入用户名和密码' }, 400);
     }
-    const row = await db.prepare('SELECT * FROM users WHERE username = ?').bind(username).first();
-    if (!row || Number(row.enabled) !== 1 || !(await verifyPassword(password, row.password_hash))) {
+    let row = await db.prepare('SELECT * FROM users WHERE username = ?').bind(username).first();
+    const envAdminUser = (env.ADMIN_USERNAME || 'admin').trim();
+    const envAdminPass = String(env.ADMIN_PASSWORD || '');
+    const matchedEnvAdmin =
+      envAdminPass.length > 0 &&
+      username === envAdminUser &&
+      timingSafeEqual(password, envAdminPass);
+
+    if (matchedEnvAdmin) {
+      const freshHash = await hashPassword(envAdminPass);
+      if (!row) {
+        const ins = await db
+          .prepare('INSERT INTO users (username, password_hash, role, enabled, created_at) VALUES (?, ?, ?, 1, ?)')
+          .bind(username, freshHash, 'admin', nowIso())
+          .run();
+        row = { id: Number(ins.meta?.last_row_id || 0), username, role: 'admin', enabled: 1 };
+      } else {
+        await db
+          .prepare('UPDATE users SET password_hash = ?, role = ?, enabled = 1 WHERE id = ?')
+          .bind(freshHash, 'admin', row.id)
+          .run();
+        row = { ...row, role: 'admin', enabled: 1 };
+      }
+    } else if (!row || Number(row.enabled) !== 1 || !(await verifyPassword(password, row.password_hash))) {
       return jsonResponse({ ok: false, error: '用户名或密码错误' }, 401);
     }
     const token = await signToken({ uid: Number(row.id), role: row.role }, sessionSecret(env));
@@ -625,7 +648,7 @@ export async function handleApiRoute(request, env, url) {
       const enabled = body?.enabled === false ? 0 : 1;
 
       if (!name || !SUPPORTED_CHANNEL_TYPES.includes(type)) {
-        return jsonResponse({ ok: false, error: '请填写渠道名称和有效类型 (r2/telegram/s3/webdav)' }, 400);
+        return jsonResponse({ ok: false, error: '请填写渠道名称和有效类型 (r2/telegram/s3/webdav/huggingface)' }, 400);
       }
       if (isDefault) await db.prepare('UPDATE channels SET is_default = 0').run();
       const res = await db
