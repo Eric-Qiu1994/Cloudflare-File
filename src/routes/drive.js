@@ -599,6 +599,152 @@ export async function handleApiRoute(request, env, url) {
     return jsonResponse({ ok: true });
   }
 
+  // Check duplicate filename in folder & suggest renamed variant
+  if (path === '/api/files/exists' && method === 'GET') {
+    const folderIdRaw = url.searchParams.get('folder_id');
+    const folderId = folderIdRaw ? Number(folderIdRaw) || null : null;
+    const origName = safeBaseName(String(url.searchParams.get('name') || '').trim());
+    if (!origName) return jsonResponse({ ok: false, error: '缺少文件名' }, 400);
+
+    const existing = folderId
+      ? await db.prepare('SELECT id, original_name FROM files WHERE folder_id = ? AND original_name = ? ORDER BY id DESC LIMIT 1').bind(folderId, origName).first()
+      : await db.prepare('SELECT id, original_name FROM files WHERE folder_id IS NULL AND original_name = ? ORDER BY id DESC LIMIT 1').bind(origName).first();
+
+    if (!existing) return jsonResponse({ ok: true, exists: false });
+
+    const { results: siblings } = folderId
+      ? await db.prepare('SELECT original_name FROM files WHERE folder_id = ?').bind(folderId).all()
+      : await db.prepare('SELECT original_name FROM files WHERE folder_id IS NULL').all();
+    const usedNames = new Set((siblings || []).map((r) => r.original_name));
+    const dot = origName.lastIndexOf('.');
+    const stem = dot > 0 ? origName.slice(0, dot) : origName;
+    const suffix = dot > 0 ? origName.slice(dot) : '';
+    let idx = 1;
+    let suggested = `${stem} (${idx})${suffix}`;
+    while (usedNames.has(suggested) && idx < 500) {
+      idx++;
+      suggested = `${stem} (${idx})${suffix}`;
+    }
+    return jsonResponse({
+      ok: true,
+      exists: true,
+      existing_id: Number(existing.id),
+      suggested_name: suggested,
+    });
+  }
+
+  // R2 Multipart Upload (bypasses 100MB single-request & 128MB Worker memory limits)
+  if (path === '/api/files/multipart/init' && method === 'POST') {
+    const body = await readJson(request);
+    const origName = safeBaseName(String(body?.filename || '').trim());
+    const size = Number(body?.size || 0);
+    if (!origName || size <= 0) {
+      return jsonResponse({ ok: false, error: '无效的文件名或文件大小' }, 400);
+    }
+    const ext = getExtension(origName);
+    if (ext && BLOCKED_EXTENSIONS.has(ext)) {
+      return jsonResponse({ ok: false, error: '不允许上传该后缀文件' }, 400);
+    }
+    const channelId = body?.channel_id ? Number(body.channel_id) : null;
+    let channel;
+    try {
+      channel = await resolveUploadChannel(db, env, channelId);
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message }, 400);
+    }
+    if (channel.type !== 'r2' || !env.R2_BUCKET) {
+      return jsonResponse({ ok: false, error: '超过 20 MB 的分片上传目前仅支持 Cloudflare R2 渠道' }, 400);
+    }
+    const savedName = generateSavedName(origName);
+    const prefix = (channel.config?.prefix || '').replace(/^\/+|\/+$/g, '');
+    const storageKey = prefix ? `${prefix}/${savedName}` : savedName;
+    const mime = guessMimeType(origName, String(body?.mime_type || ''));
+    const mp = await env.R2_BUCKET.createMultipartUpload(storageKey, {
+      httpMetadata: { contentType: mime },
+    });
+    return jsonResponse({
+      ok: true,
+      upload_id: mp.uploadId,
+      storage_key: storageKey,
+      saved_name: savedName,
+      channel_id: channel.id,
+      mime_type: mime,
+    });
+  }
+
+  if (path === '/api/files/multipart/part' && method === 'PUT') {
+    if (!env.R2_BUCKET) return jsonResponse({ ok: false, error: 'R2_BUCKET 未绑定' }, 400);
+    const uploadId = url.searchParams.get('upload_id') || '';
+    const storageKey = url.searchParams.get('storage_key') || '';
+    const partNumber = Number(url.searchParams.get('part_number') || 0);
+    if (!uploadId || !storageKey || partNumber < 1) {
+      return jsonResponse({ ok: false, error: '缺少分片参数' }, 400);
+    }
+    const mp = env.R2_BUCKET.resumeMultipartUpload(storageKey, uploadId);
+    const part = await mp.uploadPart(partNumber, request.body);
+    return jsonResponse({ ok: true, partNumber: part.partNumber, etag: part.etag });
+  }
+
+  if (path === '/api/files/multipart/complete' && method === 'POST') {
+    if (!env.R2_BUCKET) return jsonResponse({ ok: false, error: 'R2_BUCKET 未绑定' }, 400);
+    const body = await readJson(request);
+    const { upload_id: uploadId, storage_key: storageKey, saved_name: savedName, parts } = body || {};
+    const origName = safeBaseName(String(body?.filename || '').trim());
+    const size = Number(body?.size || 0);
+    const mime = guessMimeType(origName, String(body?.mime_type || ''));
+    const folderId = body?.folder_id ? Number(body.folder_id) || null : null;
+    const channelId = body?.channel_id ? Number(body.channel_id) : null;
+    const overwriteId = body?.overwrite_file_id ? Number(body.overwrite_file_id) : 0;
+
+    if (!uploadId || !storageKey || !savedName || !origName || !Array.isArray(parts) || !parts.length) {
+      return jsonResponse({ ok: false, error: '分片合并参数不完整' }, 400);
+    }
+    const mp = env.R2_BUCKET.resumeMultipartUpload(storageKey, uploadId);
+    await mp.complete(parts.map((p) => ({ partNumber: Number(p.partNumber), etag: String(p.etag) })));
+
+    const now = nowIso();
+    if (overwriteId > 0) {
+      const oldRow = await db.prepare('SELECT * FROM files WHERE id = ?').bind(overwriteId).first();
+      if (oldRow && (user.role === 'admin' || !oldRow.owner_id || Number(oldRow.owner_id) === user.id)) {
+        try {
+          const oldChan = await resolveFileChannel(db, env, oldRow);
+          await removeFromChannel({ env, channel: oldChan, fileRow: oldRow });
+        } catch {}
+        await db
+          .prepare(
+            `UPDATE files SET original_name = ?, saved_name = ?, size = ?, mime_type = ?, channel_id = ?, channel_type = 'r2', storage_key = ?, storage_meta = '{}', created_at = ? WHERE id = ?`
+          )
+          .bind(origName, savedName, size, mime, channelId, storageKey, now, overwriteId)
+          .run();
+        return jsonResponse({
+          ok: true,
+          file: { id: overwriteId, original_name: origName, saved_name: savedName, size, mime_type: mime, folder_id: oldRow.folder_id, channel_id: channelId, channel_type: 'r2', direct_enabled: Number(oldRow.direct_enabled) === 1, url: `file/${overwriteId}/${encodeURIComponent(origName)}`, created_at: now },
+        });
+      }
+    }
+
+    const res = await db
+      .prepare(
+        `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'r2', ?, '{}', ?)`
+      )
+      .bind(origName, savedName, size, mime, folderId, user.id, channelId, storageKey, now)
+      .run();
+    const id = Number(res.meta?.last_row_id || 0);
+    return jsonResponse({
+      ok: true,
+      file: { id, original_name: origName, saved_name: savedName, size, mime_type: mime, folder_id: folderId, channel_id: channelId, channel_type: 'r2', direct_enabled: false, url: `file/${id}/${encodeURIComponent(origName)}`, created_at: now },
+    });
+  }
+
+  if (path === '/api/files/multipart/abort' && method === 'POST') {
+    const body = await readJson(request);
+    if (env.R2_BUCKET && body?.upload_id && body?.storage_key) {
+      await env.R2_BUCKET.resumeMultipartUpload(body.storage_key, body.upload_id).abort().catch(() => {});
+    }
+    return jsonResponse({ ok: true });
+  }
+
   // Upload file in Drive UI
   if (path === '/api/files/upload' && method === 'POST') {
     let formData;
@@ -613,7 +759,8 @@ export async function handleApiRoute(request, env, url) {
     }
 
     const maxMb = Math.max(1, Number(await getSetting(db, 'api_max_mb', '100')) || 100);
-    const origName = safeBaseName(uploaded.name || 'file');
+    const overrideName = formData.get('override_name');
+    const origName = safeBaseName((typeof overrideName === 'string' && overrideName.trim()) ? overrideName.trim() : (uploaded.name || 'file'));
     const bytes = new Uint8Array(await uploaded.arrayBuffer());
     const validationErr = validateUploadFile(origName, bytes.byteLength, { maxMb, allowedExt: '' });
     if (validationErr) return jsonResponse({ ok: false, error: validationErr.error }, validationErr.status);
@@ -621,6 +768,7 @@ export async function handleApiRoute(request, env, url) {
     const folderIdRaw = formData.get('folder_id');
     const folderId = folderIdRaw ? Number(folderIdRaw) || null : null;
     const channelIdRaw = formData.get('channel_id');
+    const overwriteId = Number(formData.get('overwrite_file_id') || 0) || 0;
 
     let channel;
     try {
@@ -639,6 +787,39 @@ export async function handleApiRoute(request, env, url) {
     }
 
     const now = nowIso();
+    if (overwriteId > 0) {
+      const oldRow = await db.prepare('SELECT * FROM files WHERE id = ?').bind(overwriteId).first();
+      if (oldRow && (user.role === 'admin' || !oldRow.owner_id || Number(oldRow.owner_id) === user.id)) {
+        try {
+          const oldChan = await resolveFileChannel(db, env, oldRow);
+          await removeFromChannel({ env, channel: oldChan, fileRow: oldRow });
+        } catch {}
+        await db
+          .prepare(
+            `UPDATE files SET original_name = ?, saved_name = ?, size = ?, mime_type = ?, channel_id = ?, channel_type = ?, storage_key = ?, storage_meta = ?, created_at = ? WHERE id = ?`
+          )
+          .bind(origName, savedName, bytes.byteLength, mime, channel.id, channel.type, stored.storageKey, JSON.stringify(stored.meta || {}), now, overwriteId)
+          .run();
+        return jsonResponse({
+          ok: true,
+          file: {
+            id: overwriteId,
+            original_name: origName,
+            saved_name: savedName,
+            size: bytes.byteLength,
+            mime_type: mime,
+            folder_id: oldRow.folder_id,
+            channel_id: channel.id,
+            channel_type: channel.type,
+            channel_name: channel.name,
+            direct_enabled: Number(oldRow.direct_enabled) === 1,
+            url: `file/${overwriteId}/${encodeURIComponent(origName)}`,
+            created_at: now,
+          },
+        });
+      }
+    }
+
     const res = await db
       .prepare(
         `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)

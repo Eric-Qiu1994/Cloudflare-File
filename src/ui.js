@@ -433,33 +433,170 @@ window.triggerUploadFolder = () => {
   $('#folderInput').click();
 };
 
+function getActiveChannelType() {
+  if (S.selectedChannelId) {
+    const c = S.channels.find((x) => String(x.id) === String(S.selectedChannelId));
+    return c?.type || '';
+  }
+  const def = S.channels.find((x) => x.is_default) || S.channels[0];
+  return def?.type || '';
+}
+
+function setUploadProgress(text, pct = null) {
+  const st = $('#upStatus');
+  if (!st) return;
+  st.style.display = 'block';
+  st.innerHTML = pct === null
+    ? esc(text)
+    : \`<div>\${esc(text)}</div><div class="bar" style="max-width:100%;margin-top:6px"><span style="width:\${Math.max(2, Math.min(100, pct))}%"></span></div>\`;
+}
+
+function askConflictModal(filename, suggestedName) {
+  return new Promise((resolve) => {
+    openModal(\`
+      <h3 style="margin:0 0 10px">⚠️ 文件名冲突</h3>
+      <p class="muted" style="margin:0 0 12px">当前文件夹中已存在同名文件：<strong>\${esc(filename)}</strong></p>
+      <label>重命名后的文件名（选择「重命名上传」时使用）</label>
+      <input id="cfRenameInput" value="\${esc(suggestedName)}">
+      <label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input id="cfApplyAll" type="checkbox" style="width:auto"> 对本次批量上传的其余同名文件应用相同操作</label>
+      <div class="row" style="margin-top:16px;justify-content:flex-end;gap:8px">
+        <button class="btn btn-ghost" id="cfSkip">跳过</button>
+        <button class="btn btn-ghost" id="cfRename">重命名上传</button>
+        <button class="btn" id="cfOverwrite">覆盖原文件</button>
+      </div>
+    \`);
+    const finish = (action) => {
+      const applyAll = Boolean($('#cfApplyAll')?.checked);
+      const newName = ($('#cfRenameInput')?.value || '').trim() || suggestedName;
+      closeModal();
+      resolve({ action, newName, applyAll });
+    };
+    $('#cfSkip').onclick = () => finish('skip');
+    $('#cfRename').onclick = () => finish('rename');
+    $('#cfOverwrite').onclick = () => finish('overwrite');
+  });
+}
+
+async function resolveConflict(filename, folderId, batchPolicy) {
+  const qs = new URLSearchParams({ name: filename });
+  if (folderId) qs.set('folder_id', String(folderId));
+  const check = await api('/api/files/exists?' + qs.toString());
+  if (!check.exists) return { action: 'upload', filename, overwriteId: 0 };
+
+  let choice;
+  if (batchPolicy.mode) {
+    choice = { action: batchPolicy.mode, newName: check.suggested_name, applyAll: true };
+  } else {
+    choice = await askConflictModal(filename, check.suggested_name);
+    if (choice.applyAll) batchPolicy.mode = choice.action;
+  }
+  if (choice.action === 'skip') return { action: 'skip' };
+  if (choice.action === 'overwrite') return { action: 'upload', filename, overwriteId: check.existing_id };
+  return { action: 'upload', filename: choice.newName, overwriteId: 0 };
+}
+
+async function uploadSingleFile(file, targetFolderId, label, resolved) {
+  const CHUNK_THRESHOLD = 20 * 1024 * 1024; // 20 MB
+  const CHUNK_SIZE = 10 * 1024 * 1024;      // 10 MB per part (R2 minimum 5 MB)
+  const chanType = getActiveChannelType();
+
+  if (file.size > CHUNK_THRESHOLD && chanType === 'r2') {
+    setUploadProgress(\`\${label} · 初始化分片上传 (\${fmtSize(file.size)})...\`, 1);
+    const init = await api('/api/files/multipart/init', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        filename: resolved.filename,
+        size: file.size,
+        mime_type: file.type || '',
+        folder_id: targetFolderId,
+        channel_id: S.selectedChannelId ? Number(S.selectedChannelId) : null,
+      })
+    });
+    const totalParts = Math.ceil(file.size / CHUNK_SIZE);
+    const parts = [];
+    try {
+      for (let partNum = 1; partNum <= totalParts; partNum++) {
+        const start = (partNum - 1) * CHUNK_SIZE;
+        const end = Math.min(file.size, start + CHUNK_SIZE);
+        const chunk = file.slice(start, end);
+        const pct = Math.round(((partNum - 1) / totalParts) * 95);
+        setUploadProgress(\`\${label} · 分片 \${partNum}/\${totalParts} (\${pct}%)\`, pct);
+        const pQs = new URLSearchParams({
+          upload_id: init.upload_id,
+          storage_key: init.storage_key,
+          part_number: String(partNum),
+        });
+        const pRes = await api('/api/files/multipart/part?' + pQs.toString(), {
+          method: 'PUT',
+          body: chunk,
+        });
+        parts.push({ partNumber: pRes.partNumber, etag: pRes.etag });
+      }
+      setUploadProgress(\`\${label} · 合并分片中...\`, 98);
+      await api('/api/files/multipart/complete', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          upload_id: init.upload_id,
+          storage_key: init.storage_key,
+          saved_name: init.saved_name,
+          filename: resolved.filename,
+          size: file.size,
+          mime_type: init.mime_type,
+          folder_id: targetFolderId,
+          channel_id: init.channel_id,
+          parts,
+          overwrite_file_id: resolved.overwriteId || 0,
+        })
+      });
+      setUploadProgress(\`\${label} · 上传完成 (100%)\`, 100);
+      return;
+    } catch (err) {
+      await fetch('/api/files/multipart/abort', {
+        method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upload_id: init.upload_id, storage_key: init.storage_key })
+      }).catch(() => {});
+      throw err;
+    }
+  }
+
+  setUploadProgress(\`\${label} (\${fmtSize(file.size)})...\`, 30);
+  const fd = new FormData();
+  fd.append('file', file);
+  if (resolved.filename !== file.name) fd.append('override_name', resolved.filename);
+  if (resolved.overwriteId) fd.append('overwrite_file_id', String(resolved.overwriteId));
+  if (targetFolderId) fd.append('folder_id', String(targetFolderId));
+  if (S.selectedChannelId) fd.append('channel_id', String(S.selectedChannelId));
+  await api('/api/files/upload', { method: 'POST', body: fd });
+}
+
 async function uploadFiles(fileList) {
   if (!fileList || !fileList.length) return;
-  const st = $('#upStatus');
-  st.style.display = 'block';
-  let ok = 0;
+  const batchPolicy = { mode: null };
+  let ok = 0, skipped = 0;
   for (let i = 0; i < fileList.length; i++) {
     const f = fileList[i];
-    st.textContent = \`正在上传 (\${i + 1}/\${fileList.length}): \${f.name}...\`;
-    const fd = new FormData();
-    fd.append('file', f);
-    if (S.folderId) fd.append('folder_id', String(S.folderId));
-    if (S.selectedChannelId) fd.append('channel_id', String(S.selectedChannelId));
+    const label = \`正在上传 (\${i + 1}/\${fileList.length}): \${f.name}\`;
     try {
-      await api('/api/files/upload', { method: 'POST', body: fd });
+      const resolved = await resolveConflict(f.name, S.folderId, batchPolicy);
+      if (resolved.action === 'skip') { skipped++; continue; }
+      await uploadSingleFile(f, S.folderId, label, resolved);
       ok++;
     } catch (e) { toast(f.name + ': ' + e.message); }
   }
-  st.textContent = \`上传完成：\${ok}/\${fileList.length} 个文件\`;
-  toast(\`成功上传 \${ok} 个文件\`);
+  setUploadProgress(\`上传完成：成功 \${ok} 个\${skipped ? '，跳过 ' + skipped + ' 个' : ''}\`, 100);
+  toast(\`上传完成：成功 \${ok} 个\${skipped ? '，跳过 ' + skipped + ' 个' : ''}\`);
   await loadDrive();
 }
 
 async function uploadFolderFiles(fileList) {
   if (!fileList || !fileList.length) return;
-  const st = $('#upStatus');
-  st.style.display = 'block';
+  const batchPolicy = { mode: null };
+  const allFoldersRes = await api('/api/folders/all').catch(() => ({ folders: [] }));
+  const existingFolders = allFoldersRes.folders || [];
   const folderCache = new Map();
+  const findExistingFolder = (parentId, name) =>
+    existingFolders.find((x) => (x.parent_id || null) === (parentId || null) && x.name === name);
+
   const ensureDir = async (relParts) => {
     let parentId = S.folderId;
     let key = '';
@@ -469,33 +606,37 @@ async function uploadFolderFiles(fileList) {
         parentId = folderCache.get(key);
         continue;
       }
-      const created = await api('/api/folders', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name: part, parent_id: parentId })
-      });
-      parentId = created.id;
+      const hit = findExistingFolder(parentId, part);
+      if (hit) {
+        parentId = hit.id;
+      } else {
+        const created = await api('/api/folders', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: part, parent_id: parentId })
+        });
+        parentId = created.id;
+        existingFolders.push({ id: created.id, name: part, parent_id: parentId });
+      }
       folderCache.set(key, parentId);
     }
     return parentId;
   };
-  let ok = 0;
+  let ok = 0, skipped = 0;
   for (let i = 0; i < fileList.length; i++) {
     const f = fileList[i];
     const rel = (f.webkitRelativePath || f.name).split('/').filter(Boolean);
     const dirParts = rel.length > 1 ? rel.slice(0, -1) : [];
-    st.textContent = \`正在上传文件夹 (\${i + 1}/\${fileList.length}): \${f.webkitRelativePath || f.name}...\`;
+    const label = \`正在上传文件夹 (\${i + 1}/\${fileList.length}): \${f.webkitRelativePath || f.name}\`;
     try {
       const targetFolderId = dirParts.length ? await ensureDir(dirParts) : S.folderId;
-      const fd = new FormData();
-      fd.append('file', f);
-      if (targetFolderId) fd.append('folder_id', String(targetFolderId));
-      if (S.selectedChannelId) fd.append('channel_id', String(S.selectedChannelId));
-      await api('/api/files/upload', { method: 'POST', body: fd });
+      const resolved = await resolveConflict(f.name, targetFolderId, batchPolicy);
+      if (resolved.action === 'skip') { skipped++; continue; }
+      await uploadSingleFile(f, targetFolderId, label, resolved);
       ok++;
     } catch (e) { toast(f.name + ': ' + e.message); }
   }
-  st.textContent = \`文件夹上传完成：\${ok}/\${fileList.length} 个文件\`;
-  toast(\`成功上传 \${ok} 个文件\`);
+  setUploadProgress(\`文件夹上传完成：成功 \${ok} 个\${skipped ? '，跳过 ' + skipped + ' 个' : ''}\`, 100);
+  toast(\`文件夹上传完成：成功 \${ok} 个\${skipped ? '，跳过 ' + skipped + ' 个' : ''}\`);
   await loadDrive();
 }
 

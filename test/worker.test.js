@@ -35,6 +35,8 @@ function createMockD1() {
 
 function createMockR2() {
   const store = new Map();
+  const uploads = new Map();
+  let seq = 1;
   return {
     store,
     async put(key, value, opts = {}) {
@@ -55,6 +57,35 @@ function createMockR2() {
     },
     async list() {
       return { objects: [...store.keys()].map((key) => ({ key })) };
+    },
+    async createMultipartUpload(key, opts = {}) {
+      const uploadId = `mp-${seq++}`;
+      uploads.set(uploadId, { key, httpMetadata: opts.httpMetadata || {}, parts: new Map() });
+      return { uploadId, key };
+    },
+    resumeMultipartUpload(key, uploadId) {
+      return {
+        async uploadPart(partNumber, stream) {
+          const rec = uploads.get(uploadId);
+          const buf = new Uint8Array(await new Response(stream).arrayBuffer());
+          rec.parts.set(partNumber, buf);
+          return { partNumber, etag: `etag-${partNumber}` };
+        },
+        async complete(parts) {
+          const rec = uploads.get(uploadId);
+          const sorted = [...parts].sort((a, b) => a.partNumber - b.partNumber);
+          const chunks = sorted.map((p) => rec.parts.get(p.partNumber));
+          const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+          const merged = new Uint8Array(total);
+          let off = 0;
+          for (const c of chunks) { merged.set(c, off); off += c.byteLength; }
+          store.set(key, { bytes: merged, httpMetadata: rec.httpMetadata });
+          uploads.delete(uploadId);
+        },
+        async abort() {
+          uploads.delete(uploadId);
+        },
+      };
     },
   };
 }
@@ -878,5 +909,105 @@ describe('Cloudflare-File Worker', () => {
       env
     );
     assert.equal(delRes.status, 200);
+  });
+
+  it('supports R2 multipart chunked upload and duplicate filename conflict check/overwrite/rename', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    // 1. Multipart upload: init -> 2 parts -> complete
+    const init = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/files/multipart/init', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ filename: 'big.bin', size: 10, mime_type: 'application/octet-stream' }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(init.ok, true);
+
+    const p1 = await (
+      await worker.fetch(
+        new Request(`https://drive.test/api/files/multipart/part?upload_id=${init.upload_id}&storage_key=${encodeURIComponent(init.storage_key)}&part_number=1`, {
+          method: 'PUT',
+          headers: auth,
+          body: 'HELLO',
+        }),
+        env
+      )
+    ).json();
+    const p2 = await (
+      await worker.fetch(
+        new Request(`https://drive.test/api/files/multipart/part?upload_id=${init.upload_id}&storage_key=${encodeURIComponent(init.storage_key)}&part_number=2`, {
+          method: 'PUT',
+          headers: auth,
+          body: 'WORLD',
+        }),
+        env
+      )
+    ).json();
+
+    const comp = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/files/multipart/complete', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            upload_id: init.upload_id,
+            storage_key: init.storage_key,
+            saved_name: init.saved_name,
+            filename: 'big.bin',
+            size: 10,
+            mime_type: init.mime_type,
+            channel_id: init.channel_id,
+            parts: [p1, p2],
+          }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(comp.ok, true);
+
+    const dl1 = await worker.fetch(new Request(`https://drive.test/api/files/${comp.file.id}/download`, { headers: auth }), env);
+    assert.equal(await dl1.text(), 'HELLOWORLD');
+
+    // 2. Conflict check detects big.bin and suggests big (1).bin
+    const existsRes = await (
+      await worker.fetch(new Request('https://drive.test/api/files/exists?name=big.bin', { headers: auth }), env)
+    ).json();
+    assert.equal(existsRes.exists, true);
+    assert.equal(existsRes.existing_id, comp.file.id);
+    assert.equal(existsRes.suggested_name, 'big (1).bin');
+
+    // 3. Overwrite existing file preserves ID and replaces content
+    const fdOver = new FormData();
+    fdOver.append('file', new File(['REPLACED'], 'big.bin'));
+    fdOver.append('overwrite_file_id', String(existsRes.existing_id));
+    const overRes = await (
+      await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fdOver }), env)
+    ).json();
+    assert.equal(overRes.file.id, comp.file.id);
+    const dl2 = await worker.fetch(new Request(`https://drive.test/api/files/${comp.file.id}/download`, { headers: auth }), env);
+    assert.equal(await dl2.text(), 'REPLACED');
+
+    // 4. Rename upload creates second file with suggested name
+    const fdRen = new FormData();
+    fdRen.append('file', new File(['COPY'], 'big.bin'));
+    fdRen.append('override_name', existsRes.suggested_name);
+    const renRes = await (
+      await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fdRen }), env)
+    ).json();
+    assert.equal(renRes.file.original_name, 'big (1).bin');
   });
 });
