@@ -172,6 +172,7 @@ export async function handleApiRoute(request, env, url) {
     if (!user) return jsonResponse({ ok: true, authenticated: false, site_title: siteTitle });
     const editableRaw = await getSetting(db, 'editable_ext', 'txt,md,json,yml,yaml,xml,csv,ini,conf,cfg,env,key,log,toml');
     const editableExt = editableRaw.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
+    const onedriveChunkMb = Math.max(5, Math.min(60, Number(await getSetting(db, 'onedrive_chunk_mb', '30')) || 30));
     const { results: channels } = await db
       .prepare('SELECT id, name, type, is_default, enabled FROM channels WHERE enabled = 1 ORDER BY is_default DESC, id ASC')
       .all();
@@ -181,6 +182,7 @@ export async function handleApiRoute(request, env, url) {
       user,
       site_title: siteTitle,
       editable_ext: editableExt,
+      onedrive_chunk_mb: onedriveChunkMb,
       channels: (channels || []).map((c) => ({
         id: Number(c.id),
         name: c.name,
@@ -705,7 +707,7 @@ export async function handleApiRoute(request, env, url) {
     const channelId = body?.channel_id ? Number(body.channel_id) : null;
     const folderId = body?.folder_id ? Number(body.folder_id) || null : null;
     const overwriteId = body?.overwrite_file_id ? Number(body.overwrite_file_id) : 0;
-    const chunkSize = Math.max(5 * 1024 * 1024, Number(body?.chunk_size || 5 * 1024 * 1024));
+    let chunkSize = Math.max(5 * 1024 * 1024, Number(body?.chunk_size || 5 * 1024 * 1024));
     let channel;
     try {
       channel = await resolveUploadChannel(db, env, channelId);
@@ -717,6 +719,11 @@ export async function handleApiRoute(request, env, url) {
     const isOneDrive = channel.type === 'onedrive';
     if (!isR2 && !isS3 && !isOneDrive) {
       return jsonResponse({ ok: false, error: `渠道类型 ${channel.type} 暂不支持通用分片断点续传` }, 400);
+    }
+    if (isOneDrive) {
+      // OneDrive requires chunk size to be a multiple of 320 KiB and <= 60 MiB
+      const unit = 327680;
+      chunkSize = Math.min(60 * 1024 * 1024, Math.max(unit, Math.round(chunkSize / unit) * unit));
     }
 
     const rawFp = String(body?.fingerprint || '').trim();
@@ -1738,6 +1745,10 @@ export async function handleApiRoute(request, env, url) {
       if (body?.api_max_mb !== undefined) {
         const maxMb = parseMaxMb(body.api_max_mb, 0);
         await setSetting(db, 'api_max_mb', String(maxMb));
+      }
+      if (body?.onedrive_chunk_mb !== undefined) {
+        const odChunkMb = Math.max(5, Math.min(60, Math.floor(Number(body.onedrive_chunk_mb) || 30)));
+        await setSetting(db, 'onedrive_chunk_mb', String(odChunkMb));
       }
       if (body?.site_title !== undefined) {
         await setSetting(db, 'site_title', String(body.site_title).trim() || 'Cloudflare-File 私有云盘');

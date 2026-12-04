@@ -114,6 +114,7 @@ const S = {
   siteTitle: ${JSON.stringify(siteTitle)},
   channels: [],
   editableExt: [],
+  onedriveChunkMb: 30,
   transfers: [],
   serverSessions: [],
   txSeq: 1,
@@ -843,9 +844,11 @@ window.removeSelectedTransfers = () => { removeTxList((t) => t.selected); };
 
 async function runSingleTransfer(tx, batchPolicy, folderCtx) {
   const CHUNK_THRESHOLD = 10 * 1024 * 1024;
-  // OneDrive requires sequential parts -> use 30MB (96 * 320KiB) chunks + direct browser PUT to eliminate proxy pause;
+  // OneDrive requires sequential parts (320 KiB multiple, 5–60 MB configurable in Admin Settings);
   // R2 & S3 support 4-thread parallel uploads -> use 5MB chunks for smooth parallelism & resume
-  const DEFAULT_CHUNK_SIZE = tx.channelType === 'onedrive' ? 30 * 1024 * 1024 : 5 * 1024 * 1024;
+  const odUnit = 327680;
+  const odBytes = Math.min(60 * 1024 * 1024, Math.max(odUnit, Math.round(((S.onedriveChunkMb || 30) * 1024 * 1024) / odUnit) * odUnit));
+  const DEFAULT_CHUNK_SIZE = tx.channelType === 'onedrive' ? odBytes : 5 * 1024 * 1024;
   const CHUNK_CONCURRENCY = tx.channelType === 'onedrive' ? 1 : 4;
 
   let targetFolderId = tx.baseFolderId;
@@ -1794,7 +1797,8 @@ function renderProfile() {
         <div class="row"><input id="cToken" value="\${esc(cfg.api_token||'')}" style="flex:1"><button type="button" class="btn btn-ghost" onclick="regenToken()">重新生成</button></div>
         <div class="row">
           <div style="flex:1"><label>允许的后缀（逗号分隔，留空不限）</label><input id="cExt" value="\${esc(cfg.api_allowed_ext||'')}"></div>
-          <div style="width:200px"><label>单文件上限 (MB，0 为不限)</label><input id="cMax" type="number" min="0" value="\${esc(cfg.api_max_mb ?? '100')}"></div>
+          <div style="width:190px"><label>单文件上限 (MB，0 为不限)</label><input id="cMax" type="number" min="0" value="\${esc(cfg.api_max_mb ?? '100')}"></div>
+          <div style="width:210px"><label>OneDrive 单分片 (MB，5–60)</label><input id="cOdChunk" type="number" min="5" max="60" value="\${esc(cfg.onedrive_chunk_mb ?? '30')}"></div>
         </div>
         <div style="margin-top:14px"><button class="btn" type="submit">保存设置</button></div>
       </form>
@@ -1883,10 +1887,12 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
             api_enabled: $('#cEnabled').checked,
             api_token: $('#cToken').value,
             api_allowed_ext: $('#cExt').value,
-            api_max_mb: Number($('#cMax').value)
+            api_max_mb: Number($('#cMax').value),
+            onedrive_chunk_mb: Number($('#cOdChunk').value)
           })
         });
         S.editableExt = $('#cEditExt').value.toLowerCase().replace(/[^a-z0-9,]/g, '').split(',').filter(Boolean);
+        S.onedriveChunkMb = Math.max(5, Math.min(60, Math.floor(Number($('#cOdChunk').value) || 30)));
         toast('设置已保存');
         loadProfile();
       } catch (err) { toast(err.message); }
@@ -2158,6 +2164,7 @@ async function boot(render = true) {
   S.user = me.user;
   S.channels = me.channels || [];
   S.editableExt = me.editable_ext || [];
+  S.onedriveChunkMb = me.onedrive_chunk_mb || 30;
   if (render) switchView(S.view);
 }
 boot();
