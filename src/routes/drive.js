@@ -13,6 +13,7 @@ import {
   buildContentDisposition,
   generateSavedName,
   getCookie,
+  getExtension,
   guessMimeType,
   hashPassword,
   jsonResponse,
@@ -155,6 +156,8 @@ export async function handleApiRoute(request, env, url) {
     const user = await getCurrentUser(request, env);
     const siteTitle = await getSetting(db, 'site_title', env.SITE_TITLE || 'Cloudflare-File 私有云盘');
     if (!user) return jsonResponse({ ok: true, authenticated: false, site_title: siteTitle });
+    const editableRaw = await getSetting(db, 'editable_ext', 'txt,md,json,yml,yaml,xml,csv,ini,conf,cfg,env,key,log,toml');
+    const editableExt = editableRaw.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
     const { results: channels } = await db
       .prepare('SELECT id, name, type, is_default, enabled FROM channels WHERE enabled = 1 ORDER BY is_default DESC, id ASC')
       .all();
@@ -163,6 +166,7 @@ export async function handleApiRoute(request, env, url) {
       authenticated: true,
       user,
       site_title: siteTitle,
+      editable_ext: editableExt,
       channels: (channels || []).map((c) => ({
         id: Number(c.id),
         name: c.name,
@@ -491,13 +495,55 @@ export async function handleApiRoute(request, env, url) {
     });
   }
 
-  // Download or preview file
-  const fileActionMatch = path.match(/^\/api\/files\/(\d+)(?:\/(download))?$/);
+  // Download, preview, edit content, update metadata, or delete file
+  const fileActionMatch = path.match(/^\/api\/files\/(\d+)(?:\/(download|content))?$/);
   if (fileActionMatch) {
     const id = Number(fileActionMatch[1]);
     const sub = fileActionMatch[2] || '';
     const row = await db.prepare('SELECT * FROM files WHERE id = ?').bind(id).first();
     if (!row) return jsonResponse({ ok: false, error: '文件不存在' }, 404);
+
+    if (sub === 'content' && method === 'PUT') {
+      if (user.role !== 'admin' && row.owner_id && Number(row.owner_id) !== user.id) {
+        return jsonResponse({ ok: false, error: '无权编辑此文件' }, 403);
+      }
+      const editableRaw = await getSetting(db, 'editable_ext', 'txt,md,json,yml,yaml,xml,csv,ini,conf,cfg,env,key,log,toml');
+      const allowedSet = new Set(editableRaw.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean));
+      const ext = getExtension(row.original_name);
+      if (!ext || !allowedSet.has(ext)) {
+        return jsonResponse({ ok: false, error: `后缀 .${ext || '(无)'} 未在管理员允许的在线编辑列表中` }, 403);
+      }
+      const body = await readJson(request);
+      if (!body || typeof body.content !== 'string') {
+        return jsonResponse({ ok: false, error: '缺少文本内容 content' }, 400);
+      }
+      const bytes = new TextEncoder().encode(body.content);
+      if (bytes.byteLength > 5 * 1024 * 1024) {
+        return jsonResponse({ ok: false, error: '在线编辑单文件上限为 5 MB' }, 413);
+      }
+      try {
+        const channel = await resolveFileChannel(db, env, row);
+        const stored = await uploadToChannel({
+          env,
+          channel,
+          key: row.saved_name,
+          bytes,
+          filename: row.original_name,
+          mimeType: row.mime_type || 'text/plain; charset=utf-8',
+        });
+        // For immutable backends (e.g. Telegram) where storage_key changes, clean up old object best-effort
+        if (stored.storageKey !== row.storage_key) {
+          await removeFromChannel({ env, channel, fileRow: row }).catch(() => {});
+        }
+        await db
+          .prepare('UPDATE files SET size = ?, storage_key = ?, storage_meta = ? WHERE id = ?')
+          .bind(bytes.byteLength, stored.storageKey, JSON.stringify(stored.meta || {}), id)
+          .run();
+        return jsonResponse({ ok: true, file: { id, size: bytes.byteLength } });
+      } catch (err) {
+        return jsonResponse({ ok: false, error: err.message || '保存文件失败' }, 502);
+      }
+    }
 
     if (sub === 'download' && method === 'GET') {
       const inline = url.searchParams.get('inline') === '1';
@@ -823,6 +869,10 @@ export async function handleApiRoute(request, env, url) {
       if (body?.api_allowed_ext !== undefined) {
         const clean = String(body.api_allowed_ext).toLowerCase().replace(/[^a-z0-9,]/g, '');
         await setSetting(db, 'api_allowed_ext', clean);
+      }
+      if (body?.editable_ext !== undefined) {
+        const cleanEdit = String(body.editable_ext).toLowerCase().replace(/[^a-z0-9,]/g, '');
+        await setSetting(db, 'editable_ext', cleanEdit);
       }
       if (body?.api_max_mb !== undefined) {
         const maxMb = Math.max(1, Math.min(1024, Number(body.api_max_mb) || 100));

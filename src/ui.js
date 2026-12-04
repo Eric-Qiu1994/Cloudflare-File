@@ -91,6 +91,7 @@ const S = {
   user: null,
   siteTitle: ${JSON.stringify(siteTitle)},
   channels: [],
+  editableExt: [],
   view: 'drive', // drive | shares | profile
   profileTab: 'info', // info | password | overview | channels | users | settings
   profileStats: { files: 0, total_size: 0, shares: 0 },
@@ -143,6 +144,12 @@ function badgeClass(type) {
   if (type === 'webdav') return 'badge badge-webdav';
   if (type === 'huggingface') return 'badge badge-hf';
   return 'badge';
+}
+function isEditableFile(name) {
+  const idx = String(name || '').lastIndexOf('.');
+  if (idx <= 0) return false;
+  const ext = name.slice(idx + 1).toLowerCase();
+  return Array.isArray(S.editableExt) && S.editableExt.includes(ext);
 }
 
 // --- Public Share Page (/s/:code) ---
@@ -327,6 +334,7 @@ function renderDrive() {
       <td>
         <div class="row" style="gap:5px">
           <button class="btn btn-sm btn-ghost" onclick="previewRemote('\${esc(f.original_name)}','\${esc(f.mime_type)}','/api/files/\${f.id}/download?inline=1')">预览</button>
+          \${isEditableFile(f.original_name) ? \`<button class="btn btn-sm btn-ghost" onclick="openEditFileModal(\${f.id}, '\${esc(f.original_name)}')">编辑</button>\` : ''}
           <a class="btn btn-sm btn-ghost" href="/api/files/\${f.id}/download" style="text-decoration:none">下载</a>
           <button class="btn btn-sm btn-ghost" onclick="openMoveModal(\${f.id}, '\${esc(f.original_name)}', \${f.folder_id || 'null'})">移动</button>
           \${f.direct_enabled
@@ -415,6 +423,55 @@ window.delFolder = async (id) => {
 window.delFile = async (id) => {
   if (!confirm('确认永久删除该文件？')) return;
   try { await api('/api/files/' + id, { method: 'DELETE' }); toast('文件已删除'); loadDrive(); } catch (e) { toast(e.message); }
+};
+
+window.openEditFileModal = async (id, name) => {
+  openModal(\`<div class="row" style="margin-bottom:10px"><strong>✏️ 编辑文件：\${esc(name)}</strong><span class="spacer"></span><button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></div><div class="muted">加载文件内容中...</div>\`);
+  try {
+    const res = await fetch('/api/files/' + id + '/download?inline=1', { credentials: 'same-origin' });
+    if (!res.ok) throw new Error('读取文件失败 (' + res.status + ')');
+    const content = await res.text();
+    openModal(\`
+      <div class="row" style="margin-bottom:10px">
+        <strong>✏️ 编辑文件：\${esc(name)}</strong>
+        <span class="spacer"></span>
+        <span id="editStat" class="muted"></span>
+      </div>
+      <textarea id="editArea" style="width:100%;height:56vh;font-family:ui-monospace,SFMono-Regular,Consolas,monospace;font-size:13px;line-height:1.5;resize:vertical"></textarea>
+      <div class="row" style="margin-top:12px;justify-content:flex-end">
+        <span class="muted" style="margin-right:auto">快捷键：Ctrl + S 保存</span>
+        <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+        <button class="btn" id="editSaveBtn">保存修改</button>
+      </div>
+    \`);
+    const ta = $('#editArea');
+    ta.value = content;
+    const updateStat = () => { $('#editStat').textContent = ta.value.length + ' 字符'; };
+    updateStat();
+    ta.oninput = updateStat;
+    const doSave = async () => {
+      const btn = $('#editSaveBtn');
+      btn.disabled = true; btn.textContent = '保存中...';
+      try {
+        await api('/api/files/' + id + '/content', {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ content: ta.value })
+        });
+        closeModal();
+        toast('文件已保存');
+        loadDrive();
+      } catch (err) {
+        toast(err.message);
+        btn.disabled = false; btn.textContent = '保存修改';
+      }
+    };
+    $('#editSaveBtn').onclick = doSave;
+    ta.onkeydown = (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); doSave(); }
+    };
+  } catch (err) {
+    openModal(\`<h3 style="margin:0 0 10px">无法编辑文件</h3><p class="muted">\${esc(err.message)}</p><div class="row" style="justify-content:flex-end"><button class="btn btn-ghost" onclick="closeModal()">关闭</button></div>\`);
+  }
 };
 
 window.toggleDirect = async (id, enabled) => {
@@ -683,6 +740,8 @@ function renderProfile() {
     tabContent = \`<h3 style="margin:0 0 12px">站点与 update-file 兼容 API 设置</h3>
       <form id="cfgForm">
         <label>站点名称</label><input id="cTitle" value="\${esc(cfg.site_title||'')}">
+        <label>允许在线编辑的文件后缀（英文逗号分隔，如 txt,md,json,key,conf；留空则关闭在线编辑）</label>
+        <input id="cEditExt" value="\${esc(cfg.editable_ext||'')}" placeholder="txt,md,json,yml,yaml,key,conf,log">
         <label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input id="cEnabled" type="checkbox" style="width:auto" \${cfg.api_enabled==='1'?'checked':''}> 启用 /api.php 兼容接口</label>
         <label>API Token（支持 Bearer / X-API-Token / ?token=）</label>
         <div class="row"><input id="cToken" value="\${esc(cfg.api_token||'')}" style="flex:1"><button type="button" class="btn btn-ghost" onclick="regenToken()">重新生成</button></div>
@@ -773,12 +832,14 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
           method: 'PUT', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             site_title: $('#cTitle').value,
+            editable_ext: $('#cEditExt').value,
             api_enabled: $('#cEnabled').checked,
             api_token: $('#cToken').value,
             api_allowed_ext: $('#cExt').value,
             api_max_mb: Number($('#cMax').value)
           })
         });
+        S.editableExt = $('#cEditExt').value.toLowerCase().replace(/[^a-z0-9,]/g, '').split(',').filter(Boolean);
         toast('设置已保存');
         loadProfile();
       } catch (err) { toast(err.message); }
@@ -891,6 +952,7 @@ async function boot(render = true) {
   if (!me.authenticated) return renderLogin();
   S.user = me.user;
   S.channels = me.channels || [];
+  S.editableExt = me.editable_ext || [];
   if (render) switchView(S.view);
 }
 boot();

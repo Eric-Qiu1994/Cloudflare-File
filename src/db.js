@@ -104,6 +104,7 @@ export async function ensureInitialized(env) {
     ['api_token', defaultToken],
     ['api_allowed_ext', ''],
     ['api_max_mb', '100'],
+    ['editable_ext', 'txt,md,json,yml,yaml,xml,csv,ini,conf,cfg,env,key,log,toml'],
     ['site_title', env.SITE_TITLE || 'Cloudflare-File 私有云盘'],
   ];
   for (const [k, v] of defaults) {

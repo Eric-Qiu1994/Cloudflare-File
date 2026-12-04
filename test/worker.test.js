@@ -739,4 +739,66 @@ describe('Cloudflare-File Worker', () => {
       globalThis.fetch = origFetch2;
     }
   });
+
+  it('supports admin-configured editable file extensions and online editing', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    // Admin restricts editable extensions to only key,txt
+    const setRes = await worker.fetch(
+      new Request('https://drive.test/api/admin/settings', {
+        method: 'PUT',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ editable_ext: 'key,txt' }),
+      }),
+      env
+    );
+    assert.equal(setRes.status, 200);
+
+    // /api/auth/me exposes editable_ext list
+    const me = await (await worker.fetch(new Request('https://drive.test/api/auth/me', { headers: auth }), env)).json();
+    assert.deepEqual(me.editable_ext, ['key', 'txt']);
+
+    // Upload a .key file and a .json file
+    const fd1 = new FormData();
+    fd1.append('file', new File(['OLD-KEY'], '1.key', { type: 'text/plain' }));
+    const keyFile = (await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd1 }), env)).json()).file;
+
+    const fd2 = new FormData();
+    fd2.append('file', new File(['{"a":1}'], 'cfg.json', { type: 'application/json' }));
+    const jsonFile = (await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd2 }), env)).json()).file;
+
+    // Editing .key succeeds and persists updated content
+    const editOk = await worker.fetch(
+      new Request(`https://drive.test/api/files/${keyFile.id}/content`, {
+        method: 'PUT',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: 'UPDATED-KEY-VALUE' }),
+      }),
+      env
+    );
+    assert.equal(editOk.status, 200);
+    const dl = await worker.fetch(new Request(`https://drive.test/api/files/${keyFile.id}/download`, { headers: auth }), env);
+    assert.equal(await dl.text(), 'UPDATED-KEY-VALUE');
+
+    // Editing .json is rejected (403) because json is not in editable_ext
+    const editDenied = await worker.fetch(
+      new Request(`https://drive.test/api/files/${jsonFile.id}/content`, {
+        method: 'PUT',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content: '{"a":2}' }),
+      }),
+      env
+    );
+    assert.equal(editDenied.status, 403);
+  });
 });
