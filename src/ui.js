@@ -80,6 +80,9 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .bar > span{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--primary),var(--primary2))}
   .bar > span.warn{background:#f59e0b}
   .bar > span.full{background:var(--danger)}
+  .tool-menu{position:relative;display:inline-block}
+  .tool-dd{position:absolute;left:0;top:calc(100% + 6px);min-width:168px;background:#fff;color:var(--text);border-radius:10px;box-shadow:0 10px 28px rgba(15,23,42,.16);border:1px solid var(--border);padding:6px;display:none;z-index:55}
+  .tool-dd.open{display:block}
   .crumbs{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:13px;margin-bottom:12px}
   .crumbs a{color:var(--primary);text-decoration:none;cursor:pointer;font-weight:600}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
@@ -316,7 +319,17 @@ window.openProfileCenter = (tab = 'info') => {
   S.profileTab = tab;
   switchView('profile');
 };
-document.addEventListener('click', () => { $('#userDropdown')?.classList.remove('open'); });
+document.addEventListener('click', () => {
+  $('#userDropdown')?.classList.remove('open');
+  document.querySelectorAll('.tool-dd.open').forEach((el) => el.classList.remove('open'));
+});
+window.toggleToolMenu = (e, id) => {
+  e.stopPropagation();
+  const target = document.getElementById(id);
+  const wasOpen = target?.classList.contains('open');
+  document.querySelectorAll('.tool-dd.open').forEach((el) => el.classList.remove('open'));
+  if (target && !wasOpen) target.classList.add('open');
+};
 
 async function loadDrive() {
   const qs = new URLSearchParams();
@@ -366,21 +379,36 @@ function renderDrive() {
   ].join('') || '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px">当前目录暂无文件</td></tr>';
 
   renderShell(\`
-    <div class="card">
-      <div class="row" style="margin-bottom:12px">
-        <input id="searchBox" placeholder="搜索文件名..." value="\${esc(S.search)}" style="max-width:240px">
-        <button class="btn btn-ghost" onclick="doSearch()">搜索</button>
+    <div class="card" style="padding:14px 16px">
+      <div class="row" style="gap:8px">
+        <div class="tool-menu">
+          <button class="btn" onclick="toggleToolMenu(event, 'ddUpload')">⬆️ 上传 <span style="font-size:10px;opacity:.85">▼</span></button>
+          <div class="tool-dd" id="ddUpload">
+            <button class="dd-item" onclick="triggerUploadFile()">📄 上传文件</button>
+            <button class="dd-item" onclick="triggerUploadFolder()">📁 上传文件夹</button>
+          </div>
+        </div>
+        <button class="btn btn-ghost" onclick="createFolderPrompt()">📁 新建文件夹</button>
+        <button class="btn btn-ghost" onclick="openCreateFileModal()">📄 新建文件</button>
+        <div class="tool-menu">
+          <button class="btn btn-ghost" onclick="toggleToolMenu(event, 'ddOffline')">🌐 离线下载 <span style="font-size:10px;opacity:.8">▼</span></button>
+          <div class="tool-dd" id="ddOffline">
+            <button class="dd-item" onclick="openOfflineUrlModal()">🔗 新建链接下载任务</button>
+            <button class="dd-item" onclick="openOfflineBtModal()">🧲 新建BT任务</button>
+            <div class="dd-sep"></div>
+            <button class="dd-item" onclick="openOfflineTasksModal()">📋 查看离线下载任务</button>
+          </div>
+        </div>
         <div class="spacer"></div>
-        <select id="chanSel" style="width:auto;min-width:190px" onchange="S.selectedChannelId=this.value">
+        <input id="searchBox" placeholder="搜索文件名..." value="\${esc(S.search)}" style="max-width:200px">
+        <button class="btn btn-ghost" onclick="doSearch()">搜索</button>
+        <select id="chanSel" style="width:auto;min-width:170px" onchange="S.selectedChannelId=this.value">
           <option value="">自动使用默认渠道</option>\${chanOptions}
         </select>
-        <button class="btn btn-ghost" onclick="createFolderPrompt()">+ 新建文件夹</button>
       </div>
-      <div id="dropzone" class="dropzone">
-        <div><strong>点击或拖拽文件到此处上传</strong>（支持多文件，自动上传到所选存储渠道）</div>
-        <div id="upStatus" class="muted" style="margin-top:6px"></div>
-        <input id="fileInput" type="file" multiple style="display:none">
-      </div>
+      <div id="upStatus" class="muted" style="margin-top:8px;display:none"></div>
+      <input id="fileInput" type="file" multiple style="display:none">
+      <input id="folderInput" type="file" webkitdirectory directory multiple style="display:none">
     </div>
     <div class="card">
       <div class="crumbs">\${crumbs}</div>
@@ -391,18 +419,24 @@ function renderDrive() {
     </div>
   \`);
 
-  const dz = $('#dropzone'), fi = $('#fileInput');
-  dz.onclick = () => fi.click();
-  fi.onchange = () => uploadFiles(fi.files);
-  dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('over'); };
-  dz.ondragleave = () => dz.classList.remove('over');
-  dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove('over'); uploadFiles(e.dataTransfer.files); };
+  $('#fileInput').onchange = (e) => uploadFiles(e.target.files);
+  $('#folderInput').onchange = (e) => uploadFolderFiles(e.target.files);
   $('#searchBox').onkeydown = (e) => { if (e.key === 'Enter') doSearch(); };
 }
+
+window.triggerUploadFile = () => {
+  document.querySelectorAll('.tool-dd.open').forEach((el) => el.classList.remove('open'));
+  $('#fileInput').click();
+};
+window.triggerUploadFolder = () => {
+  document.querySelectorAll('.tool-dd.open').forEach((el) => el.classList.remove('open'));
+  $('#folderInput').click();
+};
 
 async function uploadFiles(fileList) {
   if (!fileList || !fileList.length) return;
   const st = $('#upStatus');
+  st.style.display = 'block';
   let ok = 0;
   for (let i = 0; i < fileList.length; i++) {
     const f = fileList[i];
@@ -420,6 +454,185 @@ async function uploadFiles(fileList) {
   toast(\`成功上传 \${ok} 个文件\`);
   await loadDrive();
 }
+
+async function uploadFolderFiles(fileList) {
+  if (!fileList || !fileList.length) return;
+  const st = $('#upStatus');
+  st.style.display = 'block';
+  const folderCache = new Map();
+  const ensureDir = async (relParts) => {
+    let parentId = S.folderId;
+    let key = '';
+    for (const part of relParts) {
+      key = key ? key + '/' + part : part;
+      if (folderCache.has(key)) {
+        parentId = folderCache.get(key);
+        continue;
+      }
+      const created = await api('/api/folders', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: part, parent_id: parentId })
+      });
+      parentId = created.id;
+      folderCache.set(key, parentId);
+    }
+    return parentId;
+  };
+  let ok = 0;
+  for (let i = 0; i < fileList.length; i++) {
+    const f = fileList[i];
+    const rel = (f.webkitRelativePath || f.name).split('/').filter(Boolean);
+    const dirParts = rel.length > 1 ? rel.slice(0, -1) : [];
+    st.textContent = \`正在上传文件夹 (\${i + 1}/\${fileList.length}): \${f.webkitRelativePath || f.name}...\`;
+    try {
+      const targetFolderId = dirParts.length ? await ensureDir(dirParts) : S.folderId;
+      const fd = new FormData();
+      fd.append('file', f);
+      if (targetFolderId) fd.append('folder_id', String(targetFolderId));
+      if (S.selectedChannelId) fd.append('channel_id', String(S.selectedChannelId));
+      await api('/api/files/upload', { method: 'POST', body: fd });
+      ok++;
+    } catch (e) { toast(f.name + ': ' + e.message); }
+  }
+  st.textContent = \`文件夹上传完成：\${ok}/\${fileList.length} 个文件\`;
+  toast(\`成功上传 \${ok} 个文件\`);
+  await loadDrive();
+}
+
+window.openCreateFileModal = () => {
+  openModal(\`
+    <h3 style="margin:0 0 10px">📄 新建文件</h3>
+    <label>文件名（含后缀，如 note.txt、1.key、config.json）</label>
+    <input id="nfName" placeholder="例如：note.txt">
+    <label>文件内容（可选）</label>
+    <textarea id="nfBody" style="height:220px;font-family:ui-monospace,Consolas,monospace;font-size:13px"></textarea>
+    <div class="row" style="margin-top:14px;justify-content:flex-end">
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn" id="nfSave">创建</button>
+    </div>
+  \`);
+  $('#nfSave').onclick = async () => {
+    const filename = $('#nfName').value.trim();
+    if (!filename) return toast('请输入文件名');
+    const btn = $('#nfSave');
+    btn.disabled = true; btn.textContent = '创建中...';
+    try {
+      await api('/api/files/create', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filename,
+          content: $('#nfBody').value,
+          folder_id: S.folderId,
+          channel_id: S.selectedChannelId ? Number(S.selectedChannelId) : null
+        })
+      });
+      closeModal();
+      toast('文件已创建');
+      loadDrive();
+    } catch (e) {
+      toast(e.message);
+      btn.disabled = false; btn.textContent = '创建';
+    }
+  };
+};
+
+window.openOfflineUrlModal = () => {
+  document.querySelectorAll('.tool-dd.open').forEach((el) => el.classList.remove('open'));
+  openModal(\`
+    <h3 style="margin:0 0 10px">🔗 新建链接下载任务</h3>
+    <label>文件直链（http:// 或 https://）</label>
+    <input id="olUrl" placeholder="https://example.com/file.zip">
+    <label>自定义保存文件名（留空则自动识别）</label>
+    <input id="olName" placeholder="可选，如 demo.zip">
+    <div class="muted" style="margin-top:8px">文件将直接拉取到当前目录与当前所选存储渠道（受 Workers 单次请求体上限约束）。</div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end">
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn" id="olRun">开始下载</button>
+    </div>
+  \`);
+  $('#olRun').onclick = async () => {
+    const url = $('#olUrl').value.trim();
+    if (!url) return toast('请输入下载链接');
+    const btn = $('#olRun');
+    btn.disabled = true; btn.textContent = '下载中...';
+    try {
+      await api('/api/offline-tasks', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          type: 'url',
+          url,
+          filename: $('#olName').value.trim(),
+          folder_id: S.folderId,
+          channel_id: S.selectedChannelId ? Number(S.selectedChannelId) : null
+        })
+      });
+      closeModal();
+      toast('离线下载完成');
+      loadDrive();
+    } catch (e) {
+      toast(e.message);
+      btn.disabled = false; btn.textContent = '开始下载';
+    }
+  };
+};
+
+window.openOfflineBtModal = () => {
+  document.querySelectorAll('.tool-dd.open').forEach((el) => el.classList.remove('open'));
+  openModal(\`
+    <h3 style="margin:0 0 10px">🧲 新建 BT 任务</h3>
+    <label>磁力链接（magnet:?xt=...）或种子地址</label>
+    <textarea id="btUrl" style="height:100px" placeholder="magnet:?xt=urn:btih:..."></textarea>
+    <label>任务备注名（可选）</label>
+    <input id="btName" placeholder="可选">
+    <div class="muted" style="margin-top:8px">提示：Cloudflare Workers 仅支持 HTTP/HTTPS，不支持原生 BT/P2P 协议，提交后将登记到离线任务列表以便记录管理。</div>
+    <div class="row" style="margin-top:14px;justify-content:flex-end">
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn" id="btSave">提交任务</button>
+    </div>
+  \`);
+  $('#btSave').onclick = async () => {
+    const url = $('#btUrl').value.trim();
+    if (!url) return toast('请输入磁力链接');
+    try {
+      await api('/api/offline-tasks', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'bt', url, filename: $('#btName').value.trim(), folder_id: S.folderId })
+      });
+      closeModal();
+      toast('BT 任务已登记');
+      openOfflineTasksModal();
+    } catch (e) { toast(e.message); }
+  };
+};
+
+window.openOfflineTasksModal = async () => {
+  document.querySelectorAll('.tool-dd.open').forEach((el) => el.classList.remove('open'));
+  openModal(\`<div class="row" style="margin-bottom:10px"><strong>📋 离线下载任务</strong><span class="spacer"></span><button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></div><div class="muted">加载中...</div>\`);
+  try {
+    const data = await api('/api/offline-tasks');
+    const list = data.tasks || [];
+    const statusLabel = (s) => s === 'completed' ? '<span class="badge badge-on">已完成</span>' : (s === 'failed' ? '<span class="badge" style="background:#fee2e2;color:#b91c1c">失败</span>' : '<span class="badge badge-s3">待处理</span>');
+    const rows = list.map((t) => \`<tr>
+      <td><span class="badge">\${esc(t.type)}</span></td>
+      <td><strong>\${esc(t.filename || '-')}</strong><div class="muted" style="font-size:11px;word-break:break-all">\${esc(t.source.slice(0, 90))}</div>\${t.error ? \`<div style="color:#b91c1c;font-size:11.5px;margin-top:2px">\${esc(t.error)}</div>\` : ''}</td>
+      <td>\${statusLabel(t.status)}<div class="muted" style="font-size:11px">\${t.size ? fmtSize(t.size) : ''}</div></td>
+      <td><button class="btn btn-sm btn-danger" onclick="delOfflineTask(\${t.id})">删除</button></td>
+    </tr>\`).join('') || '<tr><td colspan="4" class="muted" style="text-align:center;padding:20px">暂无离线下载任务</td></tr>';
+    openModal(\`
+      <div class="row" style="margin-bottom:12px">
+        <strong>📋 离线下载任务</strong>
+        <span class="spacer"></span>
+        <button class="btn btn-sm btn-ghost" onclick="openOfflineTasksModal()">刷新</button>
+        <button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button>
+      </div>
+      <table><thead><tr><th>类型</th><th>任务 / 链接</th><th>状态</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table>
+    \`);
+  } catch (e) { toast(e.message); }
+};
+
+window.delOfflineTask = async (id) => {
+  try { await api('/api/offline-tasks/' + id, { method: 'DELETE' }); toast('任务已删除'); openOfflineTasksModal(); } catch (e) { toast(e.message); }
+};
 
 window.goFolder = (id) => { S.folderId = id; S.search = ''; loadDrive(); };
 window.doSearch = () => { S.search = $('#searchBox').value.trim(); loadDrive(); };

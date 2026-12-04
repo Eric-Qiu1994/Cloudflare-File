@@ -807,4 +807,76 @@ describe('Cloudflare-File Worker', () => {
     assert.equal(r2Chan.file_count, 2);
     assert.equal(r2Chan.used_bytes, 'UPDATED-KEY-VALUE'.length + '{"a":1}'.length);
   });
+
+  it('supports creating files directly and offline download tasks (URL + BT)', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    // Create file directly
+    const crRes = await worker.fetch(
+      new Request('https://drive.test/api/files/create', {
+        method: 'POST',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: 'hello.md', content: '# Hi' }),
+      }),
+      env
+    );
+    assert.equal(crRes.status, 201);
+    const created = await crRes.json();
+    assert.equal(created.file.original_name, 'hello.md');
+
+    // URL offline download task
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (u) => {
+      assert.equal(u, 'https://files.example.org/demo.txt');
+      return new Response('offline-bytes', { status: 200, headers: { 'Content-Type': 'text/plain' } });
+    };
+    try {
+      const urlRes = await worker.fetch(
+        new Request('https://drive.test/api/offline-tasks', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ type: 'url', url: 'https://files.example.org/demo.txt' }),
+        }),
+        env
+      );
+      assert.equal(urlRes.status, 201);
+      const urlTask = await urlRes.json();
+      assert.equal(urlTask.task.status, 'completed');
+      assert.equal(urlTask.task.filename, 'demo.txt');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // BT task registration + list + delete
+    const btRes = await worker.fetch(
+      new Request('https://drive.test/api/offline-tasks', {
+        method: 'POST',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ type: 'bt', url: 'magnet:?xt=urn:btih:123456', filename: 'movie' }),
+      }),
+      env
+    );
+    assert.equal(btRes.status, 201);
+    const btTask = await btRes.json();
+    assert.equal(btTask.task.status, 'pending');
+
+    const tasksList = await (await worker.fetch(new Request('https://drive.test/api/offline-tasks', { headers: auth }), env)).json();
+    assert.equal(tasksList.tasks.length, 2);
+
+    const delRes = await worker.fetch(
+      new Request(`https://drive.test/api/offline-tasks/${btTask.task.id}`, { method: 'DELETE', headers: auth }),
+      env
+    );
+    assert.equal(delRes.status, 200);
+  });
 });

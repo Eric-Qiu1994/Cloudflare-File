@@ -65,6 +65,21 @@ CREATE TABLE IF NOT EXISTS shares (
   FOREIGN KEY (file_id) REFERENCES files(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS offline_tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  type TEXT NOT NULL DEFAULT 'url', -- 'url' | 'bt'
+  source TEXT NOT NULL,
+  filename TEXT NOT NULL DEFAULT '',
+  folder_id INTEGER,
+  owner_id INTEGER,
+  channel_id INTEGER,
+  file_id INTEGER,
+  size INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'running', -- 'completed' | 'failed' | 'pending'
+  error TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id);
 CREATE INDEX IF NOT EXISTS idx_files_saved_name ON files(saved_name);
 CREATE INDEX IF NOT EXISTS idx_shares_code ON shares(code);

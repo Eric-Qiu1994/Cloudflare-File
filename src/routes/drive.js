@@ -10,6 +10,7 @@ import {
   uploadToChannel,
 } from '../storage/index.js';
 import {
+  BLOCKED_EXTENSIONS,
   buildContentDisposition,
   generateSavedName,
   getCookie,
@@ -413,6 +414,189 @@ export async function handleApiRoute(request, env, url) {
         download_url: `/api/files/${f.id}/download`,
       })),
     });
+  }
+
+  // Create a new text file directly in Drive UI
+  if (path === '/api/files/create' && method === 'POST') {
+    const body = await readJson(request);
+    const origName = safeBaseName(String(body?.filename || '').trim());
+    if (!origName || origName === '.' || origName === '..') {
+      return jsonResponse({ ok: false, error: '请输入有效的文件名' }, 400);
+    }
+    const ext = getExtension(origName);
+    if (ext && BLOCKED_EXTENSIONS.has(ext)) {
+      return jsonResponse({ ok: false, error: '不允许创建该后缀的危险文件' }, 400);
+    }
+    const content = typeof body?.content === 'string' ? body.content : '';
+    const bytes = new TextEncoder().encode(content);
+    const maxMb = Math.max(1, Number(await getSetting(db, 'api_max_mb', '100')) || 100);
+    if (bytes.byteLength > maxMb * 1024 * 1024) {
+      return jsonResponse({ ok: false, error: `文件大小超过上限 ${maxMb} MB` }, 413);
+    }
+    const folderId = body?.folder_id ? Number(body.folder_id) || null : null;
+    const channelId = body?.channel_id ? Number(body.channel_id) : null;
+    let channel;
+    try {
+      channel = await resolveUploadChannel(db, env, channelId);
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message }, 400);
+    }
+    const savedName = generateSavedName(origName);
+    const mime = guessMimeType(origName, 'text/plain; charset=utf-8');
+    let stored;
+    try {
+      stored = await uploadToChannel({ env, channel, key: savedName, bytes, filename: origName, mimeType: mime });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message || '写入存储渠道失败' }, 502);
+    }
+    const now = nowIso();
+    const res = await db
+      .prepare(
+        `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(origName, savedName, bytes.byteLength, mime, folderId, user.id, channel.id, channel.type, stored.storageKey, JSON.stringify(stored.meta || {}), now)
+      .run();
+    const id = Number(res.meta?.last_row_id || 0);
+    return jsonResponse({
+      ok: true,
+      file: { id, original_name: origName, saved_name: savedName, size: bytes.byteLength, folder_id: folderId, channel_type: channel.type, direct_enabled: false, url: `file/${id}/${encodeURIComponent(origName)}`, created_at: now },
+    }, 201);
+  }
+
+  // Offline download tasks (URL & BT)
+  if (path === '/api/offline-tasks' && method === 'GET') {
+    const stmt =
+      user.role === 'admin'
+        ? db.prepare('SELECT * FROM offline_tasks ORDER BY id DESC LIMIT 100')
+        : db.prepare('SELECT * FROM offline_tasks WHERE owner_id = ? ORDER BY id DESC LIMIT 100').bind(user.id);
+    const { results } = await stmt.all();
+    return jsonResponse({
+      ok: true,
+      tasks: (results || []).map((t) => ({ ...t, id: Number(t.id), size: Number(t.size || 0) })),
+    });
+  }
+
+  if (path === '/api/offline-tasks' && method === 'POST') {
+    const body = await readJson(request);
+    const taskType = body?.type === 'bt' ? 'bt' : 'url';
+    const source = String(body?.url || body?.source || '').trim();
+    const folderId = body?.folder_id ? Number(body.folder_id) || null : null;
+    const channelId = body?.channel_id ? Number(body.channel_id) : null;
+    const now = nowIso();
+
+    if (!source) return jsonResponse({ ok: false, error: '请输入下载链接或磁力链接' }, 400);
+
+    if (taskType === 'bt') {
+      const fname = safeBaseName(String(body?.filename || '').trim() || 'BT 任务');
+      // shortcut: Cloudflare Workers runtime only supports HTTP/HTTPS, not raw BitTorrent TCP/UDP P2P
+      const note = 'Cloudflare Workers 仅支持 HTTP/HTTPS 协议，无法直接运行 BT/P2P 下载；任务已登记，请通过外部 Aria2 或离线服务转为直链后使用「链接下载」。';
+      const ins = await db
+        .prepare(
+          'INSERT INTO offline_tasks (type, source, filename, folder_id, owner_id, channel_id, file_id, size, status, error, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?)'
+        )
+        .bind('bt', source.slice(0, 2000), fname, folderId, user.id, channelId, 'pending', note, now)
+        .run();
+      return jsonResponse({
+        ok: true,
+        task: { id: Number(ins.meta?.last_row_id || 0), type: 'bt', source, filename: fname, status: 'pending', error: note, created_at: now },
+      }, 201);
+    }
+
+    // URL offline download
+    let targetUrl;
+    try {
+      targetUrl = new URL(source);
+    } catch {
+      return jsonResponse({ ok: false, error: '请输入有效的 http:// 或 https:// 链接' }, 400);
+    }
+    if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
+      return jsonResponse({ ok: false, error: '仅支持 http:// 或 https:// 链接' }, 400);
+    }
+    const hostLower = targetUrl.hostname.toLowerCase();
+    if (
+      hostLower === 'localhost' ||
+      hostLower === '127.0.0.1' ||
+      hostLower === '::1' ||
+      hostLower.startsWith('10.') ||
+      hostLower.startsWith('192.168.') ||
+      hostLower.startsWith('169.254.') ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(hostLower)
+    ) {
+      return jsonResponse({ ok: false, error: '禁止下载内网或本地地址' }, 400);
+    }
+
+    let channel;
+    try {
+      channel = await resolveUploadChannel(db, env, channelId);
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message }, 400);
+    }
+
+    let origName = String(body?.filename || '').trim();
+    try {
+      const remoteRes = await fetch(targetUrl.toString(), { redirect: 'follow' });
+      if (!remoteRes.ok) {
+        throw new Error(`远端返回 HTTP ${remoteRes.status}`);
+      }
+      if (!origName) {
+        const cd = remoteRes.headers.get('Content-Disposition') || '';
+        const m = cd.match(/filename\*?=(?:UTF-8'')?["']?([^"';\r\n]+)["']?/i);
+        if (m) origName = decodeURIComponent(m[1]);
+        else origName = decodeURIComponent(targetUrl.pathname.split('/').pop() || '') || 'downloaded_file';
+      }
+      origName = safeBaseName(origName);
+      const bytes = new Uint8Array(await remoteRes.arrayBuffer());
+      const maxMb = Math.max(1, Number(await getSetting(db, 'api_max_mb', '100')) || 100);
+      const vErr = validateUploadFile(origName, bytes.byteLength, { maxMb, allowedExt: '' });
+      if (vErr) throw new Error(vErr.error);
+
+      const savedName = generateSavedName(origName);
+      const mime = guessMimeType(origName, remoteRes.headers.get('Content-Type') || '');
+      const stored = await uploadToChannel({ env, channel, key: savedName, bytes, filename: origName, mimeType: mime });
+
+      const fRes = await db
+        .prepare(
+          `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .bind(origName, savedName, bytes.byteLength, mime, folderId, user.id, channel.id, channel.type, stored.storageKey, JSON.stringify(stored.meta || {}), now)
+        .run();
+      const fileId = Number(fRes.meta?.last_row_id || 0);
+
+      const tRes = await db
+        .prepare(
+          'INSERT INTO offline_tasks (type, source, filename, folder_id, owner_id, channel_id, file_id, size, status, error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+        )
+        .bind('url', source.slice(0, 2000), origName, folderId, user.id, channel.id, fileId, bytes.byteLength, 'completed', '', now)
+        .run();
+
+      return jsonResponse({
+        ok: true,
+        task: { id: Number(tRes.meta?.last_row_id || 0), type: 'url', source, filename: origName, file_id: fileId, size: bytes.byteLength, status: 'completed', error: '', created_at: now },
+      }, 201);
+    } catch (err) {
+      const msg = err.message || '离线下载失败';
+      await db
+        .prepare(
+          'INSERT INTO offline_tasks (type, source, filename, folder_id, owner_id, channel_id, file_id, size, status, error, created_at) VALUES (?, ?, ?, ?, ?, ?, NULL, 0, ?, ?, ?)'
+        )
+        .bind('url', source.slice(0, 2000), origName || 'unknown', folderId, user.id, channel.id, 'failed', msg, now)
+        .run();
+      return jsonResponse({ ok: false, error: msg }, 400);
+    }
+  }
+
+  const offlineDelMatch = path.match(/^\/api\/offline-tasks\/(\d+)$/);
+  if (offlineDelMatch && method === 'DELETE') {
+    const tid = Number(offlineDelMatch[1]);
+    const row = await db.prepare('SELECT * FROM offline_tasks WHERE id = ?').bind(tid).first();
+    if (!row) return jsonResponse({ ok: false, error: '任务不存在' }, 404);
+    if (user.role !== 'admin' && Number(row.owner_id) !== user.id) {
+      return jsonResponse({ ok: false, error: '无权删除此任务' }, 403);
+    }
+    await db.prepare('DELETE FROM offline_tasks WHERE id = ?').bind(tid).run();
+    return jsonResponse({ ok: true });
   }
 
   // Upload file in Drive UI
