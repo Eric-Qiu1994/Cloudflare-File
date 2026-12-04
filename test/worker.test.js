@@ -1319,18 +1319,27 @@ describe('Cloudflare-File Worker', () => {
     assert.equal(init2.next_part, 2);
     assert.equal(init2.uploaded_parts.length, 1);
 
-    // 4. Upload ONLY part 2 and complete (server stitches part 1 + part 2 from D1 checkpoint)
-    const p2 = await (
-      await worker.fetch(
+    // 4. Upload Part 2 & Part 3 CONCURRENTLY via Promise.all to verify race-free upload_parts table
+    const [p2, p3] = await Promise.all([
+      worker.fetch(
         new Request(`https://drive.test/api/files/multipart/part?session_id=${init2.session_id}&part_number=2`, {
           method: 'PUT',
           headers: { ...auth, 'Content-Length': '5' },
           body: 'PART2',
         }),
         env
-      )
-    ).json();
+      ).then((r) => r.json()),
+      worker.fetch(
+        new Request(`https://drive.test/api/files/multipart/part?session_id=${init2.session_id}&part_number=3`, {
+          method: 'PUT',
+          headers: { ...auth, 'Content-Length': '5' },
+          body: 'PART3',
+        }),
+        env
+      ).then((r) => r.json()),
+    ]);
     assert.equal(p2.ok, true);
+    assert.equal(p3.ok, true);
 
     const comp = await (
       await worker.fetch(
@@ -1346,7 +1355,7 @@ describe('Cloudflare-File Worker', () => {
 
     // Verify full stitched content and session cleanup
     const dl = await worker.fetch(new Request(`https://drive.test/api/files/${comp.file.id}/download`, { headers: auth }), env);
-    assert.equal(await dl.text(), 'PART1PART2');
+    assert.equal(await dl.text(), 'PART1PART2PART3');
     const sessAfter = await (
       await worker.fetch(new Request('https://drive.test/api/files/multipart/sessions', { headers: auth }), env)
     ).json();

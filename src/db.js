@@ -91,6 +91,14 @@ const SCHEMA_STATEMENTS = [
     uploaded_bytes INTEGER NOT NULL DEFAULT 0,
     updated_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS upload_parts (
+    session_id INTEGER NOT NULL,
+    part_number INTEGER NOT NULL,
+    etag TEXT NOT NULL,
+    size INTEGER NOT NULL DEFAULT 0,
+    item_id TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (session_id, part_number)
+  )`,
 ];
 
 export function resetSchemaCache() {

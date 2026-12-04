@@ -649,7 +649,11 @@ export async function handleApiRoute(request, env, url) {
   // List unfinished server-side resumable upload sessions
   if (path === '/api/files/multipart/sessions' && method === 'GET') {
     const { results } = await db
-      .prepare('SELECT id, fingerprint, channel_id, channel_type, filename, size, chunk_size, folder_id, uploaded_bytes, updated_at FROM upload_sessions WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 50')
+      .prepare(
+        `SELECT s.id, s.fingerprint, s.channel_id, s.channel_type, s.filename, s.size, s.chunk_size, s.folder_id, s.updated_at,
+                COALESCE((SELECT SUM(p.size) FROM upload_parts p WHERE p.session_id = s.id), s.uploaded_bytes) AS uploaded_bytes
+         FROM upload_sessions s WHERE s.owner_id = ? ORDER BY s.updated_at DESC LIMIT 50`
+      )
       .bind(user.id)
       .all();
     return jsonResponse({
@@ -659,7 +663,7 @@ export async function handleApiRoute(request, env, url) {
         id: Number(s.id),
         size: Number(s.size),
         chunk_size: Number(s.chunk_size),
-        uploaded_bytes: Number(s.uploaded_bytes || 0),
+        uploaded_bytes: Math.min(Number(s.size), Number(s.uploaded_bytes || 0)),
       })),
     });
   }
@@ -679,6 +683,7 @@ export async function handleApiRoute(request, env, url) {
         await abortS3Multipart({ channel: ch, storageKey: sess.storage_key, uploadId: sess.upload_id });
       }
     } catch {}
+    await db.prepare('DELETE FROM upload_parts WHERE session_id = ?').bind(sid).run();
     await db.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(sid).run();
     return jsonResponse({ ok: true });
   }
@@ -724,12 +729,21 @@ export async function handleApiRoute(request, env, url) {
         .bind(fingerprint, user.id)
         .first();
       if (existing && Number(existing.size) === size && existing.channel_type === channel.type) {
-        let parts = [];
-        try { parts = JSON.parse(existing.parts_json || '[]'); } catch { parts = []; }
-        const uploadedSet = new Set(parts.map((p) => Number(p.partNumber)));
+        const { results: partRows } = await db
+          .prepare('SELECT part_number, etag, size, item_id FROM upload_parts WHERE session_id = ? ORDER BY part_number ASC')
+          .bind(existing.id)
+          .all();
+        const parts = (partRows || []).map((p) => ({
+          partNumber: Number(p.part_number),
+          etag: p.etag,
+          size: Number(p.size || 0),
+          itemId: p.item_id || '',
+        }));
+        const uploadedSet = new Set(parts.map((p) => p.partNumber));
         const totalParts = Math.ceil(size / Number(existing.chunk_size));
         let nextPart = 1;
         while (nextPart <= totalParts && uploadedSet.has(nextPart)) nextPart++;
+        const uploadedBytes = Math.min(size, parts.reduce((s, p) => s + (p.size || Number(existing.chunk_size)), 0));
         return jsonResponse({
           ok: true,
           resumed: true,
@@ -743,14 +757,19 @@ export async function handleApiRoute(request, env, url) {
           chunk_size: Number(existing.chunk_size),
           uploaded_parts: parts,
           next_part: nextPart,
-          uploaded_bytes: Number(existing.uploaded_bytes || 0),
+          uploaded_bytes: uploadedBytes,
         });
       }
       if (existing) {
+        await db.prepare('DELETE FROM upload_parts WHERE session_id = ?').bind(existing.id).run();
         await db.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(existing.id).run();
       }
     } else if (fingerprint && forceNew) {
-      await db.prepare('DELETE FROM upload_sessions WHERE fingerprint = ? AND owner_id = ?').bind(fingerprint, user.id).run();
+      const oldSess = await db.prepare('SELECT id FROM upload_sessions WHERE fingerprint = ? AND owner_id = ?').bind(fingerprint, user.id).first();
+      if (oldSess) {
+        await db.prepare('DELETE FROM upload_parts WHERE session_id = ?').bind(oldSess.id).run();
+        await db.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(oldSess.id).run();
+      }
     }
 
     const savedName = generateSavedName(origName);
@@ -863,21 +882,13 @@ export async function handleApiRoute(request, env, url) {
       return jsonResponse({ ok: false, error: msg, expired }, expired ? 404 : 502);
     }
 
-    // Persist completed part checkpoint into D1 immediately
+    // Atomic race-free insert into upload_parts for concurrent multipart uploads
     if (sess) {
-      let parts = [];
-      try { parts = JSON.parse(sess.parts_json || '[]'); } catch { parts = []; }
-      const filtered = parts.filter((p) => Number(p.partNumber) !== Number(part.partNumber));
-      filtered.push({ partNumber: Number(part.partNumber), etag: String(part.etag), size: partBytesLen || Number(sess.chunk_size), itemId: part.itemId || '' });
-      filtered.sort((a, b) => a.partNumber - b.partNumber);
-      const uploadedBytes = Math.min(
-        Number(sess.size),
-        filtered.reduce((sum, p) => sum + Number(p.size || sess.chunk_size), 0)
-      );
       await db
-        .prepare('UPDATE upload_sessions SET parts_json = ?, uploaded_bytes = ?, updated_at = ? WHERE id = ?')
-        .bind(JSON.stringify(filtered), uploadedBytes, nowIso(), sess.id)
+        .prepare('INSERT OR REPLACE INTO upload_parts (session_id, part_number, etag, size, item_id) VALUES (?, ?, ?, ?, ?)')
+        .bind(sess.id, Number(part.partNumber), String(part.etag), partBytesLen || Number(sess.chunk_size), part.itemId || '')
         .run();
+      await db.prepare('UPDATE upload_sessions SET updated_at = ? WHERE id = ?').bind(nowIso(), sess.id).run();
     }
 
     return jsonResponse({ ok: true, partNumber: part.partNumber, etag: part.etag });
@@ -903,8 +914,14 @@ export async function handleApiRoute(request, env, url) {
     const overwriteId = Number(body?.overwrite_file_id || sess?.overwrite_file_id || 0);
 
     let parts = Array.isArray(body?.parts) && body.parts.length ? body.parts : [];
-    if (!parts.length && sess) {
-      try { parts = JSON.parse(sess.parts_json || '[]'); } catch { parts = []; }
+    let dbParts = [];
+    if (sess) {
+      const { results: partRows } = await db
+        .prepare('SELECT part_number, etag, size, item_id FROM upload_parts WHERE session_id = ? ORDER BY part_number ASC')
+        .bind(sess.id)
+        .all();
+      dbParts = (partRows || []).map((p) => ({ partNumber: Number(p.part_number), etag: p.etag, itemId: p.item_id || '' }));
+      if (!parts.length) parts = dbParts;
     }
 
     if (!uploadId || !storageKey || !savedName || !origName || !parts.length) {
@@ -920,11 +937,8 @@ export async function handleApiRoute(request, env, url) {
         await mp.complete(normalizedParts);
       } else if (channelType === 'onedrive') {
         // OneDrive finalizes automatically when the last Content-Range chunk returns 200/201 with itemId
-        let sessParts = parts;
-        if (sess) {
-          try { sessParts = JSON.parse(sess.parts_json || '[]'); } catch {}
-        }
-        const itemId = [...sessParts].reverse().find((p) => p.itemId)?.itemId || '';
+        const src = dbParts.length ? dbParts : parts;
+        const itemId = [...src].reverse().find((p) => p.itemId)?.itemId || '';
         metaJson = JSON.stringify({ itemId });
       } else {
         const ch = await resolveUploadChannel(db, env, channelId);
@@ -935,6 +949,7 @@ export async function handleApiRoute(request, env, url) {
     }
 
     if (sess) {
+      await db.prepare('DELETE FROM upload_parts WHERE session_id = ?').bind(sess.id).run();
       await db.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(sess.id).run();
     }
 
@@ -996,6 +1011,7 @@ export async function handleApiRoute(request, env, url) {
       }
     } catch {}
     if (sess) {
+      await db.prepare('DELETE FROM upload_parts WHERE session_id = ?').bind(sess.id).run();
       await db.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(sess.id).run();
     }
     return jsonResponse({ ok: true });

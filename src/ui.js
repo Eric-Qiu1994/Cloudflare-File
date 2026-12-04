@@ -536,19 +536,43 @@ function isRetryableErr(err) {
 
 function sleepAbortable(ms, tx) {
   return new Promise((resolve, reject) => {
-    const t = setTimeout(() => { tx._abort = null; resolve(); }, ms);
-    tx._abort = () => { clearTimeout(t); tx._abort = null; reject(Object.assign(new Error('ABORTED'), { aborted: true })); };
+    let abortFn;
+    const t = setTimeout(() => { unregisterTxAbort(tx, abortFn); resolve(); }, ms);
+    abortFn = () => { clearTimeout(t); reject(Object.assign(new Error('ABORTED'), { aborted: true })); };
+    registerTxAbort(tx, abortFn);
   });
+}
+
+function registerTxAbort(tx, fn) {
+  if (!tx._aborts) tx._aborts = new Set();
+  tx._aborts.add(fn);
+}
+function unregisterTxAbort(tx, fn) {
+  tx._aborts?.delete(fn);
+}
+function abortAllTxRequests(tx) {
+  if (tx._abort) { const fn = tx._abort; tx._abort = null; fn(); }
+  if (tx._aborts) {
+    const fns = [...tx._aborts];
+    tx._aborts.clear();
+    fns.forEach((fn) => { try { fn(); } catch {} });
+  }
 }
 
 async function xhrUploadWithRetry(tx, url, opts, maxRetries = 5) {
   let attempt = 0;
   while (true) {
     if (tx.status !== 'uploading') throw Object.assign(new Error('ABORTED'), { aborted: true });
+    let myAbort = null;
     try {
-      return await xhrUpload(url, opts);
+      const res = await xhrUpload(url, {
+        ...opts,
+        onRegisterAbort: (fn) => { myAbort = fn; registerTxAbort(tx, fn); },
+      });
+      if (myAbort) unregisterTxAbort(tx, myAbort);
+      return res;
     } catch (err) {
-      tx._abort = null;
+      if (myAbort) unregisterTxAbort(tx, myAbort);
       if (!isRetryableErr(err) || attempt >= maxRetries) throw err;
       attempt++;
       const delaySec = Math.min(10, Math.pow(2, attempt - 1));
@@ -557,6 +581,25 @@ async function xhrUploadWithRetry(tx, url, opts, maxRetries = 5) {
       await sleepAbortable(delaySec * 1000, tx);
     }
   }
+}
+
+async function runConcurrentPool(items, concurrency, workerFn) {
+  let cursor = 0;
+  let firstErr = null;
+  const runners = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (!firstErr) {
+      const idx = cursor++;
+      if (idx >= items.length) return;
+      try {
+        await workerFn(items[idx]);
+      } catch (err) {
+        if (!firstErr) firstErr = err;
+        return;
+      }
+    }
+  });
+  await Promise.all(runners);
+  if (firstErr) throw firstErr;
 }
 
 function resumeStorageKey(prefix, tx, targetFolderId) {
@@ -762,7 +805,7 @@ function pauseTx(tx) {
   if (tx.status === 'uploading' || tx.status === 'queued') {
     tx.status = 'paused';
     tx.statusText = '已暂停';
-    if (tx._abort) { const fn = tx._abort; tx._abort = null; fn(); }
+    abortAllTxRequests(tx);
   }
 }
 function resumeTx(tx) {
@@ -775,7 +818,7 @@ function removeTxList(predicate) {
   const toRemove = S.transfers.filter(predicate);
   for (const tx of toRemove) {
     tx.status = 'removed';
-    if (tx._abort) { const fn = tx._abort; tx._abort = null; fn(); }
+    abortAllTxRequests(tx);
     clearCheckpoint(tx.resumeKey);
     if (tx.mpState?.upload_id || tx.mpState?.session_id) {
       fetch('/api/files/multipart/abort', {
@@ -796,8 +839,11 @@ window.resumeSelectedTransfers = () => { S.transfers.filter((t) => t.selected).f
 window.removeSelectedTransfers = () => { removeTxList((t) => t.selected); };
 
 async function runSingleTransfer(tx, batchPolicy, folderCtx) {
-  const CHUNK_THRESHOLD = 10 * 1024 * 1024; // 10 MB -> enables resumable chunked upload
-  const CHUNK_SIZE = 5 * 1024 * 1024;       // 5 MB per part (R2 minimum part size)
+  const CHUNK_THRESHOLD = 10 * 1024 * 1024;
+  // OneDrive requires sequential parts -> use 20MB (64 * 320KiB) chunks for high speed;
+  // R2 & S3 support 4-thread parallel uploads -> use 5MB chunks for smooth parallelism & resume
+  const DEFAULT_CHUNK_SIZE = tx.channelType === 'onedrive' ? 20 * 1024 * 1024 : 5 * 1024 * 1024;
+  const CHUNK_CONCURRENCY = tx.channelType === 'onedrive' ? 1 : 4;
 
   let targetFolderId = tx.baseFolderId;
   if (tx.dirParts && tx.dirParts.length) {
@@ -831,7 +877,7 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
             fingerprint: fp,
             filename: resolved.filename,
             size: file.size,
-            chunk_size: CHUNK_SIZE,
+            chunk_size: DEFAULT_CHUNK_SIZE,
             mime_type: file.type || '',
             folder_id: targetFolderId,
             channel_id: tx.channelId ? Number(tx.channelId) : null,
@@ -844,61 +890,69 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
           ...init,
           partsMap: doneMap,
           nextPart: Number(init.next_part || 1),
-          chunkSize: Number(init.chunk_size || CHUNK_SIZE),
+          chunkSize: Number(init.chunk_size || DEFAULT_CHUNK_SIZE),
           resolved,
         };
         if (init.resumed && init.uploaded_bytes > 0) {
           tx.loaded = Math.min(file.size, Number(init.uploaded_bytes));
-          tx.statusText = \`已定位断点：\${fmtSize(tx.loaded)}，从分片 \${tx.mpState.nextPart} 继续...\`;
+          tx.statusText = \`已定位断点：\${fmtSize(tx.loaded)}，继续上传...\`;
           updateTransferDom(tx);
         }
       }
 
       const mp = tx.mpState;
-      const partSize = mp.chunkSize || CHUNK_SIZE;
+      const partSize = mp.chunkSize || DEFAULT_CHUNK_SIZE;
       const totalParts = Math.ceil(file.size / partSize);
-      let sessionExpired = false;
-
-      for (let partNum = mp.nextPart; partNum <= totalParts; partNum++) {
-        if (tx.status !== 'uploading') return;
-        if (mp.partsMap && mp.partsMap.has(partNum)) {
-          mp.nextPart = partNum + 1;
-          continue;
-        }
+      if (!mp.partsMap) mp.partsMap = new Map();
+      const pendingParts = [];
+      let completedBytes = 0;
+      for (let partNum = 1; partNum <= totalParts; partNum++) {
         const start = (partNum - 1) * partSize;
         const end = Math.min(file.size, start + partSize);
-        const chunk = file.slice(start, end);
-        tx.statusText = \`分片 \${partNum}/\${totalParts}\`;
+        if (mp.partsMap.has(partNum)) completedBytes += end - start;
+        else pendingParts.push({ partNum, start, end });
+      }
+      const inFlightBytes = new Map();
+      const refreshProgress = () => {
+        let active = 0;
+        inFlightBytes.forEach((v) => { active += v; });
+        tx.loaded = Math.min(file.size, completedBytes + active);
+        tx.statusText = \`\${CHUNK_CONCURRENCY > 1 ? CHUNK_CONCURRENCY + ' 线程并发 · ' : ''}已完成 \${mp.partsMap.size}/\${totalParts} 片\`;
         updateTransferDom(tx);
-        const pQs = new URLSearchParams({
-          session_id: String(mp.session_id || 0),
-          upload_id: mp.upload_id,
-          storage_key: mp.storage_key,
-          part_number: String(partNum),
-        });
-        try {
+      };
+
+      let sessionExpired = false;
+      try {
+        await runConcurrentPool(pendingParts, CHUNK_CONCURRENCY, async ({ partNum, start, end }) => {
+          if (tx.status !== 'uploading') throw Object.assign(new Error('ABORTED'), { aborted: true });
+          const chunk = file.slice(start, end);
+          refreshProgress();
+          const pQs = new URLSearchParams({
+            session_id: String(mp.session_id || 0),
+            upload_id: mp.upload_id,
+            storage_key: mp.storage_key,
+            part_number: String(partNum),
+          });
           const pRes = await xhrUploadWithRetry(tx, '/api/files/multipart/part?' + pQs.toString(), {
             method: 'PUT',
             body: chunk,
-            onRegisterAbort: (fn) => { tx._abort = fn; },
             onProgress: (loaded) => {
-              tx.loaded = start + loaded;
-              updateTransferDom(tx);
+              inFlightBytes.set(partNum, loaded);
+              refreshProgress();
             },
           });
-          tx._abort = null;
-          if (!mp.partsMap) mp.partsMap = new Map();
+          inFlightBytes.delete(partNum);
           mp.partsMap.set(Number(pRes.partNumber), { partNumber: Number(pRes.partNumber), etag: pRes.etag });
-          mp.nextPart = partNum + 1;
-          tx.loaded = end;
-          updateTransferDom(tx);
-        } catch (err) {
-          if ((err?.expired || err?.status === 404) && restartTry === 0) {
-            tx.mpState = null;
-            tx.loaded = 0;
-            sessionExpired = true;
-            break;
-          }
+          completedBytes += end - start;
+          refreshProgress();
+        });
+      } catch (err) {
+        abortAllTxRequests(tx);
+        if ((err?.expired || err?.status === 404) && restartTry === 0) {
+          tx.mpState = null;
+          tx.loaded = 0;
+          sessionExpired = true;
+        } else {
           throw err;
         }
       }
@@ -985,38 +1039,52 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
       if (hf.mode === 'multipart') {
         const totalParts = hf.parts.length;
         const chunkSize = hf.chunk_size;
-        for (let i = hf.nextIdx; i < totalParts; i++) {
-          if (tx.status !== 'uploading') return;
-          const p = hf.parts[i];
+        const doneMap = new Map((hf.uploadedParts || []).map((p) => [Number(p.partNumber), p]));
+        const pendingHf = [];
+        let completedBytes = 0;
+        for (const p of hf.parts) {
           const start = (p.partNumber - 1) * chunkSize;
           const end = Math.min(file.size, start + chunkSize);
-          const chunk = file.slice(start, end);
-          tx.statusText = \`HF 分片 \${p.partNumber}/\${totalParts}\`;
+          if (doneMap.has(p.partNumber)) completedBytes += end - start;
+          else pendingHf.push({ p, start, end });
+        }
+        const inFlightHf = new Map();
+        const refreshHf = () => {
+          let active = 0;
+          inFlightHf.forEach((v) => { active += v; });
+          tx.loaded = Math.min(file.size, completedBytes + active);
+          tx.statusText = \`HF 4 线程并发 · 已完成 \${doneMap.size}/\${totalParts} 片\`;
           updateTransferDom(tx);
-          try {
+        };
+        try {
+          await runConcurrentPool(pendingHf, 4, async ({ p, start, end }) => {
+            if (tx.status !== 'uploading') throw Object.assign(new Error('ABORTED'), { aborted: true });
+            const chunk = file.slice(start, end);
+            refreshHf();
             const pRes = await xhrUploadWithRetry(tx, '/api/files/hf-lfs/part?pt=' + encodeURIComponent(p.token), {
               method: 'PUT',
               body: chunk,
-              onRegisterAbort: (fn) => { tx._abort = fn; },
               onProgress: (loaded) => {
-                tx.loaded = start + loaded;
-                updateTransferDom(tx);
+                inFlightHf.set(p.partNumber, loaded);
+                refreshHf();
               },
             });
-            tx._abort = null;
-            hf.uploadedParts.push({ partNumber: p.partNumber, etag: pRes.etag });
-            hf.nextIdx = i + 1;
-            tx.loaded = end;
+            inFlightHf.delete(p.partNumber);
+            doneMap.set(p.partNumber, { partNumber: p.partNumber, etag: pRes.etag });
+            hf.uploadedParts = [...doneMap.values()].sort((a, b) => a.partNumber - b.partNumber);
+            hf.nextIdx = doneMap.size;
+            completedBytes += end - start;
             saveCheckpoint(ckKey, hf, 11 * 3600 * 1000);
-            updateTransferDom(tx);
-          } catch (err) {
-            if (err?.status === 403 && restartTry === 0) {
-              clearCheckpoint(ckKey);
-              tx.hfState = null;
-              tx.loaded = 0;
-              tokenExpired = true;
-              break;
-            }
+            refreshHf();
+          });
+        } catch (err) {
+          abortAllTxRequests(tx);
+          if (err?.status === 403 && restartTry === 0) {
+            clearCheckpoint(ckKey);
+            tx.hfState = null;
+            tx.loaded = 0;
+            tokenExpired = true;
+          } else {
             throw err;
           }
         }
