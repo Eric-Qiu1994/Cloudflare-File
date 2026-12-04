@@ -220,6 +220,31 @@ export async function remove({ channel, storageKey }) {
   }).catch(() => {});
 }
 
+async function tryCreatePrivateRepo(base, token, repoType, repo) {
+  const parts = repo.split('/');
+  if (parts.length !== 2) return { ok: false, status: 400, detail: '仓库名格式应为 用户名/仓库名' };
+  const [owner, name] = parts;
+  // Check whoami so we only pass organization when owner differs from current user
+  let whoamiName = '';
+  const whoRes = await fetch(`${base}/api/whoami-v2`, { headers: { Authorization: `Bearer ${token}` } }).catch(() => null);
+  if (whoRes?.ok) {
+    const who = await whoRes.json().catch(() => null);
+    whoamiName = who?.name || '';
+  }
+  const payload = { type: repoType, name, private: true };
+  if (whoamiName && whoamiName.toLowerCase() !== owner.toLowerCase()) {
+    payload.organization = owner;
+  }
+  const createRes = await fetch(`${base}/api/repos/create`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (createRes.ok) return { ok: true, created: true };
+  const errJson = await createRes.json().catch(() => null);
+  return { ok: false, status: createRes.status, detail: errJson?.error || errJson?.message || `HTTP ${createRes.status}` };
+}
+
 export async function test({ channel }) {
   const cfg = channel.config;
   const token = cleanToken(cfg);
@@ -231,10 +256,21 @@ export async function test({ channel }) {
   const res = await fetch(`${base}/api/${plural}/${repo}`, {
     headers: { Authorization: `Bearer ${token}` },
   });
-  if (!res.ok) {
-    const errJson = await res.json().catch(() => null);
-    const detail = errJson?.error || errJson?.message || `HTTP ${res.status}`;
-    return { ok: false, message: `Hugging Face 连接失败 (${res.status}): ${detail}（请检查仓库类型 ${repoType}、仓库名 ${repo} 及 Token 权限）` };
+  if (res.ok) {
+    return { ok: true, message: `Hugging Face ${repoType} 仓库 ${repo} 连接正常` };
   }
-  return { ok: true, message: `Hugging Face ${repoType} 仓库 ${repo} 连接正常` };
+  if (res.status === 404) {
+    // Auto-create private repo if it does not exist yet
+    const created = await tryCreatePrivateRepo(base, token, repoType, repo);
+    if (created.ok) {
+      return { ok: true, message: `仓库 ${repo} 不存在，已自动创建私有 ${repoType} 仓库并连接成功` };
+    }
+    if (created.status === 409) {
+      return { ok: false, message: `仓库 ${repo} 已存在，但当前 Token 无权访问该私有仓库（请使用 Write 权限 Token 或在细粒度 Token 中授权该仓库）` };
+    }
+    return { ok: false, message: `仓库 ${repo} 不存在，且自动创建失败 (${created.status}: ${created.detail})；请先在 huggingface.co 手动新建同名 ${repoType} 仓库` };
+  }
+  const errJson = await res.json().catch(() => null);
+  const detail = errJson?.error || errJson?.message || `HTTP ${res.status}`;
+  return { ok: false, message: `Hugging Face 连接失败 (${res.status}): ${detail}（请检查仓库类型 ${repoType}、仓库名 ${repo} 及 Token 权限）` };
 }

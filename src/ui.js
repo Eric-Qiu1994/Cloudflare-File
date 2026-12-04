@@ -43,6 +43,26 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .badge-on{background:#dcfce7;color:#15803d;margin-left:6px}
   .file-row[draggable="true"]{cursor:grab}
   .drop-target.drag-over,.drop-target.drag-over td{background:#e0e7ff !important;outline:2px dashed var(--primary)}
+  .user-menu{position:relative}
+  .user-trigger{background:rgba(255,255,255,.18);color:#fff;border:0;padding:5px 12px 5px 6px;border-radius:999px;cursor:pointer;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:8px}
+  .user-trigger:hover{background:rgba(255,255,255,.3)}
+  .avatar{width:26px;height:26px;border-radius:50%;background:rgba(255,255,255,.28);display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700}
+  .avatar-lg{width:54px;height:54px;border-radius:16px;background:rgba(255,255,255,.22);display:inline-flex;align-items:center;justify-content:center;font-size:22px;font-weight:700;flex-shrink:0}
+  .dropdown{position:absolute;right:0;top:calc(100% + 8px);min-width:150px;background:#fff;color:var(--text);border-radius:12px;box-shadow:0 12px 32px rgba(15,23,42,.18);border:1px solid var(--border);padding:6px;display:none;z-index:60}
+  .dropdown.open{display:block}
+  .dd-item{width:100%;text-align:left;background:transparent;border:0;padding:9px 12px;border-radius:8px;font-size:13.5px;color:var(--text);cursor:pointer;display:flex;align-items:center;gap:8px;font-weight:500}
+  .dd-item:hover{background:#f1f5f9}
+  .dd-item.danger{color:var(--danger)}
+  .dd-sep{height:1px;background:var(--border);margin:4px 0}
+  .profile-hero{border-radius:16px;padding:22px 24px;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:18px;box-shadow:0 8px 24px rgba(79,70,229,.22)}
+  .hero-pills{display:flex;gap:10px;flex-wrap:wrap}
+  .hero-pill{background:rgba(255,255,255,.16);padding:8px 14px;border-radius:12px;text-align:center;min-width:86px}
+  .hero-pill .pv{font-size:16px;font-weight:700}
+  .hero-pill .pk{font-size:11px;opacity:.85;margin-top:2px}
+  .tabs{display:flex;gap:8px;flex-wrap:wrap;border-bottom:1px solid var(--border);padding-bottom:12px;margin-bottom:18px}
+  .tab-btn{background:#f1f5f9;color:var(--muted);border:0;padding:8px 15px;border-radius:10px;cursor:pointer;font-size:13.5px;font-weight:600;transition:.15s}
+  .tab-btn:hover{background:#e2e8f0;color:var(--text)}
+  .tab-btn.active{background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff;box-shadow:0 4px 12px rgba(79,70,229,.25)}
   .crumbs{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:13px;margin-bottom:12px}
   .crumbs a{color:var(--primary);text-decoration:none;cursor:pointer;font-weight:600}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
@@ -71,8 +91,9 @@ const S = {
   user: null,
   siteTitle: ${JSON.stringify(siteTitle)},
   channels: [],
-  view: 'drive', // drive | shares | admin
-  adminTab: 'channels',
+  view: 'drive', // drive | shares | profile
+  profileTab: 'info', // info | password | overview | channels | users | settings
+  profileStats: { files: 0, total_size: 0, shares: 0 },
   folderId: null,
   breadcrumbs: [],
   folders: [],
@@ -238,20 +259,40 @@ function renderLogin() {
 }
 
 function renderShell(innerHtml) {
+  const displayName = S.user.nickname || S.user.username;
+  const initial = (displayName || 'U').slice(0, 1).toUpperCase();
   $('#app').innerHTML = \`
     <header class="grad">
       <div class="brand" onclick="switchView('drive')">☁️ \${esc(S.siteTitle)}</div>
       <nav>
         <button class="nav-btn \${S.view==='drive'?'active':''}" onclick="switchView('drive')">我的文件</button>
         <button class="nav-btn \${S.view==='shares'?'active':''}" onclick="switchView('shares')">分享管理</button>
-        <button class="nav-btn \${S.view==='profile'?'active':''}" onclick="switchView('profile')">个人中心</button>
-        \${S.user.role==='admin' ? \`<button class="nav-btn \${S.view==='admin'?'active':''}" onclick="switchView('admin')">管理后台</button>\` : ''}
-        <span style="font-size:12px;opacity:.9;padding:0 6px">\${esc(S.user.nickname || S.user.username)} (\${S.user.role})</span>
-        <button class="nav-btn" onclick="doLogout()">退出</button>
+        <div class="user-menu">
+          <button class="user-trigger" id="userMenuBtn" onclick="toggleUserMenu(event)">
+            <span class="avatar">\${esc(initial)}</span>
+            <span>\${esc(displayName)}</span>
+            <span style="font-size:10px;opacity:.8">▼</span>
+          </button>
+          <div class="dropdown" id="userDropdown">
+            <button class="dd-item" onclick="openProfileCenter('info')">👤 个人中心</button>
+            <div class="dd-sep"></div>
+            <button class="dd-item danger" onclick="doLogout()">🚪 退出登录</button>
+          </div>
+        </div>
       </nav>
     </header>
     <div class="wrap">\${innerHtml}</div>\`;
 }
+window.toggleUserMenu = (e) => {
+  e.stopPropagation();
+  $('#userDropdown')?.classList.toggle('open');
+};
+window.openProfileCenter = (tab = 'info') => {
+  $('#userDropdown')?.classList.remove('open');
+  S.profileTab = tab;
+  switchView('profile');
+};
+document.addEventListener('click', () => { $('#userDropdown')?.classList.remove('open'); });
 
 async function loadDrive() {
   const qs = new URLSearchParams();
@@ -511,105 +552,104 @@ window.delShare = async (id) => {
   try { await api('/api/shares/' + id, { method: 'DELETE' }); toast('已撤销'); loadShares(); } catch (e) { toast(e.message); }
 };
 
-// --- Profile (Personal Center) View ---
+// --- Profile (Personal Center + Integrated Admin Tabs) ---
 async function loadProfile() {
-  const data = await api('/api/profile');
-  S.user = data.user;
-  const st = data.stats || { files: 0, total_size: 0, shares: 0 };
-  renderShell(\`
-    <div class="grid">
-      <div class="stat"><div class="k">我的文件</div><div class="v">\${st.files}</div></div>
-      <div class="stat"><div class="k">我的存储占用</div><div class="v">\${fmtSize(st.total_size)}</div></div>
-      <div class="stat"><div class="k">我的分享</div><div class="v">\${st.shares}</div></div>
-      <div class="stat"><div class="k">账号角色</div><div class="v" style="font-size:18px">\${S.user.role==='admin'?'管理员':'普通用户'}</div></div>
-    </div>
-    <div class="card" style="max-width:640px">
-      <h2 style="margin:0 0 12px">基本资料</h2>
-      <form id="nickForm">
-        <label>用户名（登录账号，不可修改）</label>
-        <input value="\${esc(S.user.username)}" disabled style="background:#f8fafc;color:var(--muted)">
-        <label>注册时间</label>
-        <input value="\${esc(S.user.created_at || '')}" disabled style="background:#f8fafc;color:var(--muted)">
-        <label>昵称（最多 40 字，留空则显示用户名）</label>
-        <input id="pNick" maxlength="40" value="\${esc(S.user.nickname || '')}" placeholder="输入你的显示昵称">
-        <div style="margin-top:14px"><button class="btn" type="submit">保存资料</button></div>
-      </form>
-    </div>
-    <div class="card" style="max-width:640px">
-      <h2 style="margin:0 0 12px">修改密码</h2>
-      <form id="pwdForm">
-        <div id="pwdMsg" style="display:none;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px"></div>
-        <label>当前密码</label>
-        <input id="pOld" type="password" required autocomplete="current-password">
-        <label>新密码（至少 6 位）</label>
-        <input id="pNew" type="password" required minlength="6" autocomplete="new-password">
-        <label>确认新密码</label>
-        <input id="pNew2" type="password" required minlength="6" autocomplete="new-password">
-        \${S.user.role==='admin' ? '<div class="muted" style="margin-top:8px">提示：若在 Cloudflare 后台配置了 ADMIN_PASSWORD 环境变量，建议同步更新该 Secret。</div>' : ''}
-        <div style="margin-top:14px"><button class="btn" type="submit">更新密码</button></div>
-      </form>
-    </div>
-  \`);
-
-  $('#nickForm').onsubmit = async (e) => {
-    e.preventDefault();
-    try {
-      const r = await api('/api/profile', {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ nickname: $('#pNick').value })
-      });
-      S.user = r.user;
-      toast('资料已保存');
-      loadProfile();
-    } catch (err) { toast(err.message); }
-  };
-
-  $('#pwdForm').onsubmit = async (e) => {
-    e.preventDefault();
-    const msg = $('#pwdMsg');
-    msg.style.display = 'none';
-    const p1 = $('#pNew').value, p2 = $('#pNew2').value;
-    if (p1 !== p2) {
-      msg.style.cssText = 'display:block;background:#fee2e2;color:#b91c1c;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px';
-      msg.textContent = '两次输入的新密码不一致';
-      return;
-    }
-    try {
-      await api('/api/profile/password', {
-        method: 'PUT', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ current_password: $('#pOld').value, new_password: p1 })
-      });
-      $('#pOld').value = ''; $('#pNew').value = ''; $('#pNew2').value = '';
-      msg.style.cssText = 'display:block;background:#dcfce7;color:#15803d;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px';
-      msg.textContent = '密码修改成功';
-      toast('密码已更新');
-    } catch (err) {
-      msg.style.cssText = 'display:block;background:#fee2e2;color:#b91c1c;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px';
-      msg.textContent = err.message;
-    }
-  };
+  const reqs = [api('/api/profile')];
+  if (S.user.role === 'admin') {
+    reqs.push(
+      api('/api/admin/stats'),
+      api('/api/admin/users'),
+      api('/api/admin/channels'),
+      api('/api/admin/settings')
+    );
+  }
+  const results = await Promise.all(reqs);
+  S.user = results[0].user;
+  S.profileStats = results[0].stats || { files: 0, total_size: 0, shares: 0 };
+  if (S.user.role === 'admin') {
+    S.adminStats = results[1].stats;
+    S.adminUsers = results[2].users;
+    S.adminChannels = results[3].channels;
+    S.adminSettings = results[4].settings;
+  }
+  renderProfile();
 }
 
-// --- Admin View ---
-async function loadAdmin() {
-  const [st, us, ch, cfg] = await Promise.all([
-    api('/api/admin/stats'),
-    api('/api/admin/users'),
-    api('/api/admin/channels'),
-    api('/api/admin/settings'),
-  ]);
-  S.adminStats = st.stats;
-  S.adminUsers = us.users;
-  S.adminChannels = ch.channels;
-  S.adminSettings = cfg.settings;
-  renderAdmin();
-}
+window.setProfileTab = (tab) => {
+  S.profileTab = tab;
+  renderProfile();
+};
 
-function renderAdmin() {
-  const st = S.adminStats;
-  let body = '';
-  if (S.adminTab === 'channels') {
-    const rows = S.adminChannels.map((c) => \`<tr>
+function renderProfile() {
+  const isAdmin = S.user.role === 'admin';
+  const displayName = S.user.nickname || S.user.username;
+  const initial = (displayName || 'U').slice(0, 1).toUpperCase();
+  const ps = S.profileStats;
+
+  const tabs = [
+    ['info', '👤 基本资料'],
+    ['password', '🔐 修改密码'],
+  ];
+  if (isAdmin) {
+    tabs.push(
+      ['overview', '📊 系统概览'],
+      ['channels', '☁️ 存储渠道'],
+      ['users', '👥 用户管理'],
+      ['settings', '⚙️ API 与设置']
+    );
+  } else if (!['info', 'password'].includes(S.profileTab)) {
+    S.profileTab = 'info';
+  }
+
+  const tabBar = tabs
+    .map(([id, label]) => \`<button class="tab-btn \${S.profileTab===id?'active':''}" onclick="setProfileTab('\${id}')">\${label}</button>\`)
+    .join('');
+
+  let tabContent = '';
+  if (S.profileTab === 'info') {
+    tabContent = \`
+      <div style="max-width:520px">
+        <h3 style="margin:0 0 12px">基本资料</h3>
+        <form id="nickForm">
+          <label>登录用户名（不可修改）</label>
+          <input value="\${esc(S.user.username)}" disabled style="background:#f8fafc;color:var(--muted)">
+          <label>注册时间</label>
+          <input value="\${esc(S.user.created_at || '')}" disabled style="background:#f8fafc;color:var(--muted)">
+          <label>显示昵称（最多 40 字，留空时右上角显示用户名）</label>
+          <input id="pNick" maxlength="40" value="\${esc(S.user.nickname || '')}" placeholder="输入你的显示昵称">
+          <div style="margin-top:16px"><button class="btn" type="submit">保存资料</button></div>
+        </form>
+      </div>\`;
+  } else if (S.profileTab === 'password') {
+    tabContent = \`
+      <div style="max-width:520px">
+        <h3 style="margin:0 0 12px">修改登录密码</h3>
+        <form id="pwdForm">
+          <div id="pwdMsg" style="display:none;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px"></div>
+          <label>当前密码</label>
+          <input id="pOld" type="password" required autocomplete="current-password">
+          <label>新密码（至少 6 位）</label>
+          <input id="pNew" type="password" required minlength="6" autocomplete="new-password">
+          <label>确认新密码</label>
+          <input id="pNew2" type="password" required minlength="6" autocomplete="new-password">
+          \${isAdmin ? '<div class="muted" style="margin-top:8px">提示：若在 Cloudflare 后台配置了 ADMIN_PASSWORD 环境变量，建议同步更新该 Secret。</div>' : ''}
+          <div style="margin-top:16px"><button class="btn" type="submit">更新密码</button></div>
+        </form>
+      </div>\`;
+  } else if (S.profileTab === 'overview' && isAdmin) {
+    const st = S.adminStats || { files: 0, total_size: 0, users: 0, shares: 0, views: 0, downloads: 0, by_channel: [] };
+    const chRows = (st.by_channel || []).map((c) => \`<tr><td><span class="\${badgeClass(c.channel_type)}">\${esc(c.channel_type)}</span></td><td>\${c.count}</td><td>\${fmtSize(c.size)}</td></tr>\`).join('') || '<tr><td colspan="3" class="muted">暂无存储数据</td></tr>';
+    tabContent = \`
+      <div class="grid">
+        <div class="stat"><div class="k">全站文件总数</div><div class="v">\${st.files}</div></div>
+        <div class="stat"><div class="k">全站存储占用</div><div class="v">\${fmtSize(st.total_size)}</div></div>
+        <div class="stat"><div class="k">注册用户数</div><div class="v">\${st.users}</div></div>
+        <div class="stat"><div class="k">分享浏览 / 下载</div><div class="v">\${st.views} / \${st.downloads}</div></div>
+      </div>
+      <h4 style="margin:8px 0 10px">按存储渠道分布</h4>
+      <table><thead><tr><th>渠道类型</th><th>文件数</th><th>占用空间</th></tr></thead><tbody>\${chRows}</tbody></table>\`;
+  } else if (S.profileTab === 'channels' && isAdmin) {
+    const rows = (S.adminChannels || []).map((c) => \`<tr>
       <td><strong>\${esc(c.name)}</strong> \${c.is_default?'<span class="badge">默认</span>':''}</td>
       <td><span class="\${badgeClass(c.type)}">\${esc(c.type)}</span></td>
       <td>\${c.enabled ? '✅ 启用' : '⛔ 禁用'}</td>
@@ -622,11 +662,11 @@ function renderAdmin() {
         </div>
       </td>
     </tr>\`).join('') || '<tr><td colspan="4" class="muted">暂无存储渠道，请添加</td></tr>';
-    body = \`<div class="row" style="margin-bottom:12px"><h3 style="margin:0">多渠道存储配置</h3><span class="spacer"></span><button class="btn" onclick="openAddChannelModal()">+ 新增存储渠道</button></div>
+    tabContent = \`<div class="row" style="margin-bottom:12px"><h3 style="margin:0">多渠道存储配置</h3><span class="spacer"></span><button class="btn" onclick="openAddChannelModal()">+ 新增存储渠道</button></div>
       <table><thead><tr><th>名称</th><th>类型</th><th>状态</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table>\`;
-  } else if (S.adminTab === 'users') {
-    const rows = S.adminUsers.map((u) => \`<tr>
-      <td><strong>\${esc(u.username)}</strong></td>
+  } else if (S.profileTab === 'users' && isAdmin) {
+    const rows = (S.adminUsers || []).map((u) => \`<tr>
+      <td><strong>\${esc(u.username)}</strong>\${u.nickname ? ' <span class="muted">(' + esc(u.nickname) + ')</span>' : ''}</td>
       <td><span class="badge">\${esc(u.role)}</span></td>
       <td>\${u.enabled ? '正常' : '已禁用'}</td>
       <td class="hide-sm muted">\${esc(u.created_at)}</td>
@@ -635,12 +675,12 @@ function renderAdmin() {
         \${u.id !== S.user.id ? \`<button class="btn btn-sm btn-danger" onclick="delUser(\${u.id})">删除</button>\` : ''}
       </td>
     </tr>\`).join('');
-    body = \`<div class="row" style="margin-bottom:12px"><h3 style="margin:0">用户管理</h3><span class="spacer"></span><button class="btn" onclick="openAddUserModal()">+ 新增用户</button></div>
-      <table><thead><tr><th>用户名</th><th>角色</th><th>状态</th><th class="hide-sm">创建时间</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table>\`;
-  } else {
-    const cfg = S.adminSettings;
+    tabContent = \`<div class="row" style="margin-bottom:12px"><h3 style="margin:0">用户管理</h3><span class="spacer"></span><button class="btn" onclick="openAddUserModal()">+ 新增用户</button></div>
+      <table><thead><tr><th>用户名 / 昵称</th><th>角色</th><th>状态</th><th class="hide-sm">创建时间</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table>\`;
+  } else if (S.profileTab === 'settings' && isAdmin) {
+    const cfg = S.adminSettings || {};
     const apiUrl = location.origin + '/api.php';
-    body = \`<h3 style="margin:0 0 12px">站点与 update-file 兼容 API 设置</h3>
+    tabContent = \`<h3 style="margin:0 0 12px">站点与 update-file 兼容 API 设置</h3>
       <form id="cfgForm">
         <label>站点名称</label><input id="cTitle" value="\${esc(cfg.site_title||'')}">
         <label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input id="cEnabled" type="checkbox" style="width:auto" \${cfg.api_enabled==='1'?'checked':''}> 启用 /api.php 兼容接口</label>
@@ -667,23 +707,65 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
   }
 
   renderShell(\`
-    <div class="grid">
-      <div class="stat"><div class="k">文件总数</div><div class="v">\${st.files}</div></div>
-      <div class="stat"><div class="k">总存储占用</div><div class="v">\${fmtSize(st.total_size)}</div></div>
-      <div class="stat"><div class="k">用户数</div><div class="v">\${st.users}</div></div>
-      <div class="stat"><div class="k">分享浏览 / 下载</div><div class="v">\${st.views} / \${st.downloads}</div></div>
+    <div class="profile-hero grad">
+      <div class="row" style="gap:14px">
+        <div class="avatar-lg">\${esc(initial)}</div>
+        <div>
+          <div style="font-size:20px;font-weight:700">\${esc(displayName)}</div>
+          <div style="font-size:12.5px;opacity:.88;margin-top:3px">\${isAdmin ? '管理员账号' : '普通用户'} · 注册于 \${esc((S.user.created_at || '').slice(0, 10))}</div>
+        </div>
+      </div>
+      <div class="hero-pills">
+        <div class="hero-pill"><div class="pv">\${ps.files}</div><div class="pk">我的文件</div></div>
+        <div class="hero-pill"><div class="pv">\${fmtSize(ps.total_size)}</div><div class="pk">我的占用</div></div>
+        <div class="hero-pill"><div class="pv">\${ps.shares}</div><div class="pk">我的分享</div></div>
+      </div>
     </div>
     <div class="card">
-      <div class="row" style="margin-bottom:16px">
-        <button class="btn \${S.adminTab==='channels'?'':'btn-ghost'}" onclick="S.adminTab='channels';renderAdmin()">存储渠道</button>
-        <button class="btn \${S.adminTab==='users'?'':'btn-ghost'}" onclick="S.adminTab='users';renderAdmin()">用户管理</button>
-        <button class="btn \${S.adminTab==='settings'?'':'btn-ghost'}" onclick="S.adminTab='settings';renderAdmin()">API 与系统设置</button>
-      </div>
-      \${body}
+      <div class="tabs">\${tabBar}</div>
+      \${tabContent}
     </div>
   \`);
 
-  if (S.adminTab === 'settings') {
+  if (S.profileTab === 'info') {
+    $('#nickForm').onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        const r = await api('/api/profile', {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ nickname: $('#pNick').value })
+        });
+        S.user = r.user;
+        toast('资料已保存');
+        renderProfile();
+      } catch (err) { toast(err.message); }
+    };
+  } else if (S.profileTab === 'password') {
+    $('#pwdForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const msg = $('#pwdMsg');
+      msg.style.display = 'none';
+      const p1 = $('#pNew').value, p2 = $('#pNew2').value;
+      if (p1 !== p2) {
+        msg.style.cssText = 'display:block;background:#fee2e2;color:#b91c1c;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px';
+        msg.textContent = '两次输入的新密码不一致';
+        return;
+      }
+      try {
+        await api('/api/profile/password', {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ current_password: $('#pOld').value, new_password: p1 })
+        });
+        $('#pOld').value = ''; $('#pNew').value = ''; $('#pNew2').value = '';
+        msg.style.cssText = 'display:block;background:#dcfce7;color:#15803d;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px';
+        msg.textContent = '密码修改成功';
+        toast('密码已更新');
+      } catch (err) {
+        msg.style.cssText = 'display:block;background:#fee2e2;color:#b91c1c;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px';
+        msg.textContent = err.message;
+      }
+    };
+  } else if (S.profileTab === 'settings' && isAdmin) {
     $('#cfgForm').onsubmit = async (e) => {
       e.preventDefault();
       try {
@@ -698,10 +780,14 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
           })
         });
         toast('设置已保存');
-        loadAdmin();
+        loadProfile();
       } catch (err) { toast(err.message); }
     };
   }
+}
+
+async function loadAdmin() {
+  return loadProfile();
 }
 
 window.openAddChannelModal = () => {
@@ -789,7 +875,6 @@ window.switchView = (v) => {
   if (v === 'drive') loadDrive();
   else if (v === 'shares') loadShares();
   else if (v === 'profile') loadProfile();
-  else if (v === 'admin') loadAdmin();
 };
 window.doLogout = async () => {
   await api('/api/auth/logout', { method: 'POST' });
