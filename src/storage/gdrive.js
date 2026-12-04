@@ -103,6 +103,71 @@ export async function remove({ channel, storageKey }) {
   } catch {}
 }
 
+export async function initResumableUpload({ channel, key, size, mimeType }) {
+  const cfg = channel.config;
+  const token = await getAccessToken(cfg);
+  const metadata = { name: key };
+  const targetParent = String(cfg.folderId || cfg.driveId || '').trim();
+  if (channel.type === 'gdrive_shared' && !targetParent) {
+    throw new Error('Google 共享云端硬盘需要填写共享盘 ID 或子文件夹 ID');
+  }
+  if (targetParent) metadata.parents = [targetParent];
+
+  const res = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&supportsAllDrives=true&fields=id,name',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': 'application/json; charset=UTF-8',
+        'X-Upload-Content-Type': mimeType || 'application/octet-stream',
+        'X-Upload-Content-Length': String(size),
+      },
+      body: JSON.stringify(metadata),
+    }
+  );
+  const sessionUrl = res.headers.get('Location') || res.headers.get('location') || '';
+  if (!res.ok || !sessionUrl) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(`Google Drive initResumable failed (${res.status}): ${err.error?.message || ''}`);
+  }
+  return { uploadId: sessionUrl, storageKey: key };
+}
+
+export async function uploadResumablePart({ uploadUrl, partNumber, start, end, totalSize, body, contentLength }) {
+  const res = await fetch(uploadUrl, {
+    method: 'PUT',
+    headers: {
+      'Content-Length': String(contentLength),
+      'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+    },
+    body,
+  });
+  if (res.status === 404 || res.status === 410) {
+    const err = new Error(`Google Drive upload session expired (${res.status})`);
+    err.expired = true;
+    throw err;
+  }
+  // 308 Resume Incomplete is Google's success code for intermediate chunks; 200/201 for final chunk
+  if (res.status === 308) {
+    return { partNumber: Number(partNumber), etag: `gd-part-${partNumber}`, itemId: '' };
+  }
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(`Google Drive chunk upload failed (${res.status}): ${data.error?.message || ''}`);
+  }
+  return {
+    partNumber: Number(partNumber),
+    etag: data.id || `gd-part-${partNumber}`,
+    itemId: data.id || '',
+  };
+}
+
+export async function abortResumableUpload({ uploadUrl }) {
+  if (!uploadUrl) return;
+  await fetch(uploadUrl, { method: 'DELETE' }).catch(() => {});
+}
+
 export async function test({ channel }) {
   const cfg = channel.config;
   if (!cfg.clientId || !cfg.clientSecret || !cfg.refreshToken) {

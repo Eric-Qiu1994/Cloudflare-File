@@ -382,7 +382,7 @@ function renderDrive() {
           <button class="btn btn-sm btn-ghost" onclick="previewRemote('\${esc(f.original_name)}','\${esc(f.mime_type)}','/api/files/\${f.id}/download?inline=1')">预览</button>
           \${isEditableFile(f.original_name) ? \`<button class="btn btn-sm btn-ghost" onclick="openEditFileModal(\${f.id}, '\${esc(f.original_name)}')">编辑</button>\` : ''}
           <a class="btn btn-sm btn-ghost" href="/api/files/\${f.id}/download" style="text-decoration:none">下载</a>
-          <button class="btn btn-sm btn-ghost" onclick="openCopyModal('file', \${f.id}, '\${esc(f.original_name)}', \${f.folder_id || 'null'}, \${f.channel_id || 'null'})">复制</button>
+          <button class="btn btn-sm btn-ghost" onclick="openCopyModal('file', \${f.id}, '\${esc(f.original_name)}', \${f.folder_id || 'null'}, \${f.channel_id || 'null'}, \${f.size || 0}, '\${esc(f.mime_type || '')}')">复制</button>
           <button class="btn btn-sm btn-ghost" onclick="openMoveModal(\${f.id}, '\${esc(f.original_name)}', \${f.folder_id || 'null'})">移动</button>
           \${f.direct_enabled
             ? \`<button class="btn btn-sm btn-ghost" onclick="copyText(location.origin + '/' + '\${esc(f.url)}')">复制直链</button><button class="btn btn-sm btn-ghost" onclick="toggleDirect(\${f.id}, false)">关闭直链</button>\`
@@ -848,14 +848,118 @@ window.pauseSelectedTransfers = () => { S.transfers.filter((t) => t.selected).fo
 window.resumeSelectedTransfers = () => { S.transfers.filter((t) => t.selected).forEach(resumeTx); if (S.view === 'transfers') renderTransfers(); processTransferQueue(); };
 window.removeSelectedTransfers = () => { removeTxList((t) => t.selected); };
 
+async function runChunkedCopyTransfer(tx) {
+  const CHUNK_SIZE = 10 * 1024 * 1024; // 10MB: exact multiple of 320KiB (OneDrive), 256KiB (GDrive), and >=5MB (R2/S3)
+  const seqOnly = ['onedrive', 'gdrive', 'gdrive_shared'].includes(tx.channelType);
+  const concurrency = seqOnly ? 1 : 3;
+  const fp = \`copy:\${tx.srcFileId}:\${tx.channelId || 0}:\${tx.baseFolderId || 0}:\${tx.size}\`;
+
+  for (let restartTry = 0; restartTry < 2; restartTry++) {
+    if (!tx.mpState) {
+      tx.statusText = '初始化跨渠道分片复制...';
+      updateTransferDom(tx);
+      const init = await api('/api/files/multipart/init', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fingerprint: fp,
+          filename: tx.filename,
+          size: tx.size,
+          chunk_size: CHUNK_SIZE,
+          mime_type: tx.mimeType || '',
+          folder_id: tx.baseFolderId || null,
+          channel_id: tx.channelId ? Number(tx.channelId) : null,
+          force_new: restartTry > 0,
+        })
+      });
+      const doneMap = new Map((init.uploaded_parts || []).map((p) => [Number(p.partNumber), p]));
+      tx.mpState = { ...init, partsMap: doneMap, chunkSize: Number(init.chunk_size || CHUNK_SIZE) };
+      if (init.resumed && init.uploaded_bytes > 0) {
+        tx.loaded = Math.min(tx.size, Number(init.uploaded_bytes));
+        updateTransferDom(tx);
+      }
+    }
+
+    const mp = tx.mpState;
+    const partSize = mp.chunkSize || CHUNK_SIZE;
+    const totalParts = Math.ceil(tx.size / partSize);
+    if (!mp.partsMap) mp.partsMap = new Map();
+    const pending = [];
+    let completedBytes = 0;
+    for (let partNum = 1; partNum <= totalParts; partNum++) {
+      const start = (partNum - 1) * partSize;
+      const end = Math.min(tx.size, start + partSize);
+      if (mp.partsMap.has(partNum)) completedBytes += end - start;
+      else pending.push({ partNum, start, end });
+    }
+    const refreshCopy = () => {
+      tx.loaded = Math.min(tx.size, completedBytes);
+      tx.statusText = \`云端分片复制\${concurrency > 1 ? ' (' + concurrency + '并发)' : ''} · \${mp.partsMap.size}/\${totalParts} 片\`;
+      updateTransferDom(tx);
+    };
+
+    let expired = false;
+    try {
+      await runConcurrentPool(pending, concurrency, async ({ partNum, start, end }) => {
+        if (tx.status !== 'uploading') throw Object.assign(new Error('ABORTED'), { aborted: true });
+        refreshCopy();
+        const pRes = await xhrUploadWithRetry(tx, '/api/files/' + tx.srcFileId + '/copy-part', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: mp.session_id, part_number: partNum }),
+        });
+        mp.partsMap.set(Number(pRes.partNumber), { partNumber: Number(pRes.partNumber), etag: pRes.etag, itemId: pRes.itemId || '' });
+        completedBytes += end - start;
+        refreshCopy();
+      });
+    } catch (err) {
+      abortAllTxRequests(tx);
+      if ((err?.expired || err?.status === 404 || err?.status === 410) && restartTry === 0) {
+        tx.mpState = null;
+        tx.loaded = 0;
+        expired = true;
+      } else {
+        throw err;
+      }
+    }
+    if (expired) continue;
+    if (tx.status !== 'uploading') return;
+
+    tx.statusText = '完成合并中...';
+    updateTransferDom(tx);
+    const partsArr = [...mp.partsMap.values()].sort((a, b) => a.partNumber - b.partNumber);
+    await api('/api/files/multipart/complete', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        session_id: mp.session_id || 0,
+        upload_id: mp.upload_id,
+        storage_key: mp.storage_key,
+        saved_name: mp.saved_name,
+        filename: tx.filename,
+        size: tx.size,
+        mime_type: mp.mime_type,
+        folder_id: tx.baseFolderId || null,
+        channel_id: mp.channel_id,
+        channel_type: mp.channel_type,
+        parts: partsArr,
+      })
+    });
+    tx.mpState = null;
+    tx.loaded = tx.size;
+    tx.status = 'done';
+    tx.statusText = '';
+    return;
+  }
+}
+
 async function runSingleTransfer(tx, batchPolicy, folderCtx) {
+  if (tx.taskKind === 'copy') return runChunkedCopyTransfer(tx);
+
   const CHUNK_THRESHOLD = 10 * 1024 * 1024;
-  // OneDrive requires sequential parts (320 KiB multiple, 5–60 MB configurable in Admin Settings);
-  // R2 & S3 support 4-thread parallel uploads -> use 5MB chunks for smooth parallelism & resume
+  // OneDrive & GDrive require sequential parts; R2 & S3 support 4-thread parallel uploads
   const odUnit = 327680;
   const odBytes = Math.min(60 * 1024 * 1024, Math.max(odUnit, Math.round(((S.onedriveChunkMb || 30) * 1024 * 1024) / odUnit) * odUnit));
-  const DEFAULT_CHUNK_SIZE = tx.channelType === 'onedrive' ? odBytes : 5 * 1024 * 1024;
-  const CHUNK_CONCURRENCY = tx.channelType === 'onedrive' ? 1 : 4;
+  const DEFAULT_CHUNK_SIZE = tx.channelType === 'onedrive' ? odBytes : ((tx.channelType === 'gdrive' || tx.channelType === 'gdrive_shared') ? 10 * 1024 * 1024 : 5 * 1024 * 1024);
+  const CHUNK_CONCURRENCY = ['onedrive', 'gdrive', 'gdrive_shared'].includes(tx.channelType) ? 1 : 4;
 
   let targetFolderId = tx.baseFolderId;
   if (tx.dirParts && tx.dirParts.length) {
@@ -864,7 +968,7 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
   if (tx.status !== 'uploading') return;
 
   const file = tx.file;
-  const MULTIPART_TYPES = new Set(['r2', 's3', 'oss', 'cos', 'obs', 'b2', 'minio', 'onedrive']);
+  const MULTIPART_TYPES = new Set(['r2', 's3', 'oss', 'cos', 'obs', 'b2', 'minio', 'onedrive', 'gdrive', 'gdrive_shared']);
 
   // R2 & S3-family Server-Persisted Resumable Multipart Upload (true byte-offset resume!)
   if (file.size > CHUNK_THRESHOLD && MULTIPART_TYPES.has(tx.channelType)) {
@@ -1598,7 +1702,34 @@ window.openMoveModal = async (fileId, name, currentFolderId) => {
   } catch (e) { toast(e.message); }
 };
 
-window.openCopyModal = async (kind, id, name, currentParentId, currentChannelId) => {
+function enqueueCopyTasks(items, targetChannel) {
+  if (!items || !items.length) return;
+  for (const it of items) {
+    S.transfers.unshift({
+      id: S.txSeq++,
+      taskKind: 'copy',
+      srcFileId: it.id,
+      displayName: \`[云端复制 → \${targetChannel.name}] \${it.original_name}\`,
+      filename: it.original_name,
+      mimeType: it.mime_type || '',
+      size: Number(it.size || 0),
+      loaded: 0,
+      baseFolderId: it.target_folder_id || null,
+      channelId: String(targetChannel.id || ''),
+      channelType: targetChannel.type,
+      status: 'queued',
+      statusText: '',
+      selected: false,
+      mpState: null,
+      _abort: null,
+    });
+  }
+  S.view = 'transfers';
+  renderTransfers();
+  processTransferQueue();
+}
+
+window.openCopyModal = async (kind, id, name, currentParentId, currentChannelId, fileSize = 0, fileMime = '') => {
   try {
     const data = await api('/api/folders/all');
     const all = data.folders || [];
@@ -1628,7 +1759,7 @@ window.openCopyModal = async (kind, id, name, currentParentId, currentChannelId)
       <select id="copyChannel">\${chanOpts || '<option value="">默认存储渠道</option>'}</select>
       <label>选择目标目录</label>
       <select id="copyFolder">\${folderOpts}</select>
-      <div class="muted" style="margin-top:8px">将从原存储读取并写入所选目标存储渠道（单文件建议 ≤ 80 MB）。</div>
+      <div class="muted" style="margin-top:8px">云端直接跨渠道复制（不消耗本机流量）；超过 20 MB 的大文件会自动进入「传输列表」按 10 MB 分片复制，支持 GB 级大文件与断点续传。</div>
       <div class="row" style="margin-top:16px;justify-content:flex-end">
         <button class="btn btn-ghost" onclick="closeModal()">取消</button>
         <button class="btn" id="copyRunBtn">开始复制</button>
@@ -1638,6 +1769,17 @@ window.openCopyModal = async (kind, id, name, currentParentId, currentChannelId)
       const btn = $('#copyRunBtn');
       const chVal = $('#copyChannel').value;
       const fdVal = $('#copyFolder').value;
+      const targetChan = (S.channels || []).find((c) => String(c.id) === String(chVal)) || (S.channels || []).find((c) => c.is_default) || { id: null, name: '默认渠道', type: 'r2' };
+      const CHUNKED_COPY_TARGETS = new Set(['r2', 's3', 'oss', 'cos', 'obs', 'b2', 'minio', 'onedrive', 'gdrive', 'gdrive_shared']);
+
+      // Large single file (>20MB) -> cloud chunked copy right inside Transfers page (zero 80MB cap!)
+      if (kind === 'file' && Number(fileSize || 0) > 20 * 1024 * 1024 && CHUNKED_COPY_TARGETS.has(targetChan.type)) {
+        closeModal();
+        enqueueCopyTasks([{ id, original_name: name, size: Number(fileSize), mime_type: fileMime, target_folder_id: fdVal ? Number(fdVal) : null }], targetChan);
+        toast('已加入云端分片复制队列');
+        return;
+      }
+
       btn.disabled = true; btn.textContent = '复制中...';
       try {
         if (kind === 'file') {
@@ -1647,16 +1789,22 @@ window.openCopyModal = async (kind, id, name, currentParentId, currentChannelId)
           });
           closeModal();
           toast('文件已复制到目标渠道');
+          loadDrive();
         } else {
           const r = await api('/api/folders/' + id + '/copy', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ channel_id: chVal ? Number(chVal) : null, parent_id: fdVal ? Number(fdVal) : null })
           });
           closeModal();
-          const failNote = r.failed?.length ? \`，失败 \${r.failed.length} 个\` : '';
-          toast(\`已复制 \${r.copied_folders} 个文件夹、\${r.copied_files} 个文件到「\${r.target_channel?.name || '目标渠道'}」\${failNote}\`);
+          if (r.large_files && r.large_files.length) {
+            toast(\`目录与 \${r.copied_files} 个小文件已复制，\${r.large_files.length} 个大文件已转入传输列表分片复制\`);
+            enqueueCopyTasks(r.large_files, r.target_channel || targetChan);
+          } else {
+            const failNote = r.failed?.length ? \`，失败 \${r.failed.length} 个\` : '';
+            toast(\`已复制 \${r.copied_folders} 个文件夹、\${r.copied_files} 个文件到「\${r.target_channel?.name || '目标渠道'}」\${failNote}\`);
+            loadDrive();
+          }
         }
-        loadDrive();
       } catch (err) {
         toast(err.message);
         btn.disabled = false; btn.textContent = '开始复制';

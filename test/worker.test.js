@@ -1585,5 +1585,73 @@ describe('Cloudflare-File Worker', () => {
     } finally {
       globalThis.fetch = origFetch;
     }
+
+    // 3. Large-file server-to-server chunked copy (R2 -> Google Shared Drive Resumable via copy-part)
+    const gdChunkRanges = [];
+    let gdChunkBuf = '';
+    const origFetch2 = globalThis.fetch;
+    globalThis.fetch = async (u, init = {}) => {
+      const urlStr = typeof u === 'string' ? u : u.url;
+      if (urlStr === 'https://oauth2.googleapis.com/token') return new Response(JSON.stringify({ access_token: 'g_tok' }));
+      if (urlStr.includes('uploadType=resumable')) {
+        return new Response('', { status: 200, headers: { Location: 'https://gd-resumable.mock/sess1' } });
+      }
+      if (urlStr === 'https://gd-resumable.mock/sess1' && init.method === 'PUT') {
+        gdChunkRanges.push(init.headers['Content-Range']);
+        gdChunkBuf += new TextDecoder().decode(init.body);
+        const isLast = gdChunkRanges.length === 2;
+        return new Response(isLast ? JSON.stringify({ id: 'gd_large_file_77' }) : '', { status: isLast ? 200 : 308 });
+      }
+      throw new Error(`Unexpected chunked copy fetch: ${urlStr}`);
+    };
+    try {
+      // Seed a 6MB-sized file record pointing to R2 (with small body for fast mock)
+      const bigBody = new Uint8Array(6 * 1024 * 1024);
+      bigBody.fill(65); // 'A'
+      const fdBig = new FormData();
+      fdBig.append('file', new File([bigBody], 'movie.mkv', { type: 'video/x-matroska' }));
+      const bigSrc = (await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fdBig }), env)).json()).file;
+
+      const initCopy = await (
+        await worker.fetch(
+          new Request('https://drive.test/api/files/multipart/init', {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              fingerprint: `copy:${bigSrc.id}:${gds.id}:0:${bigBody.byteLength}`,
+              filename: 'movie.mkv',
+              size: bigBody.byteLength,
+              chunk_size: 5 * 1024 * 1024,
+              channel_id: gds.id,
+            }),
+          }),
+          env
+        )
+      ).json();
+      assert.equal(initCopy.ok, true);
+      assert.equal(initCopy.channel_type, 'gdrive_shared');
+
+      const cp1 = await (await worker.fetch(new Request(`https://drive.test/api/files/${bigSrc.id}/copy-part`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ session_id: initCopy.session_id, part_number: 1 }) }), env)).json();
+      const cp2 = await (await worker.fetch(new Request(`https://drive.test/api/files/${bigSrc.id}/copy-part`, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ session_id: initCopy.session_id, part_number: 2 }) }), env)).json();
+      assert.equal(cp1.ok, true);
+      assert.equal(cp2.ok, true);
+      assert.equal(gdChunkRanges.length, 2);
+      assert.equal(gdChunkBuf.length, bigBody.byteLength);
+
+      const doneCopy = await (
+        await worker.fetch(
+          new Request('https://drive.test/api/files/multipart/complete', {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ session_id: initCopy.session_id }),
+          }),
+          env
+        )
+      ).json();
+      assert.equal(doneCopy.ok, true);
+      assert.equal(doneCopy.file.channel_type, 'gdrive_shared');
+    } finally {
+      globalThis.fetch = origFetch2;
+    }
   });
 });

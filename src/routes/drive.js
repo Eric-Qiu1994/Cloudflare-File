@@ -1,6 +1,11 @@
 import { getAllSettings, getSetting, setSetting } from '../db.js';
 import { commitLfsFile, initLfsUpload } from '../storage/huggingface.js';
 import {
+  abortResumableUpload as abortGDriveSession,
+  initResumableUpload as initGDriveSession,
+  uploadResumablePart as uploadGDrivePart,
+} from '../storage/gdrive.js';
+import {
   abortUploadSession as abortOneDriveSession,
   initUploadSession as initOneDriveSession,
   uploadSessionPart as uploadOneDrivePart,
@@ -451,6 +456,8 @@ export async function handleApiRoute(request, env, url) {
     let copiedFolders = 0;
     let copiedFiles = 0;
     const failed = [];
+    const largeFiles = [];
+    const CHUNKED_TARGETS = new Set(['r2', 's3', 'oss', 'cos', 'obs', 'b2', 'minio', 'onedrive', 'gdrive', 'gdrive_shared']);
 
     const cloneRecursive = async (folderId, destParentId, overrideName = null) => {
       const folder = await db.prepare('SELECT * FROM folders WHERE id = ?').bind(folderId).first();
@@ -464,6 +471,16 @@ export async function handleApiRoute(request, env, url) {
 
       const { results: files } = await db.prepare('SELECT * FROM files WHERE folder_id = ? ORDER BY id ASC').bind(folderId).all();
       for (const fi of files || []) {
+        if (Number(fi.size || 0) > 20 * 1024 * 1024 && CHUNKED_TARGETS.has(targetChannel.type)) {
+          largeFiles.push({
+            id: Number(fi.id),
+            original_name: fi.original_name,
+            size: Number(fi.size),
+            mime_type: fi.mime_type,
+            target_folder_id: newFolderId,
+          });
+          continue;
+        }
         try {
           await copySingleFileToChannel({ db, env, user, fileRow: fi, targetChannel, targetFolderId: newFolderId });
           copiedFiles++;
@@ -483,6 +500,7 @@ export async function handleApiRoute(request, env, url) {
       ok: true,
       copied_folders: copiedFolders,
       copied_files: copiedFiles,
+      large_files: largeFiles,
       failed,
       target_channel: { id: targetChannel.id, name: targetChannel.name, type: targetChannel.type },
     });
@@ -819,6 +837,8 @@ export async function handleApiRoute(request, env, url) {
         await env.R2_BUCKET.resumeMultipartUpload(sess.storage_key, sess.upload_id).abort().catch(() => {});
       } else if (sess.channel_type === 'onedrive') {
         await abortOneDriveSession({ uploadUrl: sess.upload_id });
+      } else if (sess.channel_type === 'gdrive' || sess.channel_type === 'gdrive_shared') {
+        await abortGDriveSession({ uploadUrl: sess.upload_id });
       } else {
         const ch = await resolveUploadChannel(db, env, sess.channel_id);
         await abortS3Multipart({ channel: ch, storageKey: sess.storage_key, uploadId: sess.upload_id });
@@ -856,13 +876,16 @@ export async function handleApiRoute(request, env, url) {
     const isR2 = channel.type === 'r2' && Boolean(env.R2_BUCKET);
     const isS3 = S3_MULTIPART_TYPES.has(channel.type);
     const isOneDrive = channel.type === 'onedrive';
-    if (!isR2 && !isS3 && !isOneDrive) {
+    const isGDrive = channel.type === 'gdrive' || channel.type === 'gdrive_shared';
+    if (!isR2 && !isS3 && !isOneDrive && !isGDrive) {
       return jsonResponse({ ok: false, error: `渠道类型 ${channel.type} 暂不支持通用分片断点续传` }, 400);
     }
     if (isOneDrive) {
-      // OneDrive requires chunk size to be a multiple of 320 KiB and <= 60 MiB
       const unit = 327680;
       chunkSize = Math.min(60 * 1024 * 1024, Math.max(unit, Math.round(chunkSize / unit) * unit));
+    } else if (isGDrive) {
+      const unit = 262144;
+      chunkSize = Math.min(64 * 1024 * 1024, Math.max(unit, Math.round(chunkSize / unit) * unit));
     }
 
     const rawFp = String(body?.fingerprint || '').trim();
@@ -932,6 +955,10 @@ export async function handleApiRoute(request, env, url) {
         uploadId = mp.uploadId;
       } else if (isOneDrive) {
         const mp = await initOneDriveSession({ channel, key: savedName });
+        uploadId = mp.uploadId;
+        storageKey = mp.storageKey;
+      } else if (isGDrive) {
+        const mp = await initGDriveSession({ channel, key: savedName, size, mimeType: mime });
         uploadId = mp.uploadId;
         storageKey = mp.storageKey;
       } else {
@@ -1013,6 +1040,22 @@ export async function handleApiRoute(request, env, url) {
           body: request.body,
           contentLength: partBytesLen,
         });
+      } else if (channelType === 'gdrive' || channelType === 'gdrive_shared') {
+        if (!sess) return jsonResponse({ ok: false, error: 'Google Drive 分片上传缺少 session_id' }, 400);
+        const chunkSize = Number(sess.chunk_size);
+        const totalSize = Number(sess.size);
+        const start = (partNumber - 1) * chunkSize;
+        const end = Math.min(totalSize, start + chunkSize) - 1;
+        partBytesLen = end - start + 1;
+        part = await uploadGDrivePart({
+          uploadUrl: uploadId,
+          partNumber,
+          start,
+          end,
+          totalSize,
+          body: request.body,
+          contentLength: partBytesLen,
+        });
       } else {
         const ch = await resolveUploadChannel(db, env, sess?.channel_id || null);
         const bytes = new Uint8Array(await request.arrayBuffer());
@@ -1063,7 +1106,7 @@ export async function handleApiRoute(request, env, url) {
     }
 
     const uploadId = sess?.upload_id || body?.upload_id;
-    const storageKey = sess?.storage_key || body?.storage_key;
+    let storageKey = sess?.storage_key || body?.storage_key;
     const savedName = sess?.saved_name || body?.saved_name;
     const origName = safeBaseName(String(body?.filename || sess?.filename || '').trim());
     const size = Number(body?.size || sess?.size || 0);
@@ -1100,6 +1143,12 @@ export async function handleApiRoute(request, env, url) {
         const src = dbParts.length ? dbParts : parts;
         const itemId = [...src].reverse().find((p) => p.itemId)?.itemId || '';
         metaJson = JSON.stringify({ itemId });
+      } else if (channelType === 'gdrive' || channelType === 'gdrive_shared') {
+        const src = dbParts.length ? dbParts : parts;
+        const itemId = [...src].reverse().find((p) => p.itemId)?.itemId || '';
+        if (!itemId) throw new Error('Google Drive 最终分片未返回文件 ID');
+        storageKey = itemId;
+        metaJson = JSON.stringify({ name: savedName });
       } else {
         const ch = await resolveUploadChannel(db, env, channelId);
         await completeS3Multipart({ channel: ch, storageKey, uploadId, parts: normalizedParts });
@@ -1164,6 +1213,8 @@ export async function handleApiRoute(request, env, url) {
           await env.R2_BUCKET.resumeMultipartUpload(storageKey, uploadId).abort().catch(() => {});
         } else if (channelType === 'onedrive') {
           await abortOneDriveSession({ uploadUrl: uploadId });
+        } else if (channelType === 'gdrive' || channelType === 'gdrive_shared') {
+          await abortGDriveSession({ uploadUrl: uploadId });
         } else if (S3_MULTIPART_TYPES.has(channelType)) {
           const ch = await resolveUploadChannel(db, env, sess?.channel_id || body?.channel_id || null);
           await abortS3Multipart({ channel: ch, storageKey, uploadId });
@@ -1484,13 +1535,95 @@ export async function handleApiRoute(request, env, url) {
     });
   }
 
-  // Download, preview, edit content, copy across channels, update metadata, or delete file
-  const fileActionMatch = path.match(/^\/api\/files\/(\d+)(?:\/(download|content|copy))?$/);
+  // Download, preview, edit content, copy across channels (single or chunked), update metadata, or delete file
+  const fileActionMatch = path.match(/^\/api\/files\/(\d+)(?:\/(download|content|copy|copy-part))?$/);
   if (fileActionMatch) {
     const id = Number(fileActionMatch[1]);
     const sub = fileActionMatch[2] || '';
     const row = await db.prepare('SELECT * FROM files WHERE id = ?').bind(id).first();
     if (!row) return jsonResponse({ ok: false, error: '文件不存在' }, 404);
+
+    if (sub === 'copy-part' && method === 'POST') {
+      const body = await readJson(request);
+      const sessionId = Number(body?.session_id || 0);
+      const partNumber = Number(body?.part_number || 0);
+      if (sessionId <= 0 || partNumber < 1) {
+        return jsonResponse({ ok: false, error: '缺少 session_id 或 part_number' }, 400);
+      }
+      const sess = await db.prepare('SELECT * FROM upload_sessions WHERE id = ? AND owner_id = ?').bind(sessionId, user.id).first();
+      if (!sess) return jsonResponse({ ok: false, error: '复制分片会话不存在或已过期', expired: true }, 404);
+
+      const chunkSize = Number(sess.chunk_size);
+      const totalSize = Number(sess.size);
+      const start = (partNumber - 1) * chunkSize;
+      const end = Math.min(totalSize, start + chunkSize) - 1;
+      const expectedLen = end - start + 1;
+      if (start >= totalSize || expectedLen <= 0) {
+        return jsonResponse({ ok: false, error: '分片范围越界' }, 400);
+      }
+
+      let chunkBytes;
+      try {
+        const srcChannel = await resolveFileChannel(db, env, row);
+        const rangeReq = new Request(request.url, { headers: { Range: `bytes=${start}-${end}` } });
+        const dl = await downloadFromChannel({ env, channel: srcChannel, fileRow: row, request: rangeReq });
+        if (!dl) return jsonResponse({ ok: false, error: '原存储渠道中未找到该文件' }, 404);
+        const buf = new Uint8Array(await new Response(dl.body).arrayBuffer());
+        if (dl.status !== 206 && buf.byteLength > expectedLen && start + expectedLen <= buf.byteLength) {
+          chunkBytes = buf.subarray(start, start + expectedLen);
+        } else {
+          chunkBytes = buf;
+        }
+      } catch (err) {
+        return jsonResponse({ ok: false, error: `读取源分片失败: ${err.message || ''}` }, 502);
+      }
+
+      let part;
+      try {
+        if (sess.channel_type === 'r2') {
+          if (!env.R2_BUCKET) return jsonResponse({ ok: false, error: 'R2_BUCKET 未绑定' }, 400);
+          part = await env.R2_BUCKET.resumeMultipartUpload(sess.storage_key, sess.upload_id).uploadPart(partNumber, chunkBytes);
+        } else if (sess.channel_type === 'onedrive') {
+          part = await uploadOneDrivePart({
+            uploadUrl: sess.upload_id,
+            partNumber,
+            start,
+            end: start + chunkBytes.byteLength - 1,
+            totalSize,
+            body: chunkBytes,
+            contentLength: chunkBytes.byteLength,
+          });
+        } else if (sess.channel_type === 'gdrive' || sess.channel_type === 'gdrive_shared') {
+          part = await uploadGDrivePart({
+            uploadUrl: sess.upload_id,
+            partNumber,
+            start,
+            end: start + chunkBytes.byteLength - 1,
+            totalSize,
+            body: chunkBytes,
+            contentLength: chunkBytes.byteLength,
+          });
+        } else {
+          const targetCh = await resolveUploadChannel(db, env, sess.channel_id);
+          part = await uploadS3Part({ channel: targetCh, storageKey: sess.storage_key, uploadId: sess.upload_id, partNumber, bytes: chunkBytes });
+        }
+      } catch (err) {
+        const msg = err?.message || '目标分片写入失败';
+        const expired = Boolean(err?.expired) || /NoSuchUpload|not found|expired/i.test(msg);
+        if (expired) {
+          await db.prepare('DELETE FROM upload_parts WHERE session_id = ?').bind(sess.id).run();
+          await db.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(sess.id).run();
+        }
+        return jsonResponse({ ok: false, error: msg, expired }, expired ? 404 : 502);
+      }
+
+      await db
+        .prepare('INSERT OR REPLACE INTO upload_parts (session_id, part_number, etag, size, item_id) VALUES (?, ?, ?, ?, ?)')
+        .bind(sess.id, Number(part.partNumber), String(part.etag), chunkBytes.byteLength, part.itemId || '')
+        .run();
+
+      return jsonResponse({ ok: true, partNumber: part.partNumber, etag: part.etag, size: chunkBytes.byteLength, itemId: part.itemId || '' });
+    }
 
     if (sub === 'copy' && method === 'POST') {
       const body = await readJson(request);
