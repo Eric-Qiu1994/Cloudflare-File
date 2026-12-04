@@ -136,6 +136,54 @@ export async function remove({ channel, storageKey, meta }) {
   } catch {}
 }
 
+export async function initUploadSession({ channel, key }) {
+  const cfg = channel.config;
+  const token = await getAccessToken(cfg);
+  const { graph } = endpoints(cfg);
+  const storageKey = fullPath(cfg, key);
+  const encoded = encodeGraphPath(storageKey);
+  const sessRes = await fetch(`${graph}/me/drive/root:/${encoded}:/createUploadSession`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ item: { '@microsoft.graph.conflictBehavior': 'replace' } }),
+  });
+  const sess = await sessRes.json().catch(() => ({}));
+  if (!sessRes.ok || !sess.uploadUrl) {
+    throw new Error(`OneDrive createUploadSession failed (${sessRes.status}): ${sess.error?.message || ''}`);
+  }
+  return { uploadId: sess.uploadUrl, storageKey };
+}
+
+export async function uploadSessionPart({ uploadUrl, partNumber, start, end, totalSize, body, contentLength }) {
+  const putRes = await fetch(uploadUrl, {
+    method: 'PUT',
+    headers: {
+      'Content-Length': String(contentLength),
+      'Content-Range': `bytes ${start}-${end}/${totalSize}`,
+    },
+    body,
+  });
+  if (putRes.status === 404 || putRes.status === 410) {
+    const err = new Error(`OneDrive upload session expired (${putRes.status})`);
+    err.expired = true;
+    throw err;
+  }
+  const data = await putRes.json().catch(() => ({}));
+  if (!putRes.ok) {
+    throw new Error(`OneDrive chunk upload failed (${putRes.status}): ${data.error?.message || ''}`);
+  }
+  return {
+    partNumber: Number(partNumber),
+    etag: data.id || `od-part-${partNumber}`,
+    itemId: data.id || '',
+  };
+}
+
+export async function abortUploadSession({ uploadUrl }) {
+  if (!uploadUrl) return;
+  await fetch(uploadUrl, { method: 'DELETE' }).catch(() => {});
+}
+
 export async function test({ channel }) {
   const cfg = channel.config;
   if (!cfg.clientId || !cfg.clientSecret || !cfg.refreshToken) {

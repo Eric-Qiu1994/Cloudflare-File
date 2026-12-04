@@ -806,7 +806,7 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
   if (tx.status !== 'uploading') return;
 
   const file = tx.file;
-  const MULTIPART_TYPES = new Set(['r2', 's3', 'oss', 'cos', 'obs', 'b2', 'minio']);
+  const MULTIPART_TYPES = new Set(['r2', 's3', 'oss', 'cos', 'obs', 'b2', 'minio', 'onedrive']);
 
   // R2 & S3-family Server-Persisted Resumable Multipart Upload (true byte-offset resume!)
   if (file.size > CHUNK_THRESHOLD && MULTIPART_TYPES.has(tx.channelType)) {

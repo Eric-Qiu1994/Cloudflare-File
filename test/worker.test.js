@@ -1351,5 +1351,66 @@ describe('Cloudflare-File Worker', () => {
       await worker.fetch(new Request('https://drive.test/api/files/multipart/sessions', { headers: auth }), env)
     ).json();
     assert.equal(sessAfter.sessions.length, 0);
+
+    // 5. OneDrive large-file Upload Session streaming multipart (2GB+ compatible, 320KiB-aligned 5MB chunks)
+    const odChan = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'OD Big', type: 'onedrive', config: { clientId: 'c', clientSecret: 's', refreshToken: 'r' } }),
+        }),
+        env
+      )
+    ).json();
+
+    const odRanges = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (u, init = {}) => {
+      const urlStr = typeof u === 'string' ? u : u.url;
+      if (urlStr.includes('login.microsoftonline.com')) return new Response(JSON.stringify({ access_token: 'od_tok' }));
+      if (urlStr.includes('/createUploadSession')) return new Response(JSON.stringify({ uploadUrl: 'https://od-sess.mock/u1' }));
+      if (urlStr === 'https://od-sess.mock/u1' && init.method === 'PUT') {
+        odRanges.push(init.headers['Content-Range']);
+        const isLast = odRanges.length === 2;
+        return new Response(JSON.stringify(isLast ? { id: 'od_big_item_99' } : { nextExpectedRanges: ['5242880-'] }), { status: isLast ? 201 : 202 });
+      }
+      throw new Error(`Unexpected OD multipart fetch: ${urlStr}`);
+    };
+    try {
+      const odInit = await (
+        await worker.fetch(
+          new Request('https://drive.test/api/files/multipart/init', {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ fingerprint: 'od:big2g', filename: 'video.mkv', size: 6 * 1024 * 1024, chunk_size: 5 * 1024 * 1024, channel_id: odChan.id }),
+          }),
+          env
+        )
+      ).json();
+      assert.equal(odInit.ok, true);
+      assert.equal(odInit.channel_type, 'onedrive');
+
+      const op1 = await (await worker.fetch(new Request(`https://drive.test/api/files/multipart/part?session_id=${odInit.session_id}&part_number=1`, { method: 'PUT', headers: auth, body: 'chunk1' }), env)).json();
+      const op2 = await (await worker.fetch(new Request(`https://drive.test/api/files/multipart/part?session_id=${odInit.session_id}&part_number=2`, { method: 'PUT', headers: auth, body: 'chunk2' }), env)).json();
+      assert.equal(op1.ok, true);
+      assert.equal(op2.ok, true);
+      assert.deepEqual(odRanges, ['bytes 0-5242879/6291456', 'bytes 5242880-6291455/6291456']);
+
+      const odComp = await (
+        await worker.fetch(
+          new Request('https://drive.test/api/files/multipart/complete', {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ session_id: odInit.session_id }),
+          }),
+          env
+        )
+      ).json();
+      assert.equal(odComp.ok, true);
+      assert.equal(odComp.file.channel_type, 'onedrive');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

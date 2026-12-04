@@ -1,6 +1,11 @@
 import { getAllSettings, getSetting, setSetting } from '../db.js';
 import { commitLfsFile, initLfsUpload } from '../storage/huggingface.js';
 import {
+  abortUploadSession as abortOneDriveSession,
+  initUploadSession as initOneDriveSession,
+  uploadSessionPart as uploadOneDrivePart,
+} from '../storage/onedrive.js';
+import {
   abortMultipart as abortS3Multipart,
   completeMultipart as completeS3Multipart,
   initMultipart as initS3Multipart,
@@ -667,6 +672,8 @@ export async function handleApiRoute(request, env, url) {
     try {
       if (sess.channel_type === 'r2' && env.R2_BUCKET) {
         await env.R2_BUCKET.resumeMultipartUpload(sess.storage_key, sess.upload_id).abort().catch(() => {});
+      } else if (sess.channel_type === 'onedrive') {
+        await abortOneDriveSession({ uploadUrl: sess.upload_id });
       } else {
         const ch = await resolveUploadChannel(db, env, sess.channel_id);
         await abortS3Multipart({ channel: ch, storageKey: sess.storage_key, uploadId: sess.upload_id });
@@ -702,7 +709,8 @@ export async function handleApiRoute(request, env, url) {
     }
     const isR2 = channel.type === 'r2' && Boolean(env.R2_BUCKET);
     const isS3 = S3_MULTIPART_TYPES.has(channel.type);
-    if (!isR2 && !isS3) {
+    const isOneDrive = channel.type === 'onedrive';
+    if (!isR2 && !isS3 && !isOneDrive) {
       return jsonResponse({ ok: false, error: `渠道类型 ${channel.type} 暂不支持通用分片断点续传` }, 400);
     }
 
@@ -757,6 +765,10 @@ export async function handleApiRoute(request, env, url) {
           httpMetadata: { contentType: mime },
         });
         uploadId = mp.uploadId;
+      } else if (isOneDrive) {
+        const mp = await initOneDriveSession({ channel, key: savedName });
+        uploadId = mp.uploadId;
+        storageKey = mp.storageKey;
       } else {
         const mp = await initS3Multipart({ channel, key: savedName, mimeType: mime });
         uploadId = mp.uploadId;
@@ -820,6 +832,22 @@ export async function handleApiRoute(request, env, url) {
         if (!env.R2_BUCKET) return jsonResponse({ ok: false, error: 'R2_BUCKET 未绑定' }, 400);
         const mp = env.R2_BUCKET.resumeMultipartUpload(storageKey, uploadId);
         part = await mp.uploadPart(partNumber, request.body);
+      } else if (channelType === 'onedrive') {
+        if (!sess) return jsonResponse({ ok: false, error: 'OneDrive 分片上传缺少 session_id' }, 400);
+        const chunkSize = Number(sess.chunk_size);
+        const totalSize = Number(sess.size);
+        const start = (partNumber - 1) * chunkSize;
+        const end = Math.min(totalSize, start + chunkSize) - 1;
+        partBytesLen = end - start + 1;
+        part = await uploadOneDrivePart({
+          uploadUrl: uploadId,
+          partNumber,
+          start,
+          end,
+          totalSize,
+          body: request.body,
+          contentLength: partBytesLen,
+        });
       } else {
         const ch = await resolveUploadChannel(db, env, sess?.channel_id || null);
         const bytes = new Uint8Array(await request.arrayBuffer());
@@ -840,7 +868,7 @@ export async function handleApiRoute(request, env, url) {
       let parts = [];
       try { parts = JSON.parse(sess.parts_json || '[]'); } catch { parts = []; }
       const filtered = parts.filter((p) => Number(p.partNumber) !== Number(part.partNumber));
-      filtered.push({ partNumber: Number(part.partNumber), etag: String(part.etag), size: partBytesLen || Number(sess.chunk_size) });
+      filtered.push({ partNumber: Number(part.partNumber), etag: String(part.etag), size: partBytesLen || Number(sess.chunk_size), itemId: part.itemId || '' });
       filtered.sort((a, b) => a.partNumber - b.partNumber);
       const uploadedBytes = Math.min(
         Number(sess.size),
@@ -883,12 +911,21 @@ export async function handleApiRoute(request, env, url) {
       return jsonResponse({ ok: false, error: '分片合并参数不完整' }, 400);
     }
 
+    let metaJson = '{}';
     try {
       const normalizedParts = parts.map((p) => ({ partNumber: Number(p.partNumber), etag: String(p.etag) }));
       if (channelType === 'r2') {
         if (!env.R2_BUCKET) return jsonResponse({ ok: false, error: 'R2_BUCKET 未绑定' }, 400);
         const mp = env.R2_BUCKET.resumeMultipartUpload(storageKey, uploadId);
         await mp.complete(normalizedParts);
+      } else if (channelType === 'onedrive') {
+        // OneDrive finalizes automatically when the last Content-Range chunk returns 200/201 with itemId
+        let sessParts = parts;
+        if (sess) {
+          try { sessParts = JSON.parse(sess.parts_json || '[]'); } catch {}
+        }
+        const itemId = [...sessParts].reverse().find((p) => p.itemId)?.itemId || '';
+        metaJson = JSON.stringify({ itemId });
       } else {
         const ch = await resolveUploadChannel(db, env, channelId);
         await completeS3Multipart({ channel: ch, storageKey, uploadId, parts: normalizedParts });
@@ -911,9 +948,9 @@ export async function handleApiRoute(request, env, url) {
         } catch {}
         await db
           .prepare(
-            `UPDATE files SET original_name = ?, saved_name = ?, size = ?, mime_type = ?, channel_id = ?, channel_type = ?, storage_key = ?, storage_meta = '{}', created_at = ? WHERE id = ?`
+            `UPDATE files SET original_name = ?, saved_name = ?, size = ?, mime_type = ?, channel_id = ?, channel_type = ?, storage_key = ?, storage_meta = ?, created_at = ? WHERE id = ?`
           )
-          .bind(origName, savedName, size, mime, channelId, channelType, storageKey, now, overwriteId)
+          .bind(origName, savedName, size, mime, channelId, channelType, storageKey, metaJson, now, overwriteId)
           .run();
         return jsonResponse({
           ok: true,
@@ -925,9 +962,9 @@ export async function handleApiRoute(request, env, url) {
     const res = await db
       .prepare(
         `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .bind(origName, savedName, size, mime, folderId, user.id, channelId, channelType, storageKey, now)
+      .bind(origName, savedName, size, mime, folderId, user.id, channelId, channelType, storageKey, metaJson, now)
       .run();
     const id = Number(res.meta?.last_row_id || 0);
     return jsonResponse({
@@ -950,6 +987,8 @@ export async function handleApiRoute(request, env, url) {
       if (uploadId && storageKey) {
         if (channelType === 'r2' && env.R2_BUCKET) {
           await env.R2_BUCKET.resumeMultipartUpload(storageKey, uploadId).abort().catch(() => {});
+        } else if (channelType === 'onedrive') {
+          await abortOneDriveSession({ uploadUrl: uploadId });
         } else if (S3_MULTIPART_TYPES.has(channelType)) {
           const ch = await resolveUploadChannel(db, env, sess?.channel_id || body?.channel_id || null);
           await abortS3Multipart({ channel: ch, storageKey, uploadId });
