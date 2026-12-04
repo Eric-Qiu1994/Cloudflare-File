@@ -1,0 +1,395 @@
+import assert from 'node:assert/strict';
+import { describe, it, beforeEach } from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import worker from '../src/index.js';
+import { resetSchemaCache } from '../src/db.js';
+import { renderAppHtml } from '../src/ui.js';
+
+function createMockD1() {
+  const db = new DatabaseSync(':memory:');
+  return {
+    prepare(sql) {
+      let params = [];
+      return {
+        bind(...args) {
+          params = args.map((v) => (v === undefined ? null : v));
+          return this;
+        },
+        async run() {
+          const stmt = db.prepare(sql);
+          const info = stmt.run(...params);
+          return { success: true, meta: { last_row_id: Number(info.lastInsertRowid || 0), changes: info.changes } };
+        },
+        async first() {
+          const stmt = db.prepare(sql);
+          return stmt.get(...params) || null;
+        },
+        async all() {
+          const stmt = db.prepare(sql);
+          return { results: stmt.all(...params) };
+        },
+      };
+    },
+  };
+}
+
+function createMockR2() {
+  const store = new Map();
+  return {
+    store,
+    async put(key, value, opts = {}) {
+      const bytes = value instanceof Uint8Array ? value : new Uint8Array(value);
+      store.set(key, { bytes, httpMetadata: opts.httpMetadata || {} });
+    },
+    async get(key) {
+      const item = store.get(key);
+      if (!item) return null;
+      return {
+        body: item.bytes,
+        size: item.bytes.byteLength,
+        httpMetadata: item.httpMetadata,
+      };
+    },
+    async delete(key) {
+      store.delete(key);
+    },
+    async list() {
+      return { objects: [...store.keys()].map((key) => ({ key })) };
+    },
+  };
+}
+
+function makeEnv() {
+  return {
+    DB: createMockD1(),
+    R2_BUCKET: createMockR2(),
+    SITE_TITLE: 'Test Drive',
+    ADMIN_USERNAME: 'admin',
+    ADMIN_PASSWORD: 'super-secret-password',
+    SESSION_SECRET: 'test-session-secret-32-characters-ok',
+    API_TOKEN: 'test-compat-api-token-123456',
+  };
+}
+
+describe('Cloudflare-File Worker', () => {
+  let env;
+
+  beforeEach(() => {
+    resetSchemaCache();
+    env = makeEnv();
+  });
+
+  it('renders valid JavaScript in Web UI HTML', () => {
+    const html = renderAppHtml('Test <Drive>');
+    assert.ok(html.includes('Test &lt;Drive&gt;'));
+    const match = html.match(/<script>([\s\S]*?)<\/script>/);
+    assert.ok(match, 'script block exists');
+    // Parse JS syntax using Function constructor (does not execute)
+    assert.doesNotThrow(() => new Function(match[1]));
+  });
+
+  it('supports full update-file compatible /api.php lifecycle + /file/:saved_name', async () => {
+    // 1. Unauthorized without token
+    let res = await worker.fetch(new Request('https://drive.test/api.php'), env);
+    assert.equal(res.status, 401);
+
+    // 2. Reject blocked extension (.php)
+    const badForm = new FormData();
+    badForm.append('file', new File(['<?php echo 1;'], 'shell.php', { type: 'text/plain' }));
+    res = await worker.fetch(
+      new Request('https://drive.test/api.php', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${env.API_TOKEN}` },
+        body: badForm,
+      }),
+      env
+    );
+    assert.equal(res.status, 400);
+
+    // 3. Upload valid file via X-API-Token
+    const form = new FormData();
+    form.append('file', new File(['hello cloudflare'], 'hello.txt', { type: 'text/plain' }));
+    res = await worker.fetch(
+      new Request('https://drive.test/api.php', {
+        method: 'POST',
+        headers: { 'X-API-Token': env.API_TOKEN },
+        body: form,
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    const up = await res.json();
+    assert.equal(up.ok, true);
+    assert.equal(up.original_name, 'hello.txt');
+    assert.equal(up.channel_type, 'r2');
+    assert.ok(up.saved_name.endsWith('.txt'));
+    assert.equal(up.url, `file/${up.saved_name}`);
+    assert.equal(up.download_url, `api.php?action=download&id=${up.id}`);
+
+    // 4. List files via ?token=
+    res = await worker.fetch(
+      new Request(`https://drive.test/api.php?action=list&token=${env.API_TOKEN}`),
+      env
+    );
+    const list = await res.json();
+    assert.equal(list.ok, true);
+    assert.equal(list.total, 1);
+    assert.equal(list.files[0].id, up.id);
+
+    // 5. Download via api.php?action=download&id=...
+    res = await worker.fetch(
+      new Request(`https://drive.test/api.php?action=download&id=${up.id}`, {
+        headers: { Authorization: `Bearer ${env.API_TOKEN}` },
+      }),
+      env
+    );
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), 'hello cloudflare');
+
+    // 6. Direct access via /file/<saved_name>
+    res = await worker.fetch(new Request(`https://drive.test/file/${up.saved_name}`), env);
+    assert.equal(res.status, 200);
+    assert.equal(await res.text(), 'hello cloudflare');
+
+    // 7. Delete via DELETE /api.php?id=...
+    res = await worker.fetch(
+      new Request(`https://drive.test/api.php?id=${up.id}`, {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${env.API_TOKEN}` },
+      }),
+      env
+    );
+    const del = await res.json();
+    assert.equal(del.ok, true);
+    assert.equal(del.deleted_id, up.id);
+    assert.equal(env.R2_BUCKET.store.size, 0);
+  });
+
+  it('supports multi-channel storage (Telegram, S3, WebDAV) via Admin & Upload', async () => {
+    // Login as admin
+    let res = await worker.fetch(
+      new Request('https://drive.test/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+      }),
+      env
+    );
+    const login = await res.json();
+    assert.equal(login.ok, true);
+    const authHeader = { Authorization: `Bearer ${login.token}` };
+
+    // Add Telegram, S3, WebDAV channels
+    const addChan = async (payload) => {
+      const r = await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...authHeader, 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        }),
+        env
+      );
+      const d = await r.json();
+      assert.equal(r.status, 201, JSON.stringify(d));
+      return d.id;
+    };
+
+    const tgId = await addChan({
+      name: 'TG Storage',
+      type: 'telegram',
+      config: { botToken: '123456:TESTTOKEN', chatId: '-100999' },
+    });
+    const s3Id = await addChan({
+      name: 'MinIO S3',
+      type: 's3',
+      config: {
+        endpoint: 'https://s3.mock.local',
+        bucket: 'mybucket',
+        region: 'us-east-1',
+        accessKeyId: 'AKIAEXAMPLE',
+        secretAccessKey: 'SECRETKEYEXAMPLE',
+      },
+    });
+    const davId = await addChan({
+      name: 'My WebDAV',
+      type: 'webdav',
+      config: { url: 'https://dav.mock.local/dav', username: 'u', password: 'p' },
+    });
+
+    // Mock global fetch for Telegram, S3, and WebDAV
+    const origFetch = globalThis.fetch;
+    const remoteFiles = new Map();
+    globalThis.fetch = async (input, init = {}) => {
+      const url = typeof input === 'string' ? input : input.url;
+      const method = (init.method || 'GET').toUpperCase();
+
+      // Telegram
+      if (url.includes('/sendDocument')) {
+        remoteFiles.set('tg:file1', 'tg-payload');
+        return new Response(JSON.stringify({ ok: true, result: { message_id: 42, document: { file_id: 'tg:file1' } } }));
+      }
+      if (url.includes('/getFile?file_id=')) {
+        return new Response(JSON.stringify({ ok: true, result: { file_path: 'docs/a.txt', file_size: 10 } }));
+      }
+      if (url.includes('/file/bot') && url.endsWith('/docs/a.txt')) {
+        return new Response(remoteFiles.get('tg:file1'), { headers: { 'Content-Type': 'text/plain' } });
+      }
+      if (url.includes('/deleteMessage')) {
+        return new Response(JSON.stringify({ ok: true }));
+      }
+
+      // S3
+      if (url.startsWith('https://s3.mock.local/')) {
+        const auth = init.headers?.get?.('Authorization') || '';
+        assert.ok(auth.startsWith('AWS4-HMAC-SHA256 '), 'S3 request must be SigV4 signed');
+        if (method === 'PUT') {
+          remoteFiles.set(url, new Uint8Array(init.body));
+          return new Response('', { status: 200 });
+        }
+        if (method === 'GET') {
+          const data = remoteFiles.get(url);
+          return data ? new Response(data, { status: 200 }) : new Response('', { status: 404 });
+        }
+        if (method === 'DELETE') {
+          remoteFiles.delete(url);
+          return new Response('', { status: 204 });
+        }
+      }
+
+      // WebDAV
+      if (url.startsWith('https://dav.mock.local/')) {
+        if (method === 'PUT') {
+          remoteFiles.set(url, new Uint8Array(init.body));
+          return new Response('', { status: 201 });
+        }
+        if (method === 'GET') {
+          const data = remoteFiles.get(url);
+          return data ? new Response(data, { status: 200 }) : new Response('', { status: 404 });
+        }
+        if (method === 'DELETE') {
+          remoteFiles.delete(url);
+          return new Response('', { status: 204 });
+        }
+      }
+
+      throw new Error(`Unexpected fetch: ${method} ${url}`);
+    };
+
+    try {
+      for (const [cid, expectedType, content] of [
+        [tgId, 'telegram', 'tg-payload'],
+        [s3Id, 's3', 's3-payload'],
+        [davId, 'webdav', 'dav-payload'],
+      ]) {
+        const fd = new FormData();
+        fd.append('file', new File([content], `${expectedType}.txt`, { type: 'text/plain' }));
+        fd.append('channel_id', String(cid));
+        const upRes = await worker.fetch(
+          new Request('https://drive.test/api/files/upload', {
+            method: 'POST',
+            headers: authHeader,
+            body: fd,
+          }),
+          env
+        );
+        const up = await upRes.json();
+        assert.equal(upRes.status, 200, JSON.stringify(up));
+        assert.equal(up.file.channel_type, expectedType);
+
+        const dlRes = await worker.fetch(
+          new Request(`https://drive.test/api/files/${up.file.id}/download`, { headers: authHeader }),
+          env
+        );
+        assert.equal(dlRes.status, 200);
+        assert.equal(await dlRes.text(), content);
+
+        const delRes = await worker.fetch(
+          new Request(`https://drive.test/api/files/${up.file.id}`, { method: 'DELETE', headers: authHeader }),
+          env
+        );
+        assert.equal(delRes.status, 200);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('supports folders, password-protected shares, and view/download counters', async () => {
+    const loginRes = await worker.fetch(
+      new Request('https://drive.test/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+      }),
+      env
+    );
+    const { token } = await loginRes.json();
+    const authHeader = { Authorization: `Bearer ${token}` };
+
+    // Create folder
+    const fRes = await worker.fetch(
+      new Request('https://drive.test/api/folders', {
+        method: 'POST',
+        headers: { ...authHeader, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: 'Docs' }),
+      }),
+      env
+    );
+    const folder = await fRes.json();
+    assert.equal(fRes.status, 201);
+
+    // Upload into folder
+    const fd = new FormData();
+    fd.append('file', new File(['{"hello":1}'], 'data.json', { type: 'application/json' }));
+    fd.append('folder_id', String(folder.id));
+    const upRes = await worker.fetch(
+      new Request('https://drive.test/api/files/upload', { method: 'POST', headers: authHeader, body: fd }),
+      env
+    );
+    const up = await upRes.json();
+    assert.equal(up.file.folder_id, folder.id);
+
+    // Create password-protected share
+    const shRes = await worker.fetch(
+      new Request('https://drive.test/api/shares', {
+        method: 'POST',
+        headers: { ...authHeader, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_id: up.file.id, password: 'secret', expires_in: '1d' }),
+      }),
+      env
+    );
+    const { share } = await shRes.json();
+    assert.equal(share.has_password, true);
+
+    // Public view share metadata -> increments views
+    const infoRes = await worker.fetch(new Request(`https://drive.test/api/share/${share.code}`), env);
+    const info = await infoRes.json();
+    assert.equal(info.share.requires_password, true);
+    assert.equal(info.share.views, 1);
+
+    // Download without password fails
+    const denied = await worker.fetch(new Request(`https://drive.test/api/share/${share.code}/download`), env);
+    assert.equal(denied.status, 403);
+
+    // Verify password -> get share_token -> download succeeds & increments downloads
+    const verRes = await worker.fetch(
+      new Request(`https://drive.test/api/share/${share.code}/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ password: 'secret' }),
+      }),
+      env
+    );
+    const { share_token } = await verRes.json();
+    const dlRes = await worker.fetch(
+      new Request(`https://drive.test/api/share/${share.code}/download?st=${encodeURIComponent(share_token)}`),
+      env
+    );
+    assert.equal(dlRes.status, 200);
+    assert.equal(await dlRes.text(), '{"hello":1}');
+
+    const infoRes2 = await worker.fetch(new Request(`https://drive.test/api/share/${share.code}`), env);
+    const info2 = await infoRes2.json();
+    assert.equal(info2.share.downloads, 1);
+  });
+});

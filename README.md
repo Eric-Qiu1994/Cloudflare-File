@@ -1,78 +1,157 @@
 # Cloudflare-File 私有云盘系统
 
 基于 **Cloudflare Workers + D1 + 多渠道存储** 构建的轻量级私有云盘系统：
-- 参考 [EdgeStash](https://github.com/hhy-2021/EdgeStash)：紫蓝色渐变现代 UI、目录管理、在线预览（图片/音视频/PDF/JSON/Markdown/文本）、多用户权限、带密码/有效期/统计的文件分享。
-- 参考 [CloudFlare-ImgBed](https://github.com/MarSeventh/CloudFlare-ImgBed)：元数据与文件存储解耦，支持 **Cloudflare R2**、**Telegram Bot**、**S3 兼容存储（AWS/MinIO/B2/OSS 等，纯 Web Crypto SigV4）**、**WebDAV** 多渠道自由切换与管理。
+- 参考 [EdgeStash](https://github.com/hhy-2021/EdgeStash)：紫蓝色渐变现代 UI、目录与面包屑管理、在线预览（图片 / 音视频 / PDF / JSON / Markdown / 纯文本）、多用户权限、带密码 / 有效期 / 浏览下载统计的文件分享。
+- 参考 [CloudFlare-ImgBed](https://github.com/MarSeventh/CloudFlare-ImgBed)：元数据与文件存储解耦，支持 **Cloudflare R2**、**Telegram Bot**、**S3 兼容存储（AWS / MinIO / B2 / 阿里云 OSS 等，纯 Web Crypto SigV4）**、**WebDAV** 多渠道自由切换与管理。
 - 完整兼容原 `update-file` 项目的 `/api.php` 上传、列表、下载、删除接口以及 `/file/<saved_name>` 直链访问。
 
-## 快速部署
+---
 
-### 1. 安装依赖
+## 详细部署步骤（Cloudflare Workers）
+
+提供两种部署方式：**方式一（本地 Wrangler CLI，推荐）** 和 **方式二（GitHub + Cloudflare Dashboard 自动部署）**。
+
+> **Windows PowerShell 提示**：如果执行 `npm` / `npx` 提示「禁止运行脚本」，将下方命令中的 `npm` / `npx` 替换为 `npm.cmd` / `npx.cmd` 即可。
+
+### 方式一：本地 Wrangler CLI 一键部署（推荐）
+
+#### 1. 准备环境与安装依赖
+确保本机已安装 Node.js（推荐 18+），进入项目目录安装依赖：
 ```bash
+cd Cloudflare-File
 npm install
 ```
 
-### 2. 创建 Cloudflare D1 数据库与 R2 存储桶
+#### 2. 登录 Cloudflare 账号
 ```bash
+npx wrangler login
+```
+浏览器会自动打开 Cloudflare 授权页面，点击 **Allow** 完成授权。
+
+#### 3. 创建 D1 数据库与 R2 存储桶
+```bash
+# 创建 D1 数据库（必选，用于存储用户、文件元数据、分享链接、渠道与 API 设置）
 npx wrangler d1 create cloudflare-file-db
+
+# 创建 R2 存储桶（可选，作为默认存储渠道）
 npx wrangler r2 bucket create cloudflare-file-bucket
 ```
-将输出中的 `database_id` 填入 [wrangler.toml](wrangler.toml)。
+> **不想开通 R2（免绑卡）？**
+> 开通 Cloudflare R2 需要绑定一次支付方式（免费额度每月 10 GB 存储、免流出流量费）。如果不想开通 R2，可跳过创建 R2 的命令，并将 `wrangler.toml` 中的 `[[r2_buckets]]` 段注释掉；部署后登录管理后台添加 **Telegram Bot / S3 / WebDAV** 渠道并设为默认即可正常使用。
 
-### 3. 初始化数据库表（可选，首次请求也会自动初始化）
+#### 4. 填写 `wrangler.toml`
+将第 3 步 `d1 create` 输出的 `database_id` 填入 `wrangler.toml`：
+```toml
+[[d1_databases]]
+binding = "DB"
+database_name = "cloudflare-file-db"
+database_id = "替换为你的真实 database_id"
+```
+
+#### 5. 初始化远程数据库表（可选）
+首次访问 Worker 时会自动建表并初始化默认管理员和设置；也可以提前手动执行建表脚本：
 ```bash
 npm run db:init:remote
 ```
 
-### 4. 配置生产密钥并部署
+#### 6. 设置生产环境密钥（重要）
+不要把真实密码明文提交到 Git 仓库，请通过 `wrangler secret` 写入加密环境变量：
 ```bash
+# 设置默认管理员（用户名默认 admin）的登录密码
 npx wrangler secret put ADMIN_PASSWORD
+
+# 设置会话签名密钥（建议输入 32 位以上随机字符串）
 npx wrangler secret put SESSION_SECRET
+```
+> 可选：如果想固定初始 `/api.php` 的 API Token，也可以执行 `npx wrangler secret put API_TOKEN`；未设置时首次启动会自动生成随机 Token 存入 D1。
+
+#### 7. 部署上线
+```bash
 npm run deploy
 ```
+部署成功后，终端会打印访问地址（例如 `https://cloudflare-file.<你的子域>.workers.dev`）。
 
-本地开发调试：
-```bash
-npm run dev
-```
+#### 8. 绑定自定义域名（推荐）
+`*.workers.dev` 在部分地区可能访问不稳定，建议绑定自有域名：
+1. 打开 **Cloudflare Dashboard → Compute (Workers) → Workers & Pages**，进入 `cloudflare-file`。
+2. 切到 **Settings → Domains & Routes → Add → Custom Domain**，填入自定义域名（如 `pan.example.com`）保存即可自动签发 HTTPS 证书。
 
-## 多渠道存储配置
+---
 
-登录管理员后台 → **管理后台 → 存储渠道 → 新增存储渠道**：
-- **Cloudflare R2**：直接使用 `wrangler.toml` 中绑定的 `R2_BUCKET`，可配置对象键前缀（如 `uploads`）。
-- **Telegram Bot**：填写 `Bot Token`、`Chat ID`（频道或群组 ID，如 `-100...`），可选自定义 API 反代地址。
-- **S3 兼容存储**：填写 `Endpoint`、`Bucket`、`Region`、`Access Key ID`、`Secret Access Key`。
-- **WebDAV**：填写 `WebDAV URL`、`用户名`、`密码` 与基础目录。
+### 方式二：通过 GitHub + Cloudflare Dashboard 自动部署
 
-上传时可自由选择存储渠道，下载和删除会自动根据文件元数据路由到对应的存储渠道。
+1. **推送代码到 GitHub**：将本项目推送到你的 GitHub 仓库（切勿在 `wrangler.toml` 中写入真实生产密码）。
+2. **创建 Cloudflare 资源**：
+   - 在 Cloudflare Dashboard → **Storage & Databases → D1 SQL Database** 创建数据库 `cloudflare-file-db`，复制其 `Database ID`。
+   - （可选）在 **R2 Object Storage** 创建存储桶 `cloudflare-file-bucket`。
+   - 将 `database_id` 填入仓库中的 `wrangler.toml` 并提交。
+3. **导入仓库并部署**：
+   - 进入 **Compute (Workers) → Workers & Pages → Create → Import a repository**，选择你的 GitHub 仓库。
+   - Deploy command 保持为 `npx wrangler deploy`，点击 **Save and Deploy**。
+4. **配置加密环境变量**：
+   - 部署完成后进入该 Worker 的 **Settings → Variables and Secrets**。
+   - 添加以下两项（类型选择 **Secret**）：
+     - `ADMIN_PASSWORD`：管理员密码
+     - `SESSION_SECRET`：32 位以上随机字符串
+   - 保存后自动生效。
+
+---
+
+## 部署后首次配置
+
+1. 打开你的访问地址，使用默认用户名 `admin` 和你设置的 `ADMIN_PASSWORD` 登录。
+2. **配置多渠道存储**：进入 **管理后台 → 存储渠道 → 新增存储渠道**：
+   - **Cloudflare R2**：直接使用 `wrangler.toml` 中绑定的 `R2_BUCKET`，可配置对象键前缀（如 `uploads`）。
+   - **Telegram Bot**：填写 `Bot Token`、`Chat ID`（频道或群组 ID，如 `-1001234567890`），可选自定义 API 反代地址。
+   - **S3 兼容存储**：填写 `Endpoint`、`Bucket`、`Region`、`Access Key ID`、`Secret Access Key` 与对象前缀。
+   - **WebDAV**：填写 `WebDAV URL`、`用户名`、`密码` 与基础目录。
+   - 添加后可点击 **测试** 验证连通性，并点击 **设为默认** 指定默认上传渠道。
+3. **管理用户与分享**：可在后台新增普通用户、禁用账号，或在「分享管理」中查看浏览/下载次数与撤销分享链接。
+
+---
 
 ## `update-file` 兼容 API (`/api.php`)
 
-支持 3 种鉴权方式：`Authorization: Bearer <TOKEN>`、`X-API-Token: <TOKEN>` 或 `?token=<TOKEN>`（也可在 POST 表单中传 `token`）。Token 可在管理后台的 **API 与系统设置** 中查看或重新生成。
+登录管理后台 → **API 与系统设置** 可开关接口、查看/重新生成 **API Token**、设置允许后缀与单文件大小上限。
+
+支持 3 种鉴权方式：`Authorization: Bearer <TOKEN>`、`X-API-Token: <TOKEN>` 或 `?token=<TOKEN>`（POST 表单也支持 `token` 字段）。
 
 ```bash
-# 上传文件（可选 -F "channel_id=1" 指定渠道，-F "folder_id=1" 指定目录）
-curl -X POST "https://your-worker.workers.dev/api.php" \
+# 1. 上传文件（可选 -F "channel_id=1" 指定存储渠道，-F "folder_id=1" 指定目录）
+curl -X POST "https://your-domain.com/api.php" \
   -H "Authorization: Bearer YOUR_TOKEN" \
   -F "file=@./demo.png"
 
-# 文件列表
-curl "https://your-worker.workers.dev/api.php?action=list&limit=50&offset=0" \
+# 2. 获取文件列表
+curl "https://your-domain.com/api.php?action=list&limit=50&offset=0" \
   -H "Authorization: Bearer YOUR_TOKEN"
 
-# 下载文件（按 id 或 name）
-curl -OJ "https://your-worker.workers.dev/api.php?action=download&id=1" \
+# 3. 下载文件（按 id 或 saved_name）
+curl -OJ "https://your-domain.com/api.php?action=download&id=1" \
   -H "Authorization: Bearer YOUR_TOKEN"
 
-# 直链访问
-curl "https://your-worker.workers.dev/file/<saved_name>"
+# 4. 直链访问
+curl "https://your-domain.com/file/<saved_name>"
 
-# 删除文件
-curl -X DELETE "https://your-worker.workers.dev/api.php?id=1" \
+# 5. 删除文件（同步删除对应存储渠道中的文件与数据库记录）
+curl -X DELETE "https://your-domain.com/api.php?id=1" \
   -H "Authorization: Bearer YOUR_TOKEN"
 ```
 
-## 运行测试
+---
+
+## 本地开发与测试
+
 ```bash
+# 初始化本地 D1 数据库并启动开发服务器
+npm run db:init
+npm run dev
+
+# 运行自动化集成测试（基于 Node 内置 SQLite，无需连网）
 npm test
 ```
+
+## 注意事项与平台限制
+- **Cloudflare Workers 请求体限制**：免费版单次请求最大 100 MB（付费版按套餐提升），大文件上传受此限制。
+- **Telegram Bot API 限制**：官方 Bot API 单文件上传上限 50 MB，且超过 48 小时的消息 Telegram 不允许 Bot 远程删除（删除文件时会清理本地元数据并忽略远程删除错误）。
+- **默认管理员账号**：仅在数据库 `users` 表没有任何管理员时自动创建；如需修改管理员密码，可直接在管理后台操作或在 D1 中更新。

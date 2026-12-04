@@ -1,0 +1,631 @@
+export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
+  const safeTitle = String(siteTitle).replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>${safeTitle}</title>
+<style>
+  :root{--bg:#f3f4f8;--card:#fff;--text:#1e293b;--muted:#64748b;--border:#e2e8f0;--primary:#4f46e5;--primary2:#7c3aed;--danger:#dc2626;--ok:#16a34a}
+  *{box-sizing:border-box}
+  body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);min-height:100vh}
+  .grad{background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff}
+  header{padding:14px 20px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;box-shadow:0 4px 18px rgba(79,70,229,.2)}
+  .brand{font-size:18px;font-weight:700;display:flex;align-items:center;gap:8px;cursor:pointer}
+  nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+  .nav-btn{background:rgba(255,255,255,.16);color:#fff;border:0;padding:7px 14px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:500}
+  .nav-btn.active,.nav-btn:hover{background:rgba(255,255,255,.28)}
+  .wrap{max-width:1120px;margin:22px auto;padding:0 16px 40px}
+  .card{background:var(--card);border-radius:14px;padding:20px;box-shadow:0 2px 12px rgba(15,23,42,.06);margin-bottom:18px}
+  .btn{background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:6px}
+  .btn:disabled{opacity:.6;cursor:not-allowed}
+  .btn-sm{padding:5px 10px;font-size:12px;border-radius:6px}
+  .btn-ghost{background:#f1f5f9;color:var(--text)}
+  .btn-ghost:hover{background:#e2e8f0}
+  .btn-danger{background:var(--danger);color:#fff}
+  input,select,textarea{width:100%;padding:9px 11px;border:1px solid var(--border);border-radius:8px;font-size:14px;background:#fff;color:var(--text)}
+  input:focus,select:focus{outline:none;border-color:var(--primary)}
+  label{display:block;font-size:12px;font-weight:600;color:var(--muted);margin:10px 0 4px}
+  .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+  .spacer{flex:1}
+  .dropzone{border:2px dashed #c7d2fe;border-radius:12px;padding:24px;text-align:center;background:#fafaff;cursor:pointer;transition:.15s}
+  .dropzone.over{border-color:var(--primary);background:#eef2ff}
+  table{width:100%;border-collapse:collapse;font-size:13.5px}
+  th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--border);vertical-align:middle}
+  th{color:var(--muted);font-size:12px;font-weight:600}
+  tr:hover td{background:#f8fafc}
+  .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;text-transform:uppercase;background:#eef2ff;color:var(--primary)}
+  .badge-tg{background:#e0f2fe;color:#0284c7}
+  .badge-s3{background:#fef3c7;color:#b45309}
+  .badge-webdav{background:#dcfce7;color:#15803d}
+  .crumbs{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:13px;margin-bottom:12px}
+  .crumbs a{color:var(--primary);text-decoration:none;cursor:pointer;font-weight:600}
+  .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
+  .stat{background:#f8fafc;border:1px solid var(--border);border-radius:12px;padding:14px}
+  .stat .v{font-size:22px;font-weight:700;color:var(--primary);margin-top:4px}
+  .stat .k{font-size:12px;color:var(--muted)}
+  .modal-bg{position:fixed;inset:0;background:rgba(15,23,42,.55);display:none;align-items:center;justify-content:center;padding:16px;z-index:50}
+  .modal-bg.open{display:flex}
+  .modal{background:#fff;border-radius:14px;max-width:720px;width:100%;max-height:88vh;overflow:auto;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,.25)}
+  .toast{position:fixed;right:18px;bottom:18px;background:#0f172a;color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;display:none;z-index:80}
+  .login-box{max-width:380px;margin:80px auto}
+  pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;overflow:auto;font-size:12px;line-height:1.5}
+  .preview-box img,.preview-box video{max-width:100%;max-height:62vh;border-radius:8px;display:block;margin:0 auto}
+  .preview-box iframe{width:100%;height:62vh;border:1px solid var(--border);border-radius:8px}
+  .muted{color:var(--muted);font-size:12.5px}
+  @media(max-width:680px){.hide-sm{display:none}}
+</style>
+</head>
+<body>
+<div id="app"></div>
+<div id="modalBg" class="modal-bg"><div id="modalBox" class="modal"></div></div>
+<div id="toast" class="toast"></div>
+
+<script>
+const S = {
+  user: null,
+  siteTitle: ${JSON.stringify(siteTitle)},
+  channels: [],
+  view: 'drive', // drive | shares | admin
+  adminTab: 'channels',
+  folderId: null,
+  breadcrumbs: [],
+  folders: [],
+  files: [],
+  search: '',
+  selectedChannelId: '',
+  shares: [],
+  adminStats: null,
+  adminUsers: [],
+  adminChannels: [],
+  adminSettings: null,
+};
+
+const $ = (s) => document.querySelector(s);
+const esc = (v) => String(v ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+const fmtSize = (n) => {
+  n = Number(n || 0);
+  const u = ['B','KB','MB','GB','TB'];
+  let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return (i ? n.toFixed(2) : n) + ' ' + u[i];
+};
+function toast(msg) {
+  const el = $('#toast');
+  el.textContent = msg;
+  el.style.display = 'block';
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.style.display = 'none'; }, 2800);
+}
+function openModal(html) {
+  $('#modalBox').innerHTML = html;
+  $('#modalBg').classList.add('open');
+}
+function closeModal() { $('#modalBg').classList.remove('open'); }
+$('#modalBg').addEventListener('click', (e) => { if (e.target.id === 'modalBg') closeModal(); });
+
+async function api(url, opts = {}) {
+  const res = await fetch(url, { credentials: 'same-origin', ...opts });
+  const data = await res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }));
+  if (!res.ok || data.ok === false) throw new Error(data.error || ('请求失败 ' + res.status));
+  return data;
+}
+
+function badgeClass(type) {
+  if (type === 'telegram') return 'badge badge-tg';
+  if (type === 's3') return 'badge badge-s3';
+  if (type === 'webdav') return 'badge badge-webdav';
+  return 'badge';
+}
+
+// --- Public Share Page (/s/:code) ---
+async function renderPublicShare(code) {
+  $('#app').innerHTML = '<header class="grad"><div class="brand">☁️ ' + esc(S.siteTitle) + '</div></header><div class="wrap"><div class="card">加载分享信息中...</div></div>';
+  try {
+    const data = await api('/api/share/' + encodeURIComponent(code));
+    const sh = data.share;
+    let shareToken = '';
+    const draw = () => {
+      const unlocked = !sh.requires_password || Boolean(shareToken);
+      const dlUrl = '/api/share/' + encodeURIComponent(code) + '/download' + (shareToken ? '?st=' + encodeURIComponent(shareToken) : '');
+      const previewUrl = dlUrl + (dlUrl.includes('?') ? '&inline=1' : '?inline=1');
+      $('#app').innerHTML = \`
+        <header class="grad"><div class="brand" onclick="location.href='/'">☁️ \${esc(S.siteTitle)}</div><a class="nav-btn" href="/" style="text-decoration:none">进入云盘</a></header>
+        <div class="wrap" style="max-width:620px">
+          <div class="card">
+            <h2 style="margin:0 0 8px">📄 \${esc(sh.file.original_name)}</h2>
+            <div class="muted" style="margin-bottom:16px">大小：\${fmtSize(sh.file.size)} · 浏览：\${sh.views} · 下载：\${sh.downloads} · 过期：\${sh.expires_at ? esc(sh.expires_at) : '永久有效'}</div>
+            \${unlocked ? \`
+              <div class="row">
+                <a class="btn" href="\${dlUrl}" style="text-decoration:none">⬇️ 下载文件</a>
+                <button class="btn btn-ghost" onclick="previewRemote('\${esc(sh.file.original_name)}','\${esc(sh.file.mime_type)}','\${previewUrl}')">👁️ 在线预览</button>
+              </div>
+            \` : \`
+              <label>此分享受密码保护，请输入提取码</label>
+              <div class="row">
+                <input id="sharePwd" type="password" placeholder="输入提取密码" style="flex:1">
+                <button class="btn" id="verifyBtn">验证提取</button>
+              </div>
+            \`}
+          </div>
+        </div>\`;
+      if (!unlocked) {
+        $('#verifyBtn').onclick = async () => {
+          try {
+            const r = await api('/api/share/' + encodeURIComponent(code) + '/verify', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ password: $('#sharePwd').value })
+            });
+            shareToken = r.share_token;
+            toast('验证成功');
+            draw();
+          } catch (e) { toast(e.message); }
+        };
+      }
+    };
+    draw();
+  } catch (e) {
+    $('#app').innerHTML = \`<header class="grad"><div class="brand" onclick="location.href='/'">☁️ \${esc(S.siteTitle)}</div></header><div class="wrap" style="max-width:520px"><div class="card"><h3>无法访问分享</h3><p class="muted">\${esc(e.message)}</p></div></div>\`;
+  }
+}
+
+window.previewRemote = async function(name, mime, url) {
+  let body = '';
+  if (/^image\\//.test(mime)) {
+    body = \`<img src="\${url}" alt="\${esc(name)}">\`;
+  } else if (/^video\\//.test(mime)) {
+    body = \`<video src="\${url}" controls autoplay></video>\`;
+  } else if (/^audio\\//.test(mime)) {
+    body = \`<audio src="\${url}" controls style="width:100%"></audio>\`;
+  } else if (mime === 'application/pdf') {
+    body = \`<iframe src="\${url}"></iframe>\`;
+  } else if (/^(text\\/|application\\/json)/.test(mime) || /\\.(md|txt|json|csv|yml|yaml|log|xml)$/i.test(name)) {
+    openModal(\`<div class="row" style="margin-bottom:10px"><strong>\${esc(name)}</strong><span class="spacer"></span><button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></div><div class="muted">加载预览中...</div>\`);
+    const res = await fetch(url);
+    let txt = await res.text();
+    if (/json/i.test(mime) || /\\.json$/i.test(name)) {
+      try { txt = JSON.stringify(JSON.parse(txt), null, 2); } catch {}
+    }
+    openModal(\`<div class="row" style="margin-bottom:10px"><strong>\${esc(name)}</strong><span class="spacer"></span><a class="btn btn-sm" href="\${url.replace('&inline=1','').replace('?inline=1','')}" style="text-decoration:none">下载</a><button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></div><pre style="max-height:65vh">\${esc(txt.slice(0, 120000))}</pre>\`);
+    return;
+  } else {
+    body = \`<p class="muted">该格式 (\${esc(mime)}) 暂不支持直接在线预览，请下载后查看。</p>\`;
+  }
+  openModal(\`<div class="row" style="margin-bottom:12px"><strong>\${esc(name)}</strong><span class="spacer"></span><a class="btn btn-sm" href="\${url.replace('&inline=1','').replace('?inline=1','')}" style="text-decoration:none">下载</a><button class="btn btn-sm btn-ghost" onclick="closeModal()">关闭</button></div><div class="preview-box">\${body}</div>\`);
+};
+
+function renderLogin() {
+  $('#app').innerHTML = \`
+    <header class="grad"><div class="brand">☁️ \${esc(S.siteTitle)}</div></header>
+    <div class="wrap login-box">
+      <div class="card">
+        <h2 style="margin:0 0 6px">登录私有云盘</h2>
+        <p class="muted" style="margin:0 0 14px">基于 Cloudflare Workers · 多渠道存储 · API 兼容</p>
+        <form id="loginForm">
+          <label>用户名</label><input id="lu" required autocomplete="username" placeholder="admin">
+          <label>密码</label><input id="lp" type="password" required autocomplete="current-password">
+          <div style="margin-top:16px"><button class="btn" style="width:100%;justify-content:center" type="submit">登录</button></div>
+        </form>
+      </div>
+    </div>\`;
+  $('#loginForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      await api('/api/auth/login', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: $('#lu').value.trim(), password: $('#lp').value })
+      });
+      await boot();
+    } catch (err) { toast(err.message); }
+  };
+}
+
+function renderShell(innerHtml) {
+  $('#app').innerHTML = \`
+    <header class="grad">
+      <div class="brand" onclick="switchView('drive')">☁️ \${esc(S.siteTitle)}</div>
+      <nav>
+        <button class="nav-btn \${S.view==='drive'?'active':''}" onclick="switchView('drive')">我的文件</button>
+        <button class="nav-btn \${S.view==='shares'?'active':''}" onclick="switchView('shares')">分享管理</button>
+        \${S.user.role==='admin' ? \`<button class="nav-btn \${S.view==='admin'?'active':''}" onclick="switchView('admin')">管理后台</button>\` : ''}
+        <span style="font-size:12px;opacity:.9;padding:0 6px">\${esc(S.user.username)} (\${S.user.role})</span>
+        <button class="nav-btn" onclick="doLogout()">退出</button>
+      </nav>
+    </header>
+    <div class="wrap">\${innerHtml}</div>\`;
+}
+
+async function loadDrive() {
+  const qs = new URLSearchParams();
+  if (S.folderId) qs.set('folder_id', S.folderId);
+  if (S.search) qs.set('q', S.search);
+  const data = await api('/api/files?' + qs.toString());
+  S.breadcrumbs = data.breadcrumbs || [];
+  S.folders = data.folders || [];
+  S.files = data.files || [];
+  renderDrive();
+}
+
+function renderDrive() {
+  const chanOptions = S.channels.map((c) => \`<option value="\${c.id}" \${String(S.selectedChannelId)===String(c.id)?'selected':''}>\${esc(c.name)} [\${c.type.toUpperCase()}]\${c.is_default?' (默认)':''}</option>\`).join('');
+  const crumbs = ['<a onclick="goFolder(null)">根目录</a>'].concat(
+    S.breadcrumbs.map((b) => \` / <a onclick="goFolder(\${b.id})">\${esc(b.name)}</a>\`)
+  ).join('');
+
+  const rows = [
+    ...S.folders.map((f) => \`<tr>
+      <td><a style="cursor:pointer;font-weight:600;color:var(--primary)" onclick="goFolder(\${f.id})">📁 \${esc(f.name)}</a></td>
+      <td class="hide-sm">-</td>
+      <td class="hide-sm">-</td>
+      <td class="hide-sm muted">\${esc(f.created_at)}</td>
+      <td><button class="btn btn-sm btn-danger" onclick="delFolder(\${f.id})">删除</button></td>
+    </tr>\`),
+    ...S.files.map((f) => \`<tr>
+      <td><strong>\${esc(f.original_name)}</strong><div class="muted" style="font-size:11px">\${esc(f.saved_name)}</div></td>
+      <td class="hide-sm"><span class="\${badgeClass(f.channel_type)}">\${esc(f.channel_type)}</span></td>
+      <td class="hide-sm">\${fmtSize(f.size)}</td>
+      <td class="hide-sm muted">\${esc(f.created_at)}</td>
+      <td>
+        <div class="row" style="gap:5px">
+          <button class="btn btn-sm btn-ghost" onclick="previewRemote('\${esc(f.original_name)}','\${esc(f.mime_type)}','/api/files/\${f.id}/download?inline=1')">预览</button>
+          <a class="btn btn-sm btn-ghost" href="/api/files/\${f.id}/download" style="text-decoration:none">下载</a>
+          <button class="btn btn-sm btn-ghost" onclick="copyText(location.origin + '/file/' + '\${esc(f.saved_name)}')">直链</button>
+          <button class="btn btn-sm btn-ghost" onclick="openShareModal(\${f.id}, '\${esc(f.original_name)}')">分享</button>
+          <button class="btn btn-sm btn-danger" onclick="delFile(\${f.id})">删除</button>
+        </div>
+      </td>
+    </tr>\`)
+  ].join('') || '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px">当前目录暂无文件</td></tr>';
+
+  renderShell(\`
+    <div class="card">
+      <div class="row" style="margin-bottom:12px">
+        <input id="searchBox" placeholder="搜索文件名..." value="\${esc(S.search)}" style="max-width:240px">
+        <button class="btn btn-ghost" onclick="doSearch()">搜索</button>
+        <div class="spacer"></div>
+        <select id="chanSel" style="width:auto;min-width:190px" onchange="S.selectedChannelId=this.value">
+          <option value="">自动使用默认渠道</option>\${chanOptions}
+        </select>
+        <button class="btn btn-ghost" onclick="createFolderPrompt()">+ 新建文件夹</button>
+      </div>
+      <div id="dropzone" class="dropzone">
+        <div><strong>点击或拖拽文件到此处上传</strong>（支持多文件，自动上传到所选存储渠道）</div>
+        <div id="upStatus" class="muted" style="margin-top:6px"></div>
+        <input id="fileInput" type="file" multiple style="display:none">
+      </div>
+    </div>
+    <div class="card">
+      <div class="crumbs">\${crumbs}</div>
+      <table>
+        <thead><tr><th>名称</th><th class="hide-sm">存储渠道</th><th class="hide-sm">大小</th><th class="hide-sm">上传时间</th><th>操作</th></tr></thead>
+        <tbody>\${rows}</tbody>
+      </table>
+    </div>
+  \`);
+
+  const dz = $('#dropzone'), fi = $('#fileInput');
+  dz.onclick = () => fi.click();
+  fi.onchange = () => uploadFiles(fi.files);
+  dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('over'); };
+  dz.ondragleave = () => dz.classList.remove('over');
+  dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove('over'); uploadFiles(e.dataTransfer.files); };
+  $('#searchBox').onkeydown = (e) => { if (e.key === 'Enter') doSearch(); };
+}
+
+async function uploadFiles(fileList) {
+  if (!fileList || !fileList.length) return;
+  const st = $('#upStatus');
+  let ok = 0;
+  for (let i = 0; i < fileList.length; i++) {
+    const f = fileList[i];
+    st.textContent = \`正在上传 (\${i + 1}/\${fileList.length}): \${f.name}...\`;
+    const fd = new FormData();
+    fd.append('file', f);
+    if (S.folderId) fd.append('folder_id', String(S.folderId));
+    if (S.selectedChannelId) fd.append('channel_id', String(S.selectedChannelId));
+    try {
+      await api('/api/files/upload', { method: 'POST', body: fd });
+      ok++;
+    } catch (e) { toast(f.name + ': ' + e.message); }
+  }
+  st.textContent = \`上传完成：\${ok}/\${fileList.length} 个文件\`;
+  toast(\`成功上传 \${ok} 个文件\`);
+  await loadDrive();
+}
+
+window.goFolder = (id) => { S.folderId = id; S.search = ''; loadDrive(); };
+window.doSearch = () => { S.search = $('#searchBox').value.trim(); loadDrive(); };
+window.copyText = (t) => { navigator.clipboard?.writeText(t); toast('已复制到剪贴板'); };
+window.createFolderPrompt = async () => {
+  const name = prompt('请输入新文件夹名称：');
+  if (!name || !name.trim()) return;
+  try {
+    await api('/api/folders', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: name.trim(), parent_id: S.folderId }) });
+    toast('文件夹已创建');
+    loadDrive();
+  } catch (e) { toast(e.message); }
+};
+window.delFolder = async (id) => {
+  if (!confirm('确认删除该文件夹？（其中文件将移回上级目录）')) return;
+  try { await api('/api/folders/' + id, { method: 'DELETE' }); toast('已删除'); loadDrive(); } catch (e) { toast(e.message); }
+};
+window.delFile = async (id) => {
+  if (!confirm('确认永久删除该文件？')) return;
+  try { await api('/api/files/' + id, { method: 'DELETE' }); toast('文件已删除'); loadDrive(); } catch (e) { toast(e.message); }
+};
+
+window.openShareModal = (fileId, name) => {
+  openModal(\`
+    <h3 style="margin:0 0 10px">分享文件：\${esc(name)}</h3>
+    <label>提取密码（留空为公开分享）</label>
+    <input id="shPwd" placeholder="可选">
+    <label>有效期</label>
+    <select id="shExp">
+      <option value="1h">1 小时</option>
+      <option value="1d" selected>1 天</option>
+      <option value="7d">7 天</option>
+      <option value="30d">30 天</option>
+      <option value="never">永久有效</option>
+    </select>
+    <div id="shRes" style="margin-top:12px"></div>
+    <div class="row" style="margin-top:16px;justify-content:flex-end">
+      <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
+      <button class="btn" id="shCreateBtn">生成分享链接</button>
+    </div>
+  \`);
+  $('#shCreateBtn').onclick = async () => {
+    try {
+      const r = await api('/api/shares', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_id: fileId, password: $('#shPwd').value, expires_in: $('#shExp').value })
+      });
+      const full = location.origin + r.share.share_url;
+      $('#shRes').innerHTML = \`<div class="stat"><div class="k">分享链接已生成</div><div style="margin-top:6px;word-break:break-all"><a href="\${full}" target="_blank">\${full}</a></div><button class="btn btn-sm" style="margin-top:8px" onclick="copyText('\${full}')">复制链接</button></div>\`;
+      toast('分享创建成功');
+    } catch (e) { toast(e.message); }
+  };
+};
+
+// --- Shares View ---
+async function loadShares() {
+  const data = await api('/api/shares');
+  S.shares = data.shares || [];
+  const rows = S.shares.map((s) => \`<tr>
+    <td><strong>\${esc(s.original_name)}</strong><div class="muted">\${fmtSize(s.size)}</div></td>
+    <td><a href="/s/\${esc(s.code)}" target="_blank">/s/\${esc(s.code)}</a> \${s.has_password?'🔒':''}</td>
+    <td>\${s.views} / \${s.downloads}</td>
+    <td class="hide-sm muted">\${s.expires_at ? esc(s.expires_at) : '永久'}</td>
+    <td>
+      <button class="btn btn-sm btn-ghost" onclick="copyText(location.origin + '/s/' + '\${esc(s.code)}')">复制</button>
+      <button class="btn btn-sm btn-danger" onclick="delShare(\${s.id})">撤销</button>
+    </td>
+  </tr>\`).join('') || '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px">暂无分享记录</td></tr>';
+  renderShell(\`<div class="card"><h2 style="margin:0 0 12px">分享链接管理</h2>
+    <table><thead><tr><th>文件</th><th>链接</th><th>浏览 / 下载</th><th class="hide-sm">过期时间</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table></div>\`);
+}
+window.delShare = async (id) => {
+  if (!confirm('确认撤销此分享？')) return;
+  try { await api('/api/shares/' + id, { method: 'DELETE' }); toast('已撤销'); loadShares(); } catch (e) { toast(e.message); }
+};
+
+// --- Admin View ---
+async function loadAdmin() {
+  const [st, us, ch, cfg] = await Promise.all([
+    api('/api/admin/stats'),
+    api('/api/admin/users'),
+    api('/api/admin/channels'),
+    api('/api/admin/settings'),
+  ]);
+  S.adminStats = st.stats;
+  S.adminUsers = us.users;
+  S.adminChannels = ch.channels;
+  S.adminSettings = cfg.settings;
+  renderAdmin();
+}
+
+function renderAdmin() {
+  const st = S.adminStats;
+  let body = '';
+  if (S.adminTab === 'channels') {
+    const rows = S.adminChannels.map((c) => \`<tr>
+      <td><strong>\${esc(c.name)}</strong> \${c.is_default?'<span class="badge">默认</span>':''}</td>
+      <td><span class="\${badgeClass(c.type)}">\${esc(c.type)}</span></td>
+      <td>\${c.enabled ? '✅ 启用' : '⛔ 禁用'}</td>
+      <td>
+        <div class="row" style="gap:6px">
+          <button class="btn btn-sm btn-ghost" onclick="testChan(\${c.id})">测试</button>
+          \${!c.is_default ? \`<button class="btn btn-sm btn-ghost" onclick="setDefaultChan(\${c.id})">设为默认</button>\` : ''}
+          <button class="btn btn-sm btn-ghost" onclick="toggleChan(\${c.id}, \${!c.enabled})">\${c.enabled?'禁用':'启用'}</button>
+          <button class="btn btn-sm btn-danger" onclick="delChan(\${c.id})">删除</button>
+        </div>
+      </td>
+    </tr>\`).join('') || '<tr><td colspan="4" class="muted">暂无存储渠道，请添加</td></tr>';
+    body = \`<div class="row" style="margin-bottom:12px"><h3 style="margin:0">多渠道存储配置</h3><span class="spacer"></span><button class="btn" onclick="openAddChannelModal()">+ 新增存储渠道</button></div>
+      <table><thead><tr><th>名称</th><th>类型</th><th>状态</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table>\`;
+  } else if (S.adminTab === 'users') {
+    const rows = S.adminUsers.map((u) => \`<tr>
+      <td><strong>\${esc(u.username)}</strong></td>
+      <td><span class="badge">\${esc(u.role)}</span></td>
+      <td>\${u.enabled ? '正常' : '已禁用'}</td>
+      <td class="hide-sm muted">\${esc(u.created_at)}</td>
+      <td>
+        <button class="btn btn-sm btn-ghost" onclick="toggleUser(\${u.id}, \${!u.enabled})">\${u.enabled?'禁用':'启用'}</button>
+        \${u.id !== S.user.id ? \`<button class="btn btn-sm btn-danger" onclick="delUser(\${u.id})">删除</button>\` : ''}
+      </td>
+    </tr>\`).join('');
+    body = \`<div class="row" style="margin-bottom:12px"><h3 style="margin:0">用户管理</h3><span class="spacer"></span><button class="btn" onclick="openAddUserModal()">+ 新增用户</button></div>
+      <table><thead><tr><th>用户名</th><th>角色</th><th>状态</th><th class="hide-sm">创建时间</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table>\`;
+  } else {
+    const cfg = S.adminSettings;
+    const apiUrl = location.origin + '/api.php';
+    body = \`<h3 style="margin:0 0 12px">站点与 update-file 兼容 API 设置</h3>
+      <form id="cfgForm">
+        <label>站点名称</label><input id="cTitle" value="\${esc(cfg.site_title||'')}">
+        <label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input id="cEnabled" type="checkbox" style="width:auto" \${cfg.api_enabled==='1'?'checked':''}> 启用 /api.php 兼容接口</label>
+        <label>API Token（支持 Bearer / X-API-Token / ?token=）</label>
+        <div class="row"><input id="cToken" value="\${esc(cfg.api_token||'')}" style="flex:1"><button type="button" class="btn btn-ghost" onclick="regenToken()">重新生成</button></div>
+        <div class="row">
+          <div style="flex:1"><label>允许的后缀（逗号分隔，留空不限）</label><input id="cExt" value="\${esc(cfg.api_allowed_ext||'')}"></div>
+          <div style="width:160px"><label>单文件上限 (MB)</label><input id="cMax" type="number" min="1" max="1024" value="\${esc(cfg.api_max_mb||'100')}"></div>
+        </div>
+        <div style="margin-top:14px"><button class="btn" type="submit">保存设置</button></div>
+      </form>
+      <h4 style="margin:18px 0 8px">update-file API 调用示例</h4>
+      <pre># 上传文件（可选 -F "channel_id=1" 指定存储渠道）
+curl -X POST "\${apiUrl}" -H "Authorization: Bearer \${esc(cfg.api_token||'')}" -F "file=@./demo.png"
+
+# 获取文件列表
+curl "\${apiUrl}?action=list&limit=50" -H "Authorization: Bearer \${esc(cfg.api_token||'')}"
+
+# 下载文件（按 id 或 saved_name）
+curl -OJ "\${apiUrl}?action=download&id=1" -H "Authorization: Bearer \${esc(cfg.api_token||'')}"
+
+# 删除文件
+curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token||'')}"</pre>\`;
+  }
+
+  renderShell(\`
+    <div class="grid">
+      <div class="stat"><div class="k">文件总数</div><div class="v">\${st.files}</div></div>
+      <div class="stat"><div class="k">总存储占用</div><div class="v">\${fmtSize(st.total_size)}</div></div>
+      <div class="stat"><div class="k">用户数</div><div class="v">\${st.users}</div></div>
+      <div class="stat"><div class="k">分享浏览 / 下载</div><div class="v">\${st.views} / \${st.downloads}</div></div>
+    </div>
+    <div class="card">
+      <div class="row" style="margin-bottom:16px">
+        <button class="btn \${S.adminTab==='channels'?'':'btn-ghost'}" onclick="S.adminTab='channels';renderAdmin()">存储渠道</button>
+        <button class="btn \${S.adminTab==='users'?'':'btn-ghost'}" onclick="S.adminTab='users';renderAdmin()">用户管理</button>
+        <button class="btn \${S.adminTab==='settings'?'':'btn-ghost'}" onclick="S.adminTab='settings';renderAdmin()">API 与系统设置</button>
+      </div>
+      \${body}
+    </div>
+  \`);
+
+  if (S.adminTab === 'settings') {
+    $('#cfgForm').onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        await api('/api/admin/settings', {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            site_title: $('#cTitle').value,
+            api_enabled: $('#cEnabled').checked,
+            api_token: $('#cToken').value,
+            api_allowed_ext: $('#cExt').value,
+            api_max_mb: Number($('#cMax').value)
+          })
+        });
+        toast('设置已保存');
+        loadAdmin();
+      } catch (err) { toast(err.message); }
+    };
+  }
+}
+
+window.openAddChannelModal = () => {
+  const fieldsByType = {
+    r2: '<label>对象键前缀（可选）</label><input id="cfPrefix" value="uploads">',
+    telegram: '<label>Bot Token</label><input id="cfBotToken" placeholder="123456:ABC..."><label>Chat ID / 频道 ID</label><input id="cfChatId" placeholder="-1001234567890"><label>自定义 API 反代（可选）</label><input id="cfApiBase" placeholder="https://api.telegram.org">',
+    s3: '<label>Endpoint</label><input id="cfEndpoint" placeholder="https://s3.amazonaws.com"><label>Bucket</label><input id="cfBucket"><label>Region</label><input id="cfRegion" value="auto"><label>Access Key ID</label><input id="cfAk"><label>Secret Access Key</label><input id="cfSk" type="password"><label>对象前缀（可选）</label><input id="cfPrefix" value="uploads">',
+    webdav: '<label>WebDAV URL</label><input id="cfUrl" placeholder="https://dav.example.com/dav"><label>用户名</label><input id="cfUser"><label>密码</label><input id="cfPass" type="password"><label>基础目录（可选）</label><input id="cfBasePath" value="uploads">'
+  };
+  openModal(\`
+    <h3 style="margin:0 0 10px">新增存储渠道</h3>
+    <label>渠道名称</label><input id="chName" placeholder="例如：Telegram 图床 / MinIO S3">
+    <label>渠道类型</label>
+    <select id="chType"><option value="r2">Cloudflare R2</option><option value="telegram">Telegram Bot</option><option value="s3">S3 兼容存储</option><option value="webdav">WebDAV</option></select>
+    <div id="chFields">\${fieldsByType.r2}</div>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input id="chDef" type="checkbox" style="width:auto"> 设为默认上传渠道</label>
+    <div class="row" style="margin-top:16px;justify-content:flex-end">
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn" id="chSave">保存</button>
+    </div>
+  \`);
+  $('#chType').onchange = (e) => { $('#chFields').innerHTML = fieldsByType[e.target.value]; };
+  $('#chSave').onclick = async () => {
+    const type = $('#chType').value;
+    let config = {};
+    if (type === 'r2') config = { prefix: $('#cfPrefix').value.trim() };
+    if (type === 'telegram') config = { botToken: $('#cfBotToken').value.trim(), chatId: $('#cfChatId').value.trim(), apiBase: $('#cfApiBase').value.trim() };
+    if (type === 's3') config = { endpoint: $('#cfEndpoint').value.trim(), bucket: $('#cfBucket').value.trim(), region: $('#cfRegion').value.trim() || 'auto', accessKeyId: $('#cfAk').value.trim(), secretAccessKey: $('#cfSk').value.trim(), prefix: $('#cfPrefix').value.trim() };
+    if (type === 'webdav') config = { url: $('#cfUrl').value.trim(), username: $('#cfUser').value.trim(), password: $('#cfPass').value, basePath: $('#cfBasePath').value.trim() };
+    try {
+      await api('/api/admin/channels', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: $('#chName').value.trim(), type, config, is_default: $('#chDef').checked }) });
+      closeModal(); toast('渠道已添加'); await boot(false); loadAdmin();
+    } catch (e) { toast(e.message); }
+  };
+};
+
+window.testChan = async (id) => {
+  try { const r = await api('/api/admin/channels/' + id + '/test', { method: 'POST' }); toast(r.message || '连接正常'); } catch (e) { toast(e.message); }
+};
+window.setDefaultChan = async (id) => {
+  try { await api('/api/admin/channels/' + id, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ is_default: true }) }); toast('已设为默认'); await boot(false); loadAdmin(); } catch (e) { toast(e.message); }
+};
+window.toggleChan = async (id, enabled) => {
+  try { await api('/api/admin/channels/' + id, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }) }); toast('状态已更新'); await boot(false); loadAdmin(); } catch (e) { toast(e.message); }
+};
+window.delChan = async (id) => {
+  if (!confirm('确认删除此存储渠道？')) return;
+  try { await api('/api/admin/channels/' + id, { method: 'DELETE' }); toast('已删除'); await boot(false); loadAdmin(); } catch (e) { toast(e.message); }
+};
+
+window.openAddUserModal = () => {
+  openModal(\`
+    <h3 style="margin:0 0 10px">新增用户</h3>
+    <label>用户名</label><input id="nuName">
+    <label>密码（至少 6 位）</label><input id="nuPass" type="password">
+    <label>角色</label><select id="nuRole"><option value="user">普通用户</option><option value="admin">管理员</option></select>
+    <div class="row" style="margin-top:16px;justify-content:flex-end">
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn" id="nuSave">创建</button>
+    </div>
+  \`);
+  $('#nuSave').onclick = async () => {
+    try {
+      await api('/api/admin/users', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: $('#nuName').value.trim(), password: $('#nuPass').value, role: $('#nuRole').value }) });
+      closeModal(); toast('用户已创建'); loadAdmin();
+    } catch (e) { toast(e.message); }
+  };
+};
+window.toggleUser = async (id, enabled) => {
+  try { await api('/api/admin/users/' + id, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }) }); toast('已更新'); loadAdmin(); } catch (e) { toast(e.message); }
+};
+window.delUser = async (id) => {
+  if (!confirm('确认删除此用户？')) return;
+  try { await api('/api/admin/users/' + id, { method: 'DELETE' }); toast('已删除'); loadAdmin(); } catch (e) { toast(e.message); }
+};
+window.regenToken = async () => {
+  if (!confirm('重新生成后旧 Token 将失效，确认继续？')) return;
+  try { await api('/api/admin/settings', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ regen_token: true }) }); toast('已生成新 Token'); loadAdmin(); } catch (e) { toast(e.message); }
+};
+
+window.switchView = (v) => {
+  S.view = v;
+  if (v === 'drive') loadDrive();
+  else if (v === 'shares') loadShares();
+  else if (v === 'admin') loadAdmin();
+};
+window.doLogout = async () => {
+  await api('/api/auth/logout', { method: 'POST' });
+  S.user = null;
+  renderLogin();
+};
+
+async function boot(render = true) {
+  const shareMatch = location.pathname.match(/^\\/s\\/([A-Za-z0-9_-]+)$/);
+  if (shareMatch) return renderPublicShare(shareMatch[1]);
+  const me = await api('/api/auth/me');
+  S.siteTitle = me.site_title || S.siteTitle;
+  document.title = S.siteTitle;
+  if (!me.authenticated) return renderLogin();
+  S.user = me.user;
+  S.channels = me.channels || [];
+  if (render) switchView(S.view);
+}
+boot();
+</script>
+</body>
+</html>`;
+}

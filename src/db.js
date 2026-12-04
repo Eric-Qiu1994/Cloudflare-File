@@ -1,0 +1,128 @@
+import { hashPassword, nowIso, randomHex } from './utils.js';
+
+let schemaReady = false;
+
+const SCHEMA_STATEMENTS = [
+  `CREATE TABLE IF NOT EXISTS users (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    username TEXT NOT NULL UNIQUE,
+    password_hash TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT 'user',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS channels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    type TEXT NOT NULL,
+    config_json TEXT NOT NULL DEFAULT '{}',
+    is_default INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS folders (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT NOT NULL,
+    parent_id INTEGER,
+    owner_id INTEGER,
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS files (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    original_name TEXT NOT NULL,
+    saved_name TEXT NOT NULL UNIQUE,
+    size INTEGER NOT NULL,
+    mime_type TEXT NOT NULL,
+    folder_id INTEGER,
+    owner_id INTEGER,
+    channel_id INTEGER,
+    channel_type TEXT NOT NULL DEFAULT 'r2',
+    storage_key TEXT NOT NULL,
+    storage_meta TEXT NOT NULL DEFAULT '{}',
+    created_at TEXT NOT NULL
+  )`,
+  `CREATE TABLE IF NOT EXISTS shares (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    code TEXT NOT NULL UNIQUE,
+    file_id INTEGER NOT NULL,
+    owner_id INTEGER,
+    password_hash TEXT NOT NULL DEFAULT '',
+    expires_at TEXT,
+    views INTEGER NOT NULL DEFAULT 0,
+    downloads INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
+];
+
+export function resetSchemaCache() {
+  schemaReady = false;
+}
+
+export async function ensureInitialized(env) {
+  if (schemaReady) return;
+  const db = env.DB;
+  if (!db) throw new Error('Missing D1 database binding "DB".');
+
+  for (const sql of SCHEMA_STATEMENTS) {
+    await db.prepare(sql).run();
+  }
+
+  // Bootstrap default admin user if none exists
+  const adminCount = await db.prepare("SELECT COUNT(*) AS cnt FROM users WHERE role = 'admin'").first();
+  if (!adminCount || Number(adminCount.cnt) === 0) {
+    const username = (env.ADMIN_USERNAME || 'admin').trim();
+    const password = env.ADMIN_PASSWORD || 'admin123456';
+    const passwordHash = await hashPassword(password);
+    await db
+      .prepare('INSERT OR IGNORE INTO users (username, password_hash, role, enabled, created_at) VALUES (?, ?, ?, 1, ?)')
+      .bind(username, passwordHash, 'admin', nowIso())
+      .run();
+  }
+
+  // Bootstrap default settings (compatible with update-file)
+  const defaultToken = (env.API_TOKEN || '').trim() || randomHex(24);
+  const defaults = [
+    ['api_enabled', '1'],
+    ['api_token', defaultToken],
+    ['api_allowed_ext', ''],
+    ['api_max_mb', '100'],
+    ['site_title', env.SITE_TITLE || 'Cloudflare-File 私有云盘'],
+  ];
+  for (const [k, v] of defaults) {
+    await db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind(k, v).run();
+  }
+
+  // Bootstrap default R2 channel if R2_BUCKET is bound and no channels exist
+  const channelCount = await db.prepare('SELECT COUNT(*) AS cnt FROM channels').first();
+  if ((!channelCount || Number(channelCount.cnt) === 0) && env.R2_BUCKET) {
+    await db
+      .prepare('INSERT INTO channels (name, type, config_json, is_default, enabled, created_at) VALUES (?, ?, ?, 1, 1, ?)')
+      .bind('Cloudflare R2 (默认)', 'r2', JSON.stringify({ prefix: 'uploads' }), nowIso())
+      .run();
+  }
+
+  schemaReady = true;
+}
+
+export async function getSetting(db, key, fallback = '') {
+  const row = await db.prepare('SELECT value FROM settings WHERE key = ?').bind(key).first();
+  return row ? String(row.value) : fallback;
+}
+
+export async function setSetting(db, key, value) {
+  await db
+    .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+    .bind(key, String(value))
+    .run();
+}
+
+export async function getAllSettings(db) {
+  const { results } = await db.prepare('SELECT key, value FROM settings').all();
+  const map = {};
+  for (const r of results || []) map[r.key] = String(r.value);
+  return map;
+}

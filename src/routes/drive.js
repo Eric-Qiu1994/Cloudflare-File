@@ -1,0 +1,717 @@
+import { getAllSettings, getSetting, setSetting } from '../db.js';
+import {
+  SUPPORTED_CHANNEL_TYPES,
+  downloadFromChannel,
+  parseChannelRow,
+  removeFromChannel,
+  resolveFileChannel,
+  resolveUploadChannel,
+  testChannel,
+  uploadToChannel,
+} from '../storage/index.js';
+import {
+  buildContentDisposition,
+  generateSavedName,
+  getCookie,
+  guessMimeType,
+  hashPassword,
+  jsonResponse,
+  maskChannelConfig,
+  nowIso,
+  randomCode,
+  randomHex,
+  safeBaseName,
+  signToken,
+  validateUploadFile,
+  verifyPassword,
+  verifyToken,
+} from '../utils.js';
+
+function sessionSecret(env) {
+  return env.SESSION_SECRET || env.ADMIN_PASSWORD || 'cloudflare-file-default-secret';
+}
+
+function makeSessionCookie(token, maxAge = 86400 * 7, isHttps = true) {
+  const parts = [`cf_session=${encodeURIComponent(token)}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', `Max-Age=${maxAge}`];
+  if (isHttps) parts.push('Secure');
+  return parts.join('; ');
+}
+
+export async function getCurrentUser(request, env) {
+  const auth = request.headers.get('Authorization') || '';
+  const m = auth.match(/^\s*Bearer\s+(.+?)\s*$/i);
+  const token = m ? m[1] : getCookie(request, 'cf_session');
+  if (!token) return null;
+  const payload = await verifyToken(token, sessionSecret(env));
+  if (!payload?.uid) return null;
+  const user = await env.DB
+    .prepare('SELECT id, username, role, enabled, created_at FROM users WHERE id = ?')
+    .bind(payload.uid)
+    .first();
+  if (!user || Number(user.enabled) !== 1) return null;
+  return {
+    id: Number(user.id),
+    username: user.username,
+    role: user.role,
+    enabled: true,
+    created_at: user.created_at,
+  };
+}
+
+async function readJson(request) {
+  try {
+    return await request.json();
+  } catch {
+    return null;
+  }
+}
+
+function computeExpiry(expiresIn) {
+  const now = Date.now();
+  const map = { '1h': 3600e3, '1d': 86400e3, '7d': 7 * 86400e3, '30d': 30 * 86400e3 };
+  if (!expiresIn || expiresIn === 'never') return null;
+  const ms = map[expiresIn];
+  if (!ms) return null;
+  return new Date(now + ms).toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function isExpired(expiresAt) {
+  if (!expiresAt) return false;
+  return new Date(expiresAt.replace(' ', 'T') + 'Z').getTime() < Date.now();
+}
+
+async function getFolderBreadcrumbs(db, folderId) {
+  const crumbs = [];
+  let cur = folderId ? Number(folderId) : null;
+  let guard = 0;
+  while (cur && guard++ < 20) {
+    const row = await db.prepare('SELECT id, name, parent_id FROM folders WHERE id = ?').bind(cur).first();
+    if (!row) break;
+    crumbs.unshift({ id: Number(row.id), name: row.name, parent_id: row.parent_id ? Number(row.parent_id) : null });
+    cur = row.parent_id ? Number(row.parent_id) : null;
+  }
+  return crumbs;
+}
+
+export async function handleApiRoute(request, env, url) {
+  const db = env.DB;
+  const path = url.pathname;
+  const method = request.method.toUpperCase();
+  const isHttps = url.protocol === 'https:';
+
+  // --- Auth Routes ---
+  if (path === '/api/auth/login' && method === 'POST') {
+    const body = await readJson(request);
+    const username = String(body?.username || '').trim();
+    const password = String(body?.password || '');
+    if (!username || !password) {
+      return jsonResponse({ ok: false, error: '请输入用户名和密码' }, 400);
+    }
+    const row = await db.prepare('SELECT * FROM users WHERE username = ?').bind(username).first();
+    if (!row || Number(row.enabled) !== 1 || !(await verifyPassword(password, row.password_hash))) {
+      return jsonResponse({ ok: false, error: '用户名或密码错误' }, 401);
+    }
+    const token = await signToken({ uid: Number(row.id), role: row.role }, sessionSecret(env));
+    return jsonResponse(
+      {
+        ok: true,
+        token,
+        user: { id: Number(row.id), username: row.username, role: row.role },
+      },
+      200,
+      { 'Set-Cookie': makeSessionCookie(token, 86400 * 7, isHttps) }
+    );
+  }
+
+  if (path === '/api/auth/logout' && method === 'POST') {
+    return jsonResponse({ ok: true }, 200, { 'Set-Cookie': makeSessionCookie('', 0, isHttps) });
+  }
+
+  if (path === '/api/auth/me' && method === 'GET') {
+    const user = await getCurrentUser(request, env);
+    const siteTitle = await getSetting(db, 'site_title', env.SITE_TITLE || 'Cloudflare-File 私有云盘');
+    if (!user) return jsonResponse({ ok: true, authenticated: false, site_title: siteTitle });
+    const { results: channels } = await db
+      .prepare('SELECT id, name, type, is_default, enabled FROM channels WHERE enabled = 1 ORDER BY is_default DESC, id ASC')
+      .all();
+    return jsonResponse({
+      ok: true,
+      authenticated: true,
+      user,
+      site_title: siteTitle,
+      channels: (channels || []).map((c) => ({
+        id: Number(c.id),
+        name: c.name,
+        type: c.type,
+        is_default: Number(c.is_default) === 1,
+      })),
+    });
+  }
+
+  // --- Public Share Routes (/api/share/:code...) ---
+  const pubShareMatch = path.match(/^\/api\/share\/([A-Za-z0-9_-]+)(?:\/(verify|download))?$/);
+  if (pubShareMatch) {
+    const code = pubShareMatch[1];
+    const sub = pubShareMatch[2] || '';
+    const share = await db
+      .prepare(
+        `SELECT s.*, f.original_name, f.saved_name, f.size, f.mime_type, f.channel_id, f.channel_type, f.storage_key, f.storage_meta
+         FROM shares s JOIN files f ON f.id = s.file_id WHERE s.code = ?`
+      )
+      .bind(code)
+      .first();
+
+    if (!share) return jsonResponse({ ok: false, error: '分享链接不存在或已失效' }, 404);
+    if (isExpired(share.expires_at)) return jsonResponse({ ok: false, error: '分享链接已过期' }, 410);
+
+    const requiresPassword = Boolean(share.password_hash);
+
+    if (!sub && method === 'GET') {
+      await db.prepare('UPDATE shares SET views = views + 1 WHERE id = ?').bind(share.id).run();
+      return jsonResponse({
+        ok: true,
+        share: {
+          code: share.code,
+          requires_password: requiresPassword,
+          expires_at: share.expires_at,
+          views: Number(share.views) + 1,
+          downloads: Number(share.downloads),
+          created_at: share.created_at,
+          file: {
+            original_name: share.original_name,
+            size: Number(share.size),
+            mime_type: share.mime_type,
+          },
+        },
+      });
+    }
+
+    if (sub === 'verify' && method === 'POST') {
+      const body = await readJson(request);
+      const pwd = String(body?.password || '');
+      if (requiresPassword && !(await verifyPassword(pwd, share.password_hash))) {
+        return jsonResponse({ ok: false, error: '提取密码错误' }, 403);
+      }
+      const shareToken = await signToken({ shareCode: code }, sessionSecret(env), 3600);
+      return jsonResponse({ ok: true, share_token: shareToken });
+    }
+
+    if (sub === 'download' && method === 'GET') {
+      if (requiresPassword) {
+        const st = url.searchParams.get('st') || '';
+        const pwd = url.searchParams.get('password') || '';
+        const verified = st ? await verifyToken(st, sessionSecret(env)) : null;
+        const okByToken = verified?.shareCode === code;
+        const okByPwd = pwd ? await verifyPassword(pwd, share.password_hash) : false;
+        if (!okByToken && !okByPwd) {
+          return jsonResponse({ ok: false, error: '需要正确的提取密码' }, 403);
+        }
+      }
+
+      const inline = url.searchParams.get('inline') === '1';
+      if (!inline) {
+        await db.prepare('UPDATE shares SET downloads = downloads + 1 WHERE id = ?').bind(share.id).run();
+      }
+      try {
+        const channel = await resolveFileChannel(db, env, share);
+        const data = await downloadFromChannel({ env, channel, fileRow: share, request });
+        if (!data) return jsonResponse({ ok: false, error: '文件在存储渠道中不存在' }, 404);
+        const headers = new Headers(data.headers || {});
+        headers.set('Content-Type', share.mime_type || data.mimeType || 'application/octet-stream');
+        if (data.size || share.size) headers.set('Content-Length', String(data.size || share.size));
+        headers.set('X-Content-Type-Options', 'nosniff');
+        headers.set('Content-Disposition', buildContentDisposition(share.original_name, share.saved_name, inline));
+        return new Response(data.body, { status: data.status || 200, headers });
+      } catch (err) {
+        return jsonResponse({ ok: false, error: err.message || '下载失败' }, 502);
+      }
+    }
+  }
+
+  // --- Authenticated Routes Below ---
+  const user = await getCurrentUser(request, env);
+  if (!user) return jsonResponse({ ok: false, error: '请先登录' }, 401);
+
+  // Folders
+  if (path === '/api/folders' && method === 'POST') {
+    const body = await readJson(request);
+    const name = String(body?.name || '').trim().slice(0, 120);
+    if (!name || name.includes('/') || name.includes('\\')) {
+      return jsonResponse({ ok: false, error: '文件夹名称不合法' }, 400);
+    }
+    const parentId = body?.parent_id ? Number(body.parent_id) || null : null;
+    const res = await db
+      .prepare('INSERT INTO folders (name, parent_id, owner_id, created_at) VALUES (?, ?, ?, ?)')
+      .bind(name, parentId, user.id, nowIso())
+      .run();
+    return jsonResponse({ ok: true, id: Number(res.meta?.last_row_id || 0), name, parent_id: parentId }, 201);
+  }
+
+  const folderDelMatch = path.match(/^\/api\/folders\/(\d+)$/);
+  if (folderDelMatch && method === 'DELETE') {
+    const id = Number(folderDelMatch[1]);
+    const folder = await db.prepare('SELECT * FROM folders WHERE id = ?').bind(id).first();
+    if (!folder) return jsonResponse({ ok: false, error: '文件夹不存在' }, 404);
+    if (user.role !== 'admin' && Number(folder.owner_id) !== user.id) {
+      return jsonResponse({ ok: false, error: '无权删除此文件夹' }, 403);
+    }
+    await db.prepare('UPDATE files SET folder_id = ? WHERE folder_id = ?').bind(folder.parent_id, id).run();
+    await db.prepare('DELETE FROM folders WHERE id = ?').bind(id).run();
+    return jsonResponse({ ok: true });
+  }
+
+  // List files & folders
+  if (path === '/api/files' && method === 'GET') {
+    const folderIdRaw = url.searchParams.get('folder_id');
+    const folderId = folderIdRaw ? Number(folderIdRaw) || null : null;
+    const q = String(url.searchParams.get('q') || '').trim();
+
+    let foldersRes;
+    let filesRes;
+    if (q) {
+      const like = `%${q}%`;
+      foldersRes = await db
+        .prepare('SELECT id, name, parent_id, created_at FROM folders WHERE name LIKE ? ORDER BY name ASC')
+        .bind(like)
+        .all();
+      filesRes = await db
+        .prepare(
+          `SELECT f.id, f.original_name, f.saved_name, f.size, f.mime_type, f.folder_id, f.owner_id,
+                  f.channel_id, f.channel_type, f.created_at, c.name AS channel_name
+           FROM files f LEFT JOIN channels c ON c.id = f.channel_id
+           WHERE f.original_name LIKE ? ORDER BY f.id DESC LIMIT 200`
+        )
+        .bind(like)
+        .all();
+    } else if (folderId) {
+      foldersRes = await db
+        .prepare('SELECT id, name, parent_id, created_at FROM folders WHERE parent_id = ? ORDER BY name ASC')
+        .bind(folderId)
+        .all();
+      filesRes = await db
+        .prepare(
+          `SELECT f.id, f.original_name, f.saved_name, f.size, f.mime_type, f.folder_id, f.owner_id,
+                  f.channel_id, f.channel_type, f.created_at, c.name AS channel_name
+           FROM files f LEFT JOIN channels c ON c.id = f.channel_id
+           WHERE f.folder_id = ? ORDER BY f.id DESC LIMIT 200`
+        )
+        .bind(folderId)
+        .all();
+    } else {
+      foldersRes = await db
+        .prepare('SELECT id, name, parent_id, created_at FROM folders WHERE parent_id IS NULL ORDER BY name ASC')
+        .all();
+      filesRes = await db
+        .prepare(
+          `SELECT f.id, f.original_name, f.saved_name, f.size, f.mime_type, f.folder_id, f.owner_id,
+                  f.channel_id, f.channel_type, f.created_at, c.name AS channel_name
+           FROM files f LEFT JOIN channels c ON c.id = f.channel_id
+           WHERE f.folder_id IS NULL ORDER BY f.id DESC LIMIT 200`
+        )
+        .all();
+    }
+
+    const breadcrumbs = await getFolderBreadcrumbs(db, folderId);
+    return jsonResponse({
+      ok: true,
+      folder_id: folderId,
+      breadcrumbs,
+      folders: (foldersRes.results || []).map((f) => ({ ...f, id: Number(f.id) })),
+      files: (filesRes.results || []).map((f) => ({
+        ...f,
+        id: Number(f.id),
+        size: Number(f.size),
+        url: `file/${f.saved_name}`,
+        download_url: `/api/files/${f.id}/download`,
+      })),
+    });
+  }
+
+  // Upload file in Drive UI
+  if (path === '/api/files/upload' && method === 'POST') {
+    let formData;
+    try {
+      formData = await request.formData();
+    } catch {
+      return jsonResponse({ ok: false, error: '无效的上传表单' }, 400);
+    }
+    const uploaded = formData.get('file');
+    if (!uploaded || typeof uploaded === 'string') {
+      return jsonResponse({ ok: false, error: '缺少文件字段 file' }, 400);
+    }
+
+    const maxMb = Math.max(1, Number(await getSetting(db, 'api_max_mb', '100')) || 100);
+    const origName = safeBaseName(uploaded.name || 'file');
+    const bytes = new Uint8Array(await uploaded.arrayBuffer());
+    const validationErr = validateUploadFile(origName, bytes.byteLength, { maxMb, allowedExt: '' });
+    if (validationErr) return jsonResponse({ ok: false, error: validationErr.error }, validationErr.status);
+
+    const folderIdRaw = formData.get('folder_id');
+    const folderId = folderIdRaw ? Number(folderIdRaw) || null : null;
+    const channelIdRaw = formData.get('channel_id');
+
+    let channel;
+    try {
+      channel = await resolveUploadChannel(db, env, channelIdRaw ? Number(channelIdRaw) : null);
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message }, 400);
+    }
+
+    const savedName = generateSavedName(origName);
+    const mime = guessMimeType(origName, uploaded.type);
+    let stored;
+    try {
+      stored = await uploadToChannel({ env, channel, key: savedName, bytes, filename: origName, mimeType: mime });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message || '上传到存储渠道失败' }, 502);
+    }
+
+    const now = nowIso();
+    const res = await db
+      .prepare(
+        `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .bind(
+        origName,
+        savedName,
+        bytes.byteLength,
+        mime,
+        folderId,
+        user.id,
+        channel.id,
+        channel.type,
+        stored.storageKey,
+        JSON.stringify(stored.meta || {}),
+        now
+      )
+      .run();
+
+    const id = Number(res.meta?.last_row_id || 0);
+    return jsonResponse({
+      ok: true,
+      file: {
+        id,
+        original_name: origName,
+        saved_name: savedName,
+        size: bytes.byteLength,
+        mime_type: mime,
+        folder_id: folderId,
+        channel_id: channel.id,
+        channel_type: channel.type,
+        channel_name: channel.name,
+        url: `file/${savedName}`,
+        created_at: now,
+      },
+    });
+  }
+
+  // Download or preview file
+  const fileActionMatch = path.match(/^\/api\/files\/(\d+)(?:\/(download))?$/);
+  if (fileActionMatch) {
+    const id = Number(fileActionMatch[1]);
+    const sub = fileActionMatch[2] || '';
+    const row = await db.prepare('SELECT * FROM files WHERE id = ?').bind(id).first();
+    if (!row) return jsonResponse({ ok: false, error: '文件不存在' }, 404);
+
+    if (sub === 'download' && method === 'GET') {
+      const inline = url.searchParams.get('inline') === '1';
+      try {
+        const channel = await resolveFileChannel(db, env, row);
+        const data = await downloadFromChannel({ env, channel, fileRow: row, request });
+        if (!data) return jsonResponse({ ok: false, error: '存储渠道中未找到该文件' }, 404);
+        const headers = new Headers(data.headers || {});
+        headers.set('Content-Type', row.mime_type || data.mimeType || 'application/octet-stream');
+        if (data.size || row.size) headers.set('Content-Length', String(data.size || row.size));
+        headers.set('X-Content-Type-Options', 'nosniff');
+        headers.set('Content-Disposition', buildContentDisposition(row.original_name, row.saved_name, inline));
+        return new Response(data.body, { status: data.status || 200, headers });
+      } catch (err) {
+        return jsonResponse({ ok: false, error: err.message || '下载失败' }, 502);
+      }
+    }
+
+    if (!sub && method === 'DELETE') {
+      if (user.role !== 'admin' && row.owner_id && Number(row.owner_id) !== user.id) {
+        return jsonResponse({ ok: false, error: '无权删除此文件' }, 403);
+      }
+      try {
+        const channel = await resolveFileChannel(db, env, row);
+        await removeFromChannel({ env, channel, fileRow: row });
+      } catch {
+        // Ignore remote deletion error so DB metadata can still be cleaned up
+      }
+      await db.prepare('DELETE FROM shares WHERE file_id = ?').bind(id).run();
+      await db.prepare('DELETE FROM files WHERE id = ?').bind(id).run();
+      return jsonResponse({ ok: true, deleted_id: id });
+    }
+  }
+
+  // Shares (authenticated)
+  if (path === '/api/shares' && method === 'GET') {
+    const query =
+      user.role === 'admin'
+        ? `SELECT s.id, s.code, s.file_id, s.expires_at, s.views, s.downloads, s.created_at,
+                  (s.password_hash != '') AS has_password, f.original_name, f.size
+           FROM shares s JOIN files f ON f.id = s.file_id ORDER BY s.id DESC LIMIT 200`
+        : `SELECT s.id, s.code, s.file_id, s.expires_at, s.views, s.downloads, s.created_at,
+                  (s.password_hash != '') AS has_password, f.original_name, f.size
+           FROM shares s JOIN files f ON f.id = s.file_id WHERE s.owner_id = ? ORDER BY s.id DESC LIMIT 200`;
+    const stmt = user.role === 'admin' ? db.prepare(query) : db.prepare(query).bind(user.id);
+    const { results } = await stmt.all();
+    return jsonResponse({
+      ok: true,
+      shares: (results || []).map((s) => ({
+        ...s,
+        id: Number(s.id),
+        file_id: Number(s.file_id),
+        size: Number(s.size),
+        views: Number(s.views),
+        downloads: Number(s.downloads),
+        has_password: Boolean(s.has_password),
+        share_url: `/s/${s.code}`,
+      })),
+    });
+  }
+
+  if (path === '/api/shares' && method === 'POST') {
+    const body = await readJson(request);
+    const fileId = Number(body?.file_id || 0);
+    const file = await db.prepare('SELECT id, original_name FROM files WHERE id = ?').bind(fileId).first();
+    if (!file) return jsonResponse({ ok: false, error: '文件不存在' }, 404);
+
+    const password = String(body?.password || '').trim();
+    const passwordHash = password ? await hashPassword(password) : '';
+    const expiresAt = computeExpiry(body?.expires_in);
+    const code = randomCode(8);
+    const now = nowIso();
+
+    const res = await db
+      .prepare(
+        'INSERT INTO shares (code, file_id, owner_id, password_hash, expires_at, views, downloads, created_at) VALUES (?, ?, ?, ?, ?, 0, 0, ?)'
+      )
+      .bind(code, fileId, user.id, passwordHash, expiresAt, now)
+      .run();
+
+    return jsonResponse({
+      ok: true,
+      share: {
+        id: Number(res.meta?.last_row_id || 0),
+        code,
+        file_id: fileId,
+        has_password: Boolean(password),
+        expires_at: expiresAt,
+        share_url: `/s/${code}`,
+        created_at: now,
+      },
+    });
+  }
+
+  const shareDelMatch = path.match(/^\/api\/shares\/(\d+)$/);
+  if (shareDelMatch && method === 'DELETE') {
+    const id = Number(shareDelMatch[1]);
+    const share = await db.prepare('SELECT * FROM shares WHERE id = ?').bind(id).first();
+    if (!share) return jsonResponse({ ok: false, error: '分享不存在' }, 404);
+    if (user.role !== 'admin' && Number(share.owner_id) !== user.id) {
+      return jsonResponse({ ok: false, error: '无权撤销此分享' }, 403);
+    }
+    await db.prepare('DELETE FROM shares WHERE id = ?').bind(id).run();
+    return jsonResponse({ ok: true });
+  }
+
+  // --- Admin Routes ---
+  if (path.startsWith('/api/admin/')) {
+    if (user.role !== 'admin') return jsonResponse({ ok: false, error: '需要管理员权限' }, 403);
+
+    if (path === '/api/admin/stats' && method === 'GET') {
+      const filesStat = await db.prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_size FROM files').first();
+      const usersStat = await db.prepare('SELECT COUNT(*) AS cnt FROM users').first();
+      const sharesStat = await db
+        .prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(views), 0) AS views, COALESCE(SUM(downloads), 0) AS downloads FROM shares')
+        .first();
+      const { results: byChannel } = await db
+        .prepare('SELECT channel_type, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_size FROM files GROUP BY channel_type')
+        .all();
+      return jsonResponse({
+        ok: true,
+        stats: {
+          files: Number(filesStat?.cnt || 0),
+          total_size: Number(filesStat?.total_size || 0),
+          users: Number(usersStat?.cnt || 0),
+          shares: Number(sharesStat?.cnt || 0),
+          views: Number(sharesStat?.views || 0),
+          downloads: Number(sharesStat?.downloads || 0),
+          by_channel: (byChannel || []).map((r) => ({
+            channel_type: r.channel_type,
+            count: Number(r.cnt),
+            size: Number(r.total_size),
+          })),
+        },
+      });
+    }
+
+    // Users CRUD
+    if (path === '/api/admin/users' && method === 'GET') {
+      const { results } = await db
+        .prepare('SELECT id, username, role, enabled, created_at FROM users ORDER BY id ASC')
+        .all();
+      return jsonResponse({
+        ok: true,
+        users: (results || []).map((u) => ({ ...u, id: Number(u.id), enabled: Number(u.enabled) === 1 })),
+      });
+    }
+
+    if (path === '/api/admin/users' && method === 'POST') {
+      const body = await readJson(request);
+      const username = String(body?.username || '').trim();
+      const password = String(body?.password || '');
+      const role = body?.role === 'admin' ? 'admin' : 'user';
+      if (username.length < 2 || password.length < 6) {
+        return jsonResponse({ ok: false, error: '用户名至少 2 位，密码至少 6 位' }, 400);
+      }
+      const exists = await db.prepare('SELECT id FROM users WHERE username = ?').bind(username).first();
+      if (exists) return jsonResponse({ ok: false, error: '用户名已存在' }, 409);
+
+      const passwordHash = await hashPassword(password);
+      const res = await db
+        .prepare('INSERT INTO users (username, password_hash, role, enabled, created_at) VALUES (?, ?, ?, 1, ?)')
+        .bind(username, passwordHash, role, nowIso())
+        .run();
+      return jsonResponse({ ok: true, id: Number(res.meta?.last_row_id || 0), username, role }, 201);
+    }
+
+    const userMatch = path.match(/^\/api\/admin\/users\/(\d+)$/);
+    if (userMatch) {
+      const uid = Number(userMatch[1]);
+      if (method === 'PATCH') {
+        const body = await readJson(request);
+        const existing = await db.prepare('SELECT * FROM users WHERE id = ?').bind(uid).first();
+        if (!existing) return jsonResponse({ ok: false, error: '用户不存在' }, 404);
+        const role = body?.role ? (body.role === 'admin' ? 'admin' : 'user') : existing.role;
+        const enabled = typeof body?.enabled === 'boolean' ? (body.enabled ? 1 : 0) : existing.enabled;
+        const passwordHash = body?.password ? await hashPassword(String(body.password)) : existing.password_hash;
+        await db
+          .prepare('UPDATE users SET role = ?, enabled = ?, password_hash = ? WHERE id = ?')
+          .bind(role, enabled, passwordHash, uid)
+          .run();
+        return jsonResponse({ ok: true });
+      }
+      if (method === 'DELETE') {
+        if (uid === user.id) return jsonResponse({ ok: false, error: '不能删除当前登录管理员' }, 400);
+        await db.prepare('DELETE FROM users WHERE id = ?').bind(uid).run();
+        return jsonResponse({ ok: true });
+      }
+    }
+
+    // Channels CRUD + Test
+    if (path === '/api/admin/channels' && method === 'GET') {
+      const { results } = await db.prepare('SELECT * FROM channels ORDER BY is_default DESC, id ASC').all();
+      return jsonResponse({
+        ok: true,
+        supported_types: SUPPORTED_CHANNEL_TYPES,
+        channels: (results || []).map((r) => {
+          const parsed = parseChannelRow(r);
+          return { ...parsed, config: maskChannelConfig(parsed.type, parsed.config) };
+        }),
+      });
+    }
+
+    if (path === '/api/admin/channels' && method === 'POST') {
+      const body = await readJson(request);
+      const name = String(body?.name || '').trim();
+      const type = String(body?.type || '').trim().toLowerCase();
+      const config = body?.config && typeof body.config === 'object' ? body.config : {};
+      const isDefault = body?.is_default ? 1 : 0;
+      const enabled = body?.enabled === false ? 0 : 1;
+
+      if (!name || !SUPPORTED_CHANNEL_TYPES.includes(type)) {
+        return jsonResponse({ ok: false, error: '请填写渠道名称和有效类型 (r2/telegram/s3/webdav)' }, 400);
+      }
+      if (isDefault) await db.prepare('UPDATE channels SET is_default = 0').run();
+      const res = await db
+        .prepare('INSERT INTO channels (name, type, config_json, is_default, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .bind(name, type, JSON.stringify(config), isDefault, enabled, nowIso())
+        .run();
+      return jsonResponse({ ok: true, id: Number(res.meta?.last_row_id || 0) }, 201);
+    }
+
+    const chanTestMatch = path.match(/^\/api\/admin\/channels\/(\d+)\/test$/);
+    if (chanTestMatch && method === 'POST') {
+      const row = await db.prepare('SELECT * FROM channels WHERE id = ?').bind(Number(chanTestMatch[1])).first();
+      if (!row) return jsonResponse({ ok: false, error: '渠道不存在' }, 404);
+      const result = await testChannel({ env, channel: parseChannelRow(row) });
+      return jsonResponse(result, result.ok ? 200 : 400);
+    }
+
+    const chanMatch = path.match(/^\/api\/admin\/channels\/(\d+)$/);
+    if (chanMatch) {
+      const cid = Number(chanMatch[1]);
+      const existing = await db.prepare('SELECT * FROM channels WHERE id = ?').bind(cid).first();
+      if (!existing) return jsonResponse({ ok: false, error: '渠道不存在' }, 404);
+
+      if (method === 'PATCH') {
+        const body = await readJson(request);
+        const parsed = parseChannelRow(existing);
+        const name = body?.name ? String(body.name).trim() : parsed.name;
+        const enabled = typeof body?.enabled === 'boolean' ? (body.enabled ? 1 : 0) : existing.enabled;
+        const isDefault = typeof body?.is_default === 'boolean' ? (body.is_default ? 1 : 0) : existing.is_default;
+        let nextConfig = parsed.config;
+        if (body?.config && typeof body.config === 'object') {
+          nextConfig = { ...parsed.config };
+          for (const [k, v] of Object.entries(body.config)) {
+            if (typeof v === 'string' && v.includes('****')) continue; // keep masked secrets untouched
+            nextConfig[k] = v;
+          }
+        }
+        if (isDefault) await db.prepare('UPDATE channels SET is_default = 0').run();
+        await db
+          .prepare('UPDATE channels SET name = ?, config_json = ?, is_default = ?, enabled = ? WHERE id = ?')
+          .bind(name, JSON.stringify(nextConfig), isDefault, enabled, cid)
+          .run();
+        return jsonResponse({ ok: true });
+      }
+
+      if (method === 'DELETE') {
+        await db.prepare('DELETE FROM channels WHERE id = ?').bind(cid).run();
+        return jsonResponse({ ok: true });
+      }
+    }
+
+    // Settings (update-file compatible API settings + site title)
+    if (path === '/api/admin/settings' && method === 'GET') {
+      const settings = await getAllSettings(db);
+      return jsonResponse({ ok: true, settings });
+    }
+
+    if (path === '/api/admin/settings' && method === 'PUT') {
+      const body = await readJson(request);
+      if (body?.regen_token) {
+        const newToken = randomHex(24);
+        await setSetting(db, 'api_token', newToken);
+        return jsonResponse({ ok: true, api_token: newToken });
+      }
+      if (body?.api_token !== undefined) {
+        const tok = String(body.api_token).trim();
+        if (tok.length < 12) return jsonResponse({ ok: false, error: 'API Token 长度至少 12 位' }, 400);
+        await setSetting(db, 'api_token', tok);
+      }
+      if (body?.api_enabled !== undefined) {
+        await setSetting(db, 'api_enabled', body.api_enabled ? '1' : '0');
+      }
+      if (body?.api_allowed_ext !== undefined) {
+        const clean = String(body.api_allowed_ext).toLowerCase().replace(/[^a-z0-9,]/g, '');
+        await setSetting(db, 'api_allowed_ext', clean);
+      }
+      if (body?.api_max_mb !== undefined) {
+        const maxMb = Math.max(1, Math.min(1024, Number(body.api_max_mb) || 100));
+        await setSetting(db, 'api_max_mb', String(maxMb));
+      }
+      if (body?.site_title !== undefined) {
+        await setSetting(db, 'site_title', String(body.site_title).trim() || 'Cloudflare-File 私有云盘');
+      }
+      return jsonResponse({ ok: true, settings: await getAllSettings(db) });
+    }
+  }
+
+  return jsonResponse({ ok: false, error: 'Not found' }, 404);
+}
