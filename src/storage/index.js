@@ -8,10 +8,8 @@ import * as onedrive from './onedrive.js';
 import * as gdrive from './gdrive.js';
 import * as aliyundrive from './aliyundrive.js';
 import * as yandex from './yandex.js';
-import * as guangya from './guangya.js';
-import * as wopan from './wopan.js';
-import * as cloud189 from './cloud189.js';
-import * as caiyun from './caiyun.js';
+import * as quark from './quark.js';
+import * as baidu from './baidu.js';
 import * as openlist from './openlist.js';
 
 export const ADAPTERS = {
@@ -23,15 +21,13 @@ export const ADAPTERS = {
   b2: s3,
   minio: s3,
   s3,
-  // Cloud Drives (OpenList ecosystem)
+  // Cloud Drives
   onedrive,
   gdrive,
   yandex,
   aliyundrive,
-  guangya,
-  wopan,
-  cloud189,
-  caiyun,
+  quark,
+  baidu,
   openlist,
   // Community & Protocol Storage
   huggingface,

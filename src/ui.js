@@ -169,7 +169,7 @@ function badgeClass(type) {
   if (type === 'webdav') return 'badge badge-webdav';
   if (type === 'huggingface') return 'badge badge-hf';
   if (type === 'github') return 'badge badge-gh';
-  if (['onedrive', 'gdrive', 'yandex', 'aliyundrive', 'guangya', 'wopan', 'cloud189', 'caiyun', 'openlist'].includes(type)) return 'badge badge-drive';
+  if (['onedrive', 'gdrive', 'yandex', 'aliyundrive', 'quark', 'baidu', 'openlist'].includes(type)) return 'badge badge-drive';
   return 'badge';
 }
 function isEditableFile(name) {
@@ -1601,27 +1601,17 @@ function openChannelModal(existing) {
       return \`<label>Yandex OAuth Token</label><input id="cfYandexTok" type="password" placeholder="\${secretHint || 'y0_...'}">
         <label>存储目录路径（默认 disk:/CloudflareFile）</label><input id="cfRootPath" value="\${esc(cfg.rootPath || 'disk:/CloudflareFile')}" placeholder="disk:/CloudflareFile">\`;
     }
-    if (type === 'guangya') {
-      return \`<label>Access Token（或填写下方 Refresh Token）</label><input id="cfAccessTok" type="password" placeholder="\${secretHint || 'Bearer 后的访问令牌'}">
-        <label>Refresh Token（可选，用于自动刷新）</label><input id="cfRefreshToken" type="password" placeholder="\${secretHint}">
-        <label>Client ID（抓包 X-Client-Id）</label><input id="cfClientId" value="\${esc(cfg.clientId || '')}" placeholder="可选">
-        <label>根目录 ID（留空为根目录）</label><input id="cfRootId" value="\${esc(cfg.rootFolderId || '')}">
-        <label>自定义 API 地址（可选）</label><input id="cfApiBase" value="\${esc(cfg.apiBase || '')}" placeholder="https://api-pan.xunlei.com/drive/v1">\`;
+    if (type === 'quark') {
+      return \`<label>夸克网盘 Cookie（在 pan.quark.cn F12 复制）</label><input id="cfCookie" type="password" placeholder="\${secretHint || '__pus=...'}">
+        <label>根目录 ID（默认 0 为根目录）</label><input id="cfRootId" value="\${esc(cfg.rootFolderId || '0')}">\`;
     }
-    if (type === 'wopan') {
-      return \`<label>联通云盘 Access Token（pan.wo.cn 抓包获取）</label><input id="cfAccessTok" type="password" placeholder="\${secretHint}">
-        <label>根目录 ID（默认 0）</label><input id="cfRootId" value="\${esc(cfg.rootFolderId || '0')}">
-        <label>自定义 API 地址（可选）</label><input id="cfApiBase" value="\${esc(cfg.apiBase || '')}" placeholder="https://panservice.mail.wo.cn/api-file/api/v1">\`;
-    }
-    if (type === 'cloud189') {
-      return \`<label>天翼云盘 COOKIE_LOGIN_USER（F12 → Application → Cookies → cloud.189.cn 复制值，支持直接贴纯值或完整 Cookie）</label><input id="cfCookie" type="password" placeholder="\${secretHint || '直接粘贴 COOKIE_LOGIN_USER 的值'}">
-        <label>根目录 ID（个人云根目录默认 -11）</label><input id="cfRootId" value="\${esc(cfg.rootFolderId || '-11')}">
-        <label>自定义 API 地址（可选）</label><input id="cfApiBase" value="\${esc(cfg.apiBase || '')}" placeholder="https://cloud.189.cn/api/open">\`;
-    }
-    if (type === 'caiyun') {
-      return \`<label>移动云盘 Authorization（yun.139.com F12 抓包 Basic 后的密钥）</label><input id="cfAuth" type="password" placeholder="\${secretHint || 'Basic ...'}">
-        <label>根目录 ID（personal_new 默认 /）</label><input id="cfRootId" value="\${esc(cfg.rootFolderId || '/')}">
-        <label>自定义 API 地址（可选）</label><input id="cfApiBase" value="\${esc(cfg.apiBase || '')}" placeholder="https://personal-kd-njs.yun.139.com/hcy">\`;
+    if (type === 'baidu') {
+      return \`<label>Refresh Token（推荐，可用 OpenList 授权工具获取）</label><input id="cfRefreshToken" type="password" placeholder="\${secretHint}">
+        <label>Access Token（无 Refresh Token 时可直接填）</label><input id="cfAccessTok" type="password" placeholder="\${secretHint || '可选'}">
+        <label>存储目录路径（默认 /apps/CloudflareFile）</label><input id="cfRootPath" value="\${esc(cfg.rootPath || '/apps/CloudflareFile')}" placeholder="/apps/CloudflareFile">
+        <label>OAuth 刷新接口（默认 OpenList 公共接口）</label><input id="cfOauthUrl" value="\${esc(cfg.oauthTokenUrl || 'https://api.oplist.org/alist/baidu/token')}">
+        <label>自定义 AppKey / SecretKey（自建百度开放平台应用时选填）</label>
+        <div class="row"><input id="cfClientId" value="\${esc(cfg.clientId || '')}" placeholder="Client ID (可选)" style="flex:1"><input id="cfClientSecret" type="password" placeholder="\${secretHint || 'Client Secret (可选)'}" style="flex:1"></div>\`;
     }
     if (type === 'openlist') {
       return \`<div class="muted" style="margin-bottom:6px">连接你部署的 OpenList / OpenList-Worker / AList，一键接入百度网盘、夸克、115、123、天翼、PikPak 等 40+ 网盘。</div>
@@ -1666,11 +1656,9 @@ function openChannelModal(existing) {
         <option value="gdrive" \${initType==='gdrive'?'selected':''}>Google Drive</option>
         <option value="yandex" \${initType==='yandex'?'selected':''}>Yandex 云盘</option>
         <option value="aliyundrive" \${initType==='aliyundrive'?'selected':''}>阿里云盘 Open</option>
-        <option value="guangya" \${initType==='guangya'?'selected':''}>光鸭云盘</option>
-        <option value="wopan" \${initType==='wopan'?'selected':''}>中国联通云盘（沃盘）</option>
-        <option value="cloud189" \${initType==='cloud189'?'selected':''}>电信天翼云盘</option>
-        <option value="caiyun" \${initType==='caiyun'?'selected':''}>中国移动云盘（139）</option>
-        <option value="openlist" \${initType==='openlist'?'selected':''}>OpenList / AList（百度/夸克/115/123 等）</option>
+        <option value="quark" \${initType==='quark'?'selected':''}>夸克网盘</option>
+        <option value="baidu" \${initType==='baidu'?'selected':''}>百度网盘</option>
+        <option value="openlist" \${initType==='openlist'?'selected':''}>OpenList / AList（115/123 等）</option>
       </optgroup>
       <optgroup label="社区与协议存储">
         <option value="huggingface" \${initType==='huggingface'?'selected':''}>Hugging Face（私有库自动建库）</option>
@@ -1687,7 +1675,7 @@ function openChannelModal(existing) {
       <button class="btn" id="chSave">保存</button>
     </div>
   \`);
-  const defaultQuotas = { r2: '10', oss: '0', cos: '50', obs: '0', b2: '10', minio: '0', s3: '0', onedrive: '1024', gdrive: '15', yandex: '10', aliyundrive: '0', guangya: '2048', wopan: '0', cloud189: '0', caiyun: '0', openlist: '0', huggingface: '100', github: '1', telegram: '0', webdav: '0' };
+  const defaultQuotas = { r2: '10', oss: '0', cos: '50', obs: '0', b2: '10', minio: '0', s3: '0', onedrive: '1024', gdrive: '15', yandex: '10', aliyundrive: '0', quark: '0', baidu: '0', openlist: '0', huggingface: '100', github: '1', telegram: '0', webdav: '0' };
   if (!isEdit) {
     $('#chType').onchange = (e) => {
       $('#chFields').innerHTML = buildFields(e.target.value);
@@ -1703,10 +1691,8 @@ function openChannelModal(existing) {
     else if (type === 'gdrive') config = { clientId: $('#cfClientId').value.trim(), clientSecret: $('#cfClientSecret').value.trim(), refreshToken: $('#cfRefreshToken').value.trim(), folderId: $('#cfFolderId').value.trim() };
     else if (type === 'aliyundrive') config = { refreshToken: $('#cfRefreshToken').value.trim(), driveType: $('#cfAliDrive').value, rootFolderId: $('#cfAliRoot').value.trim() || 'root', oauthTokenUrl: $('#cfOauthUrl').value.trim(), clientId: $('#cfClientId').value.trim(), clientSecret: $('#cfClientSecret').value.trim() };
     else if (type === 'yandex') config = { token: $('#cfYandexTok').value.trim(), rootPath: $('#cfRootPath').value.trim() || 'disk:/CloudflareFile' };
-    else if (type === 'guangya') config = { accessToken: $('#cfAccessTok').value.trim(), refreshToken: $('#cfRefreshToken').value.trim(), clientId: $('#cfClientId').value.trim(), rootFolderId: $('#cfRootId').value.trim(), apiBase: $('#cfApiBase').value.trim() };
-    else if (type === 'wopan') config = { accessToken: $('#cfAccessTok').value.trim(), rootFolderId: $('#cfRootId').value.trim() || '0', apiBase: $('#cfApiBase').value.trim() };
-    else if (type === 'cloud189') config = { cookie: $('#cfCookie').value.trim(), rootFolderId: $('#cfRootId').value.trim() || '-11', apiBase: $('#cfApiBase').value.trim() };
-    else if (type === 'caiyun') config = { authorization: $('#cfAuth').value.trim(), rootFolderId: $('#cfRootId').value.trim() || '/', apiBase: $('#cfApiBase').value.trim() };
+    else if (type === 'quark') config = { cookie: $('#cfCookie').value.trim(), rootFolderId: $('#cfRootId').value.trim() || '0' };
+    else if (type === 'baidu') config = { refreshToken: $('#cfRefreshToken').value.trim(), accessToken: $('#cfAccessTok').value.trim(), rootPath: $('#cfRootPath').value.trim() || '/apps/CloudflareFile', oauthTokenUrl: $('#cfOauthUrl').value.trim(), clientId: $('#cfClientId').value.trim(), clientSecret: $('#cfClientSecret').value.trim() };
     else if (type === 'openlist') config = { url: $('#cfOlUrl').value.trim(), mountPath: $('#cfOlMount').value.trim() || '/', token: $('#cfOlToken').value.trim(), username: $('#cfUser').value.trim(), password: $('#cfPass').value, dirPassword: $('#cfDirPass').value };
     else if (type === 'github') config = { token: $('#cfGhToken').value.trim(), repo: $('#cfGhRepo').value.trim(), branch: $('#cfGhBranch').value.trim() || 'main', prefix: $('#cfPrefix').value.trim() };
     else if (type === 'telegram') config = { botToken: $('#cfBotToken').value.trim(), chatId: $('#cfChatId').value.trim(), apiBase: $('#cfApiBase').value.trim() };

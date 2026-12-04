@@ -1,0 +1,164 @@
+// 百度网盘 Open Platform API (pan.baidu.com xpan + pcs)
+
+const PAN_API = 'https://pan.baidu.com/rest/2.0/xpan';
+const PCS_API = 'https://d.pcs.baidu.com/rest/2.0/pcs';
+
+async function getAccessToken(cfg) {
+  if (cfg.accessToken && String(cfg.accessToken).trim() && !cfg.refreshToken) {
+    return String(cfg.accessToken).trim();
+  }
+  if (cfg.refreshToken) {
+    if (cfg.clientId && cfg.clientSecret) {
+      const qs = new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: String(cfg.refreshToken).trim(),
+        client_id: String(cfg.clientId).trim(),
+        client_secret: String(cfg.clientSecret).trim(),
+      });
+      const res = await fetch(`https://openapi.baidu.com/oauth/2.0/token?${qs.toString()}`);
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.access_token) return data.access_token;
+      throw new Error(`百度网盘刷新 Token 失败: ${data.error_description || data.error || res.status}`);
+    }
+    const tokenUrl = String(cfg.oauthTokenUrl || 'https://api.oplist.org/alist/baidu/token').trim();
+    const res = await fetch(tokenUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: String(cfg.refreshToken).trim() }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (res.ok && data.access_token) return data.access_token;
+    if (cfg.accessToken && String(cfg.accessToken).trim()) return String(cfg.accessToken).trim();
+    throw new Error(`百度网盘刷新 Token 失败: ${data.error_description || data.error || res.status}`);
+  }
+  throw new Error('百度网盘缺少 Access Token 或 Refresh Token');
+}
+
+function buildRemotePath(cfg, key) {
+  const root = '/' + String(cfg.rootPath || '/apps/CloudflareFile').replace(/^\/+|\/+$/g, '');
+  const cleanKey = String(key || '').replace(/^\/+/, '');
+  return root === '/' ? `/${cleanKey}` : `${root}/${cleanKey}`;
+}
+
+export async function upload({ channel, key, bytes, mimeType }) {
+  const cfg = channel.config;
+  const token = await getAccessToken(cfg);
+  const remotePath = buildRemotePath(cfg, key);
+
+  // 1. Precreate
+  const preRes = await fetch(`${PAN_API}/file?method=precreate&access_token=${encodeURIComponent(token)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      path: remotePath,
+      size: String(bytes.byteLength),
+      isdir: '0',
+      autoinit: '1',
+      rtype: '3',
+      block_list: JSON.stringify(['5910a591dd8fc18c32a8f3df4fdc1761']),
+    }),
+  });
+  const pre = await preRes.json().catch(() => ({}));
+  if (!preRes.ok || (pre.errno && pre.errno !== 0)) {
+    throw new Error(`百度网盘预创建失败 (${pre.errno || preRes.status}): ${pre.errmsg || ''}`);
+  }
+
+  // 2. Upload slice via superfile2
+  const fd = new FormData();
+  fd.append('file', new Blob([bytes], { type: mimeType || 'application/octet-stream' }), key);
+  const upQs = new URLSearchParams({
+    method: 'upload',
+    access_token: token,
+    type: 'tmpfile',
+    path: remotePath,
+    uploadid: pre.uploadid || '',
+    partseq: '0',
+  });
+  const upRes = await fetch(`${PCS_API}/superfile2?${upQs.toString()}`, { method: 'POST', body: fd });
+  const upData = await upRes.json().catch(() => ({}));
+  if (!upRes.ok || !upData.md5) {
+    throw new Error(`百度网盘分片上传失败 (${upData.error_code || upRes.status}): ${upData.error_msg || ''}`);
+  }
+
+  // 3. Create (finalize)
+  const createRes = await fetch(`${PAN_API}/file?method=create&access_token=${encodeURIComponent(token)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      path: remotePath,
+      size: String(bytes.byteLength),
+      isdir: '0',
+      uploadid: pre.uploadid || '',
+      rtype: '3',
+      block_list: JSON.stringify([upData.md5]),
+    }),
+  });
+  const created = await createRes.json().catch(() => ({}));
+  if (!createRes.ok || (created.errno && created.errno !== 0) || !created.fs_id) {
+    throw new Error(`百度网盘合并文件失败 (${created.errno || createRes.status}): ${created.errmsg || ''}`);
+  }
+
+  return { storageKey: String(created.fs_id), meta: { path: created.path || remotePath } };
+}
+
+export async function download({ channel, storageKey, request }) {
+  const cfg = channel.config;
+  const token = await getAccessToken(cfg);
+  const qs = new URLSearchParams({
+    method: 'filemetas',
+    access_token: token,
+    fsids: JSON.stringify([Number(storageKey) || storageKey]),
+    dlink: '1',
+  });
+  const metaRes = await fetch(`${PAN_API}/multimedia?${qs.toString()}`);
+  const meta = await metaRes.json().catch(() => ({}));
+  const dlink = meta.list?.[0]?.dlink;
+  if (!metaRes.ok || !dlink) return null;
+
+  const headers = { 'User-Agent': 'pan.baidu.com' };
+  const range = request?.headers?.get('Range');
+  if (range) headers.Range = range;
+  const sep = dlink.includes('?') ? '&' : '?';
+  const fileRes = await fetch(`${dlink}${sep}access_token=${encodeURIComponent(token)}`, {
+    method: 'GET',
+    headers,
+    redirect: 'follow',
+  });
+  if (!fileRes.ok && fileRes.status !== 206) throw new Error(`百度网盘下载失败 (${fileRes.status})`);
+  const outHeaders = {};
+  if (fileRes.headers.get('Content-Range')) outHeaders['Content-Range'] = fileRes.headers.get('Content-Range');
+  return {
+    body: fileRes.body,
+    size: Number(fileRes.headers.get('Content-Length') || meta.list?.[0]?.size || 0) || undefined,
+    mimeType: fileRes.headers.get('Content-Type') || 'application/octet-stream',
+    status: fileRes.status,
+    headers: outHeaders,
+  };
+}
+
+export async function remove({ channel, meta }) {
+  const cfg = channel.config;
+  if (!meta?.path) return;
+  try {
+    const token = await getAccessToken(cfg);
+    await fetch(`${PAN_API}/file?method=filemanager&access_token=${encodeURIComponent(token)}&opera=delete`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ async: '2', filelist: JSON.stringify([meta.path]) }),
+    });
+  } catch {}
+}
+
+export async function test({ channel }) {
+  const cfg = channel.config;
+  if (!cfg.accessToken && !cfg.refreshToken) {
+    return { ok: false, message: '请填写百度网盘 Refresh Token 或 Access Token' };
+  }
+  const token = await getAccessToken(cfg);
+  const res = await fetch(`${PAN_API}/nas?method=uinfo&access_token=${encodeURIComponent(token)}`);
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || (data.errno && data.errno !== 0)) {
+    return { ok: false, message: `百度网盘连接失败 (${data.errno || res.status}): ${data.errmsg || ''}` };
+  }
+  return { ok: true, message: `百度网盘 (${data.baidu_name || data.netdisk_name || 'OK'}) 连接正常` };
+}
