@@ -1,5 +1,8 @@
 // Microsoft OneDrive / SharePoint (Graph API v1.0, supports Global & 21Vianet China)
 
+const tokenCache = new Map(); // cacheKey -> { token, exp }
+const dlUrlCache = new Map(); // cacheKey -> { url, exp }
+
 function endpoints(cfg) {
   if (cfg.region === 'cn') {
     return {
@@ -17,6 +20,11 @@ async function getAccessToken(cfg) {
   if (!cfg.clientId || !cfg.clientSecret || !cfg.refreshToken) {
     throw new Error('OneDrive channel requires clientId, clientSecret, and refreshToken.');
   }
+  const cacheKey = `${cfg.region || 'global'}:${cfg.clientId}:${String(cfg.refreshToken).slice(-12)}`;
+  const cached = tokenCache.get(cacheKey);
+  if (cached && cached.exp > Date.now()) {
+    return cached.token;
+  }
   const { auth } = endpoints(cfg);
   const body = new URLSearchParams({
     client_id: String(cfg.clientId).trim(),
@@ -33,6 +41,8 @@ async function getAccessToken(cfg) {
   if (!res.ok || !data.access_token) {
     throw new Error(`OneDrive token refresh failed: ${data.error_description || data.error || res.status}`);
   }
+  const ttlMs = Math.max(60, (Number(data.expires_in) || 3600) - 120) * 1000;
+  tokenCache.set(cacheKey, { token: data.access_token, exp: Date.now() + ttlMs });
   return data.access_token;
 }
 
@@ -100,20 +110,58 @@ export async function upload({ channel, key, bytes, mimeType }) {
 
 export async function download({ channel, storageKey, meta, request }) {
   const cfg = channel.config;
+  const range = request?.headers?.get('Range');
+  const dlKey = `${channel.id || 0}:${meta?.itemId || storageKey}`;
+
+  // Fast path: reuse cached Microsoft CDN download URL (eliminates OAuth + Graph hop per Range chunk)
+  const cachedDl = dlUrlCache.get(dlKey);
+  if (cachedDl && cachedDl.exp > Date.now()) {
+    const cdnHeaders = range ? { Range: range } : {};
+    const cdnRes = await fetch(cachedDl.url, { method: 'GET', headers: cdnHeaders, redirect: 'follow' });
+    if (cdnRes.ok || cdnRes.status === 206) {
+      const outHeaders = {};
+      if (cdnRes.headers.get('Content-Range')) outHeaders['Content-Range'] = cdnRes.headers.get('Content-Range');
+      if (cdnRes.headers.get('Accept-Ranges')) outHeaders['Accept-Ranges'] = cdnRes.headers.get('Accept-Ranges');
+      return {
+        body: cdnRes.body,
+        size: Number(cdnRes.headers.get('Content-Length') || 0) || undefined,
+        mimeType: cdnRes.headers.get('Content-Type') || 'application/octet-stream',
+        status: cdnRes.status,
+        headers: outHeaders,
+      };
+    }
+    dlUrlCache.delete(dlKey);
+  }
+
   const token = await getAccessToken(cfg);
   const { graph } = endpoints(cfg);
-  const headers = { Authorization: `Bearer ${token}` };
-  const range = request?.headers?.get('Range');
-  if (range) headers.Range = range;
-
   const itemUrl = meta?.itemId
     ? `${graph}/me/drive/items/${encodeURIComponent(meta.itemId)}/content`
     : `${graph}/me/drive/root:/${encodeGraphPath(storageKey)}:/content`;
-  const res = await fetch(itemUrl, { method: 'GET', headers, redirect: 'follow' });
+
+  // Capture 302 Location to cache direct CDN URL for subsequent Range chunks
+  const probe = await fetch(itemUrl, {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}`, ...(range ? { Range: range } : {}) },
+    redirect: 'manual',
+  });
+  if (probe.status === 404) return null;
+
+  const location = probe.headers.get('Location');
+  let res = probe;
+  if (location && (probe.status === 301 || probe.status === 302 || probe.status === 307)) {
+    dlUrlCache.set(dlKey, { url: location, exp: Date.now() + 10 * 60 * 1000 });
+    res = await fetch(location, {
+      method: 'GET',
+      headers: range ? { Range: range } : {},
+      redirect: 'follow',
+    });
+  }
   if (res.status === 404) return null;
   if (!res.ok && res.status !== 206) throw new Error(`OneDrive download failed (${res.status})`);
   const outHeaders = {};
   if (res.headers.get('Content-Range')) outHeaders['Content-Range'] = res.headers.get('Content-Range');
+  if (res.headers.get('Accept-Ranges')) outHeaders['Accept-Ranges'] = res.headers.get('Accept-Ranges');
   return {
     body: res.body,
     size: Number(res.headers.get('Content-Length') || 0) || undefined,

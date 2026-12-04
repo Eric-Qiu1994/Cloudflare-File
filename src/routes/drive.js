@@ -888,10 +888,24 @@ export async function handleApiRoute(request, env, url) {
         .prepare('INSERT OR REPLACE INTO upload_parts (session_id, part_number, etag, size, item_id) VALUES (?, ?, ?, ?, ?)')
         .bind(sess.id, Number(part.partNumber), String(part.etag), partBytesLen || Number(sess.chunk_size), part.itemId || '')
         .run();
-      await db.prepare('UPDATE upload_sessions SET updated_at = ? WHERE id = ?').bind(nowIso(), sess.id).run();
     }
 
-    return jsonResponse({ ok: true, partNumber: part.partNumber, etag: part.etag });
+    return jsonResponse({ ok: true, partNumber: part.partNumber, etag: part.etag, itemId: part.itemId || '' });
+  }
+
+  // Lightweight checkpoint marker for direct browser-to-OneDrive chunk PUTs (non-blocking)
+  if (path === '/api/files/multipart/mark' && method === 'POST') {
+    const body = await readJson(request);
+    const sessionId = Number(body?.session_id || 0);
+    const partNumber = Number(body?.part_number || 0);
+    if (sessionId <= 0 || partNumber < 1) return jsonResponse({ ok: false, error: '无效参数' }, 400);
+    const sess = await db.prepare('SELECT id, chunk_size FROM upload_sessions WHERE id = ? AND owner_id = ?').bind(sessionId, user.id).first();
+    if (!sess) return jsonResponse({ ok: false, error: '会话不存在' }, 404);
+    await db
+      .prepare('INSERT OR REPLACE INTO upload_parts (session_id, part_number, etag, size, item_id) VALUES (?, ?, ?, ?, ?)')
+      .bind(sess.id, partNumber, String(body?.etag || `part-${partNumber}`), Number(body?.size || sess.chunk_size), String(body?.item_id || ''))
+      .run();
+    return jsonResponse({ ok: true });
   }
 
   if (path === '/api/files/multipart/complete' && method === 'POST') {

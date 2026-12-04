@@ -505,11 +505,14 @@ async function resolveConflict(filename, folderId, batchPolicy) {
   return { action: 'upload', filename: choice.newName, overwriteId: 0 };
 }
 
-function xhrUpload(url, { method = 'POST', body, onProgress, onRegisterAbort }) {
+function xhrUpload(url, { method = 'POST', body, headers, withCredentials = true, onProgress, onRegisterAbort }) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open(method, url, true);
-    xhr.withCredentials = true;
+    xhr.withCredentials = withCredentials;
+    if (headers) {
+      for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
+    }
     if (onRegisterAbort) onRegisterAbort(() => xhr.abort());
     xhr.upload.onprogress = (e) => {
       if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total);
@@ -840,9 +843,9 @@ window.removeSelectedTransfers = () => { removeTxList((t) => t.selected); };
 
 async function runSingleTransfer(tx, batchPolicy, folderCtx) {
   const CHUNK_THRESHOLD = 10 * 1024 * 1024;
-  // OneDrive requires sequential parts -> use 20MB (64 * 320KiB) chunks for high speed;
+  // OneDrive requires sequential parts -> use 30MB (96 * 320KiB) chunks + direct browser PUT to eliminate proxy pause;
   // R2 & S3 support 4-thread parallel uploads -> use 5MB chunks for smooth parallelism & resume
-  const DEFAULT_CHUNK_SIZE = tx.channelType === 'onedrive' ? 20 * 1024 * 1024 : 5 * 1024 * 1024;
+  const DEFAULT_CHUNK_SIZE = tx.channelType === 'onedrive' ? 30 * 1024 * 1024 : 5 * 1024 * 1024;
   const CHUNK_CONCURRENCY = tx.channelType === 'onedrive' ? 1 : 4;
 
   let targetFolderId = tx.baseFolderId;
@@ -922,11 +925,47 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
       };
 
       let sessionExpired = false;
+      let odForceProxy = false;
       try {
         await runConcurrentPool(pendingParts, CHUNK_CONCURRENCY, async ({ partNum, start, end }) => {
           if (tx.status !== 'uploading') throw Object.assign(new Error('ABORTED'), { aborted: true });
           const chunk = file.slice(start, end);
           refreshProgress();
+
+          // OneDrive fast path: PUT directly from browser -> OneDrive uploadUrl (single hop, zero Worker relay wait!)
+          if (tx.channelType === 'onedrive' && !odForceProxy && /^https:\\/\\//i.test(mp.upload_id || '')) {
+            try {
+              const directRes = await xhrUploadWithRetry(tx, mp.upload_id, {
+                method: 'PUT',
+                withCredentials: false,
+                headers: { 'Content-Range': \`bytes \${start}-\${end - 1}/\${file.size}\` },
+                body: chunk,
+                onProgress: (loaded) => {
+                  inFlightBytes.set(partNum, loaded);
+                  refreshProgress();
+                },
+              }, 2);
+              inFlightBytes.delete(partNum);
+              const itemId = directRes?.id || '';
+              const etag = itemId || \`od-part-\${partNum}\`;
+              mp.partsMap.set(partNum, { partNumber: partNum, etag, itemId });
+              completedBytes += end - start;
+              refreshProgress();
+              // Fire-and-forget D1 checkpoint so next chunk starts IMMEDIATELY with 0ms pause
+              if (mp.session_id) {
+                fetch('/api/files/multipart/mark', {
+                  method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ session_id: mp.session_id, part_number: partNum, etag, size: end - start, item_id: itemId })
+                }).catch(() => {});
+              }
+              return;
+            } catch (directErr) {
+              if (directErr?.aborted || directErr?.status === 404 || directErr?.status === 410) throw directErr;
+              // Fallback to Worker proxy if browser CORS blocks direct PUT
+              odForceProxy = true;
+            }
+          }
+
           const pQs = new URLSearchParams({
             session_id: String(mp.session_id || 0),
             upload_id: mp.upload_id,
@@ -942,13 +981,13 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
             },
           });
           inFlightBytes.delete(partNum);
-          mp.partsMap.set(Number(pRes.partNumber), { partNumber: Number(pRes.partNumber), etag: pRes.etag });
+          mp.partsMap.set(Number(pRes.partNumber), { partNumber: Number(pRes.partNumber), etag: pRes.etag, itemId: pRes.itemId || '' });
           completedBytes += end - start;
           refreshProgress();
         });
       } catch (err) {
         abortAllTxRequests(tx);
-        if ((err?.expired || err?.status === 404) && restartTry === 0) {
+        if ((err?.expired || err?.status === 404 || err?.status === 410) && restartTry === 0) {
           tx.mpState = null;
           tx.loaded = 0;
           sessionExpired = true;
