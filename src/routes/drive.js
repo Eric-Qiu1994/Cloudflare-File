@@ -110,6 +110,70 @@ async function getFolderBreadcrumbs(db, folderId) {
   return crumbs;
 }
 
+const MAX_SERVER_COPY_BYTES = 80 * 1024 * 1024; // Worker 128MB memory safety ceiling
+
+async function copySingleFileToChannel({ db, env, user, fileRow, targetChannel, targetFolderId }) {
+  if (Number(fileRow.size || 0) > MAX_SERVER_COPY_BYTES) {
+    throw new Error('单文件超过 80 MB，受 Cloudflare Workers 内存限制暂不支持服务端直接跨渠道复制');
+  }
+  const srcChannel = await resolveFileChannel(db, env, fileRow);
+  const downloaded = await downloadFromChannel({ env, channel: srcChannel, fileRow, request: null });
+  if (!downloaded) throw new Error('原存储渠道中未找到该文件');
+
+  const bytes = new Uint8Array(await new Response(downloaded.body).arrayBuffer());
+  if (bytes.byteLength > MAX_SERVER_COPY_BYTES) {
+    throw new Error('单文件超过 80 MB，暂不支持服务端直接跨渠道复制');
+  }
+
+  const savedName = generateSavedName(fileRow.original_name);
+  const mime = fileRow.mime_type || downloaded.mimeType || 'application/octet-stream';
+  const stored = await uploadToChannel({
+    env,
+    channel: targetChannel,
+    key: savedName,
+    bytes,
+    filename: fileRow.original_name,
+    mimeType: mime,
+  });
+
+  const now = nowIso();
+  const res = await db
+    .prepare(
+      `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      fileRow.original_name,
+      savedName,
+      bytes.byteLength,
+      mime,
+      targetFolderId,
+      user.id,
+      targetChannel.id,
+      targetChannel.type,
+      stored.storageKey,
+      JSON.stringify(stored.meta || {}),
+      now
+    )
+    .run();
+
+  const newId = Number(res.meta?.last_row_id || 0);
+  return {
+    id: newId,
+    original_name: fileRow.original_name,
+    saved_name: savedName,
+    size: bytes.byteLength,
+    mime_type: mime,
+    folder_id: targetFolderId,
+    channel_id: targetChannel.id,
+    channel_type: targetChannel.type,
+    channel_name: targetChannel.name,
+    direct_enabled: false,
+    url: `file/${newId}/${encodeURIComponent(fileRow.original_name)}`,
+    created_at: now,
+  };
+}
+
 export async function handleApiRoute(request, env, url) {
   const db = env.DB;
   const path = url.pathname;
@@ -347,6 +411,81 @@ export async function handleApiRoute(request, env, url) {
       .bind(name, parentId, user.id, nowIso())
       .run();
     return jsonResponse({ ok: true, id: Number(res.meta?.last_row_id || 0), name, parent_id: parentId }, 201);
+  }
+
+  const folderCopyMatch = path.match(/^\/api\/folders\/(\d+)\/copy$/);
+  if (folderCopyMatch && method === 'POST') {
+    const srcFolderId = Number(folderCopyMatch[1]);
+    const srcFolder = await db.prepare('SELECT * FROM folders WHERE id = ?').bind(srcFolderId).first();
+    if (!srcFolder) return jsonResponse({ ok: false, error: '源文件夹不存在' }, 404);
+
+    const body = await readJson(request);
+    const targetChannelId = body?.channel_id ? Number(body.channel_id) : null;
+    const targetParentId =
+      body && Object.prototype.hasOwnProperty.call(body, 'parent_id')
+        ? (body.parent_id ? Number(body.parent_id) || null : null)
+        : (srcFolder.parent_id ? Number(srcFolder.parent_id) : null);
+
+    // Prevent copying a folder into itself or one of its descendants
+    if (targetParentId) {
+      let cur = targetParentId;
+      let guard = 0;
+      while (cur && guard++ < 30) {
+        if (cur === srcFolderId) {
+          return jsonResponse({ ok: false, error: '不能将文件夹复制到自身或其子目录中' }, 400);
+        }
+        const row = await db.prepare('SELECT parent_id FROM folders WHERE id = ?').bind(cur).first();
+        cur = row?.parent_id ? Number(row.parent_id) : null;
+      }
+    }
+
+    let targetChannel;
+    try {
+      targetChannel = await resolveUploadChannel(db, env, targetChannelId);
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message }, 400);
+    }
+
+    const sameParent = (targetParentId || null) === (srcFolder.parent_id ? Number(srcFolder.parent_id) : null);
+    const rootCopyName = sameParent ? `${srcFolder.name} (副本)` : srcFolder.name;
+    let copiedFolders = 0;
+    let copiedFiles = 0;
+    const failed = [];
+
+    const cloneRecursive = async (folderId, destParentId, overrideName = null) => {
+      const folder = await db.prepare('SELECT * FROM folders WHERE id = ?').bind(folderId).first();
+      if (!folder) return;
+      const ins = await db
+        .prepare('INSERT INTO folders (name, parent_id, owner_id, created_at) VALUES (?, ?, ?, ?)')
+        .bind(overrideName || folder.name, destParentId, user.id, nowIso())
+        .run();
+      const newFolderId = Number(ins.meta?.last_row_id || 0);
+      copiedFolders++;
+
+      const { results: files } = await db.prepare('SELECT * FROM files WHERE folder_id = ? ORDER BY id ASC').bind(folderId).all();
+      for (const fi of files || []) {
+        try {
+          await copySingleFileToChannel({ db, env, user, fileRow: fi, targetChannel, targetFolderId: newFolderId });
+          copiedFiles++;
+        } catch (err) {
+          failed.push({ id: Number(fi.id), name: fi.original_name, error: err.message || '复制失败' });
+        }
+      }
+
+      const { results: children } = await db.prepare('SELECT id FROM folders WHERE parent_id = ? ORDER BY id ASC').bind(folderId).all();
+      for (const ch of children || []) {
+        await cloneRecursive(Number(ch.id), newFolderId);
+      }
+    };
+
+    await cloneRecursive(srcFolderId, targetParentId, rootCopyName);
+    return jsonResponse({
+      ok: true,
+      copied_folders: copiedFolders,
+      copied_files: copiedFiles,
+      failed,
+      target_channel: { id: targetChannel.id, name: targetChannel.name, type: targetChannel.type },
+    });
   }
 
   const folderDelMatch = path.match(/^\/api\/folders\/(\d+)$/);
@@ -1345,13 +1484,40 @@ export async function handleApiRoute(request, env, url) {
     });
   }
 
-  // Download, preview, edit content, update metadata, or delete file
-  const fileActionMatch = path.match(/^\/api\/files\/(\d+)(?:\/(download|content))?$/);
+  // Download, preview, edit content, copy across channels, update metadata, or delete file
+  const fileActionMatch = path.match(/^\/api\/files\/(\d+)(?:\/(download|content|copy))?$/);
   if (fileActionMatch) {
     const id = Number(fileActionMatch[1]);
     const sub = fileActionMatch[2] || '';
     const row = await db.prepare('SELECT * FROM files WHERE id = ?').bind(id).first();
     if (!row) return jsonResponse({ ok: false, error: '文件不存在' }, 404);
+
+    if (sub === 'copy' && method === 'POST') {
+      const body = await readJson(request);
+      const targetChannelId = body?.channel_id ? Number(body.channel_id) : null;
+      const targetFolderId =
+        body && Object.prototype.hasOwnProperty.call(body, 'folder_id')
+          ? (body.folder_id ? Number(body.folder_id) || null : null)
+          : (row.folder_id ? Number(row.folder_id) : null);
+
+      if (targetFolderId) {
+        const tf = await db.prepare('SELECT id FROM folders WHERE id = ?').bind(targetFolderId).first();
+        if (!tf) return jsonResponse({ ok: false, error: '目标文件夹不存在' }, 404);
+      }
+      let targetChannel;
+      try {
+        targetChannel = await resolveUploadChannel(db, env, targetChannelId);
+      } catch (err) {
+        return jsonResponse({ ok: false, error: err.message }, 400);
+      }
+      try {
+        const copied = await copySingleFileToChannel({ db, env, user, fileRow: row, targetChannel, targetFolderId });
+        return jsonResponse({ ok: true, file: copied }, 201);
+      } catch (err) {
+        const isBig = /超过 80 MB/.test(err.message || '');
+        return jsonResponse({ ok: false, error: err.message || '复制文件失败' }, isBig ? 413 : 502);
+      }
+    }
 
     if (sub === 'content' && method === 'PUT') {
       if (user.role !== 'admin' && row.owner_id && Number(row.owner_id) !== user.id) {

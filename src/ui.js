@@ -365,11 +365,16 @@ function renderDrive() {
       <td class="hide-sm">-</td>
       <td class="hide-sm">-</td>
       <td class="hide-sm muted">\${esc(f.created_at)}</td>
-      <td><button class="btn btn-sm btn-danger" onclick="delFolder(\${f.id})">删除</button></td>
+      <td>
+        <div class="row" style="gap:5px">
+          <button class="btn btn-sm btn-ghost" onclick="openCopyModal('folder', \${f.id}, '\${esc(f.name)}', \${f.parent_id || 'null'}, null)">复制</button>
+          <button class="btn btn-sm btn-danger" onclick="delFolder(\${f.id})">删除</button>
+        </div>
+      </td>
     </tr>\`),
     ...S.files.map((f) => \`<tr class="file-row" draggable="true" ondragstart="dragFileStart(event, \${f.id})">
       <td><span class="muted" style="margin-right:6px" title="拖动可移动到其他文件夹">⋮⋮</span><strong>\${esc(f.original_name)}</strong>\${f.direct_enabled ? '<span class="badge badge-on">直链已开</span>' : ''}</td>
-      <td class="hide-sm"><span class="\${badgeClass(f.channel_type)}">\${esc(f.channel_type)}</span></td>
+      <td class="hide-sm"><span class="\${badgeClass(f.channel_type)}" title="\${esc(f.channel_type)}" style="text-transform:none">\${esc(f.channel_name || f.channel_type)}</span></td>
       <td class="hide-sm">\${fmtSize(f.size)}</td>
       <td class="hide-sm muted">\${esc(f.created_at)}</td>
       <td>
@@ -377,6 +382,7 @@ function renderDrive() {
           <button class="btn btn-sm btn-ghost" onclick="previewRemote('\${esc(f.original_name)}','\${esc(f.mime_type)}','/api/files/\${f.id}/download?inline=1')">预览</button>
           \${isEditableFile(f.original_name) ? \`<button class="btn btn-sm btn-ghost" onclick="openEditFileModal(\${f.id}, '\${esc(f.original_name)}')">编辑</button>\` : ''}
           <a class="btn btn-sm btn-ghost" href="/api/files/\${f.id}/download" style="text-decoration:none">下载</a>
+          <button class="btn btn-sm btn-ghost" onclick="openCopyModal('file', \${f.id}, '\${esc(f.original_name)}', \${f.folder_id || 'null'}, \${f.channel_id || 'null'})">复制</button>
           <button class="btn btn-sm btn-ghost" onclick="openMoveModal(\${f.id}, '\${esc(f.original_name)}', \${f.folder_id || 'null'})">移动</button>
           \${f.direct_enabled
             ? \`<button class="btn btn-sm btn-ghost" onclick="copyText(location.origin + '/' + '\${esc(f.url)}')">复制直链</button><button class="btn btn-sm btn-ghost" onclick="toggleDirect(\${f.id}, false)">关闭直链</button>\`
@@ -1588,6 +1594,73 @@ window.openMoveModal = async (fileId, name, currentFolderId) => {
       const v = $('#moveTarget').value;
       closeModal();
       await moveFileTo(fileId, v ? Number(v) : null);
+    };
+  } catch (e) { toast(e.message); }
+};
+
+window.openCopyModal = async (kind, id, name, currentParentId, currentChannelId) => {
+  try {
+    const data = await api('/api/folders/all');
+    const all = data.folders || [];
+    const byId = new Map(all.map((f) => [f.id, f]));
+    const fullPath = (f) => {
+      const parts = [f.name];
+      let p = f.parent_id, g = 0;
+      while (p && byId.has(p) && g++ < 20) {
+        const pf = byId.get(p);
+        parts.unshift(pf.name);
+        p = pf.parent_id;
+      }
+      return parts.join(' / ');
+    };
+    const folderOpts = ['<option value="">/ 根目录</option>'].concat(
+      all
+        .filter((f) => !(kind === 'folder' && f.id === id))
+        .map((f) => \`<option value="\${f.id}" \${currentParentId===f.id?'selected':''}>📁 \${esc(fullPath(f))}</option>\`)
+    ).join('');
+    const chanOpts = (S.channels || []).map((c) => {
+      const isSame = currentChannelId && Number(currentChannelId) === c.id;
+      return \`<option value="\${c.id}" \${!isSame && c.is_default ? 'selected' : ''}>\${esc(c.name)} [\${c.type.toUpperCase()}]\${isSame ? ' (当前渠道)' : ''}</option>\`;
+    }).join('');
+    openModal(\`
+      <h3 style="margin:0 0 10px">📋 复制\${kind === 'folder' ? '文件夹' : '文件'}：\${esc(name)}</h3>
+      <label>选择目标存储渠道（可跨网盘/对象存储复制）</label>
+      <select id="copyChannel">\${chanOpts || '<option value="">默认存储渠道</option>'}</select>
+      <label>选择目标目录</label>
+      <select id="copyFolder">\${folderOpts}</select>
+      <div class="muted" style="margin-top:8px">将从原存储读取并写入所选目标存储渠道（单文件建议 ≤ 80 MB）。</div>
+      <div class="row" style="margin-top:16px;justify-content:flex-end">
+        <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+        <button class="btn" id="copyRunBtn">开始复制</button>
+      </div>
+    \`);
+    $('#copyRunBtn').onclick = async () => {
+      const btn = $('#copyRunBtn');
+      const chVal = $('#copyChannel').value;
+      const fdVal = $('#copyFolder').value;
+      btn.disabled = true; btn.textContent = '复制中...';
+      try {
+        if (kind === 'file') {
+          await api('/api/files/' + id + '/copy', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ channel_id: chVal ? Number(chVal) : null, folder_id: fdVal ? Number(fdVal) : null })
+          });
+          closeModal();
+          toast('文件已复制到目标渠道');
+        } else {
+          const r = await api('/api/folders/' + id + '/copy', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ channel_id: chVal ? Number(chVal) : null, parent_id: fdVal ? Number(fdVal) : null })
+          });
+          closeModal();
+          const failNote = r.failed?.length ? \`，失败 \${r.failed.length} 个\` : '';
+          toast(\`已复制 \${r.copied_folders} 个文件夹、\${r.copied_files} 个文件到「\${r.target_channel?.name || '目标渠道'}」\${failNote}\`);
+        }
+        loadDrive();
+      } catch (err) {
+        toast(err.message);
+        btn.disabled = false; btn.textContent = '开始复制';
+      }
     };
   } catch (e) { toast(e.message); }
 };

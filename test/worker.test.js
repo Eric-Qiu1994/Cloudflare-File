@@ -1486,4 +1486,104 @@ describe('Cloudflare-File Worker', () => {
     assert.equal(dlDirect.status, 200);
     assert.equal(await dlDirect.text(), 'KEY-DATA-123');
   });
+
+  it('supports cross-channel copying for files and nested folders and exposes channel_name', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    // Add a target channel: Google Drive SSABGB1 (Shared Drive)
+    const gds = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: 'Google Drive SSABGB1',
+            type: 'gdrive_shared',
+            config: { clientId: 'c', clientSecret: 's', refreshToken: 'r', driveId: '0ADrive1' },
+          }),
+        }),
+        env
+      )
+    ).json();
+
+    // Create nested folder tree + files on default R2 channel
+    const fRoot = await (await worker.fetch(new Request('https://drive.test/api/folders', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Projects' }) }), env)).json();
+    const fSub = await (await worker.fetch(new Request('https://drive.test/api/folders', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Sub', parent_id: fRoot.id }) }), env)).json();
+
+    const fd = new FormData();
+    fd.append('file', new File(['CROSS-CHANNEL-BODY'], 'secret.txt', { type: 'text/plain' }));
+    fd.append('folder_id', String(fSub.id));
+    const srcFile = (await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd }), env)).json()).file;
+
+    // Mock Google Shared Drive upload/download
+    const gdStore = new Map();
+    let seq = 1;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (u, init = {}) => {
+      const urlStr = typeof u === 'string' ? u : u.url;
+      if (urlStr === 'https://oauth2.googleapis.com/token') return new Response(JSON.stringify({ access_token: 'g_tok' }));
+      if (urlStr.startsWith('https://www.googleapis.com/upload/drive/v3/files')) {
+        const id = `gd_copy_${seq++}`;
+        const raw = new TextDecoder().decode(init.body);
+        gdStore.set(id, raw.includes('CROSS-CHANNEL-BODY') ? 'CROSS-CHANNEL-BODY' : raw);
+        return new Response(JSON.stringify({ id, name: 'secret.txt' }));
+      }
+      if (urlStr.startsWith('https://www.googleapis.com/drive/v3/files/')) {
+        const id = urlStr.split('/files/')[1].split('?')[0];
+        return new Response(gdStore.get(id), { status: 200 });
+      }
+      throw new Error(`Unexpected copy fetch: ${urlStr}`);
+    };
+    try {
+      // 1. Copy single file to Google Drive SSABGB1
+      const cpFileRes = await worker.fetch(
+        new Request(`https://drive.test/api/files/${srcFile.id}/copy`, {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ channel_id: gds.id, folder_id: null }),
+        }),
+        env
+      );
+      assert.equal(cpFileRes.status, 201);
+      const cpFile = (await cpFileRes.json()).file;
+      assert.equal(cpFile.channel_name, 'Google Drive SSABGB1');
+      assert.equal(cpFile.channel_type, 'gdrive_shared');
+
+      // Verify GET /api/files returns channel_name for UI display
+      const listRoot = await (await worker.fetch(new Request('https://drive.test/api/files', { headers: auth }), env)).json();
+      assert.equal(listRoot.files[0].channel_name, 'Google Drive SSABGB1');
+
+      // Verify copied file is readable from Google Shared Drive
+      const dlCopy = await worker.fetch(new Request(`https://drive.test/api/files/${cpFile.id}/download`, { headers: auth }), env);
+      assert.equal(await dlCopy.text(), 'CROSS-CHANNEL-BODY');
+
+      // 2. Recursively copy entire folder tree to Google Drive SSABGB1
+      const cpFolderRes = await worker.fetch(
+        new Request(`https://drive.test/api/folders/${fRoot.id}/copy`, {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ channel_id: gds.id, parent_id: null }),
+        }),
+        env
+      );
+      assert.equal(cpFolderRes.status, 200);
+      const cpFolder = await cpFolderRes.json();
+      assert.equal(cpFolder.copied_folders, 2);
+      assert.equal(cpFolder.copied_files, 1);
+      assert.equal(cpFolder.failed.length, 0);
+      assert.equal(cpFolder.target_channel.name, 'Google Drive SSABGB1');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
