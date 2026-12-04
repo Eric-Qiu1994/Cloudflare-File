@@ -392,4 +392,33 @@ describe('Cloudflare-File Worker', () => {
     const info2 = await infoRes2.json();
     assert.equal(info2.share.downloads, 1);
   });
+
+  it('supports Dashboard binding names "D1" and "R2"', async () => {
+    const customEnv = {
+      D1: createMockD1(),
+      R2: createMockR2(),
+      ADMIN_USERNAME: 'admin',
+      ADMIN_PASSWORD: 'secret-password',
+      SESSION_SECRET: 'test-session-secret-32-characters-ok',
+      API_TOKEN: 'custom-binding-token-123456',
+    };
+    const fd = new FormData();
+    fd.append('file', new File(['bound via D1+R2'], 'bind.txt', { type: 'text/plain' }));
+    const upRes = await worker.fetch(
+      new Request('https://drive.test/api.php', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${customEnv.API_TOKEN}` },
+        body: fd,
+      }),
+      customEnv
+    );
+    assert.equal(upRes.status, 200);
+    const up = await upRes.json();
+    assert.equal(up.ok, true);
+    assert.equal(customEnv.R2.store.size, 1);
+
+    const dlRes = await worker.fetch(new Request(`https://drive.test/file/${up.saved_name}`), customEnv);
+    assert.equal(dlRes.status, 200);
+    assert.equal(await dlRes.text(), 'bound via D1+R2');
+  });
 });

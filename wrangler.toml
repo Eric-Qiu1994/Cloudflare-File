@@ -2,22 +2,24 @@ name = "cloudflare-file"
 main = "src/index.js"
 compatibility_date = "2025-05-01"
 
-# Cloudflare D1 数据库（存储元数据、用户、分享、渠道与设置）
-[[d1_databases]]
-binding = "DB"
-database_name = "cloudflare-file-db"
-database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
-
-# Cloudflare R2 存储桶（默认存储渠道，可选；若仅使用 Telegram/S3/WebDAV 可注释掉）
-[[r2_buckets]]
-binding = "R2_BUCKET"
-bucket_name = "cloudflare-file-bucket"
+# 推荐直接在 Cloudflare Dashboard → Worker → Settings → Bindings 中添加绑定：
+#   - D1 Database 变量名：D1（同时也兼容 d1 / DB）
+#   - R2 Bucket   变量名：R2（可选，同时也兼容 R2_BUCKET）
+#
+# 如需改为本地 wrangler.toml 声明绑定，取消下方注释并填入真实 ID：
+# [[d1_databases]]
+# binding = "D1"
+# database_name = "cloudflare-file-db"
+# database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+#
+# [[r2_buckets]]
+# binding = "R2"
+# bucket_name = "cloudflare-file-bucket"
 
 [vars]
 SITE_TITLE = "Cloudflare-File 私有云盘"
 ADMIN_USERNAME = "admin"
-# 生产环境建议通过 `wrangler secret put ADMIN_PASSWORD` 和 `wrangler secret put SESSION_SECRET` 设置
-ADMIN_PASSWORD = "change-me-in-production"
-SESSION_SECRET = "change-me-to-a-random-32-char-secret"
-# 可选：初始 API Token（未设置时首次启动自动生成并存入 D1 settings 表）
-# API_TOKEN = ""
+# 生产环境请在 Cloudflare Dashboard → Settings → Variables and Secrets 中添加 Secret：
+#   ADMIN_PASSWORD（管理员密码）
+#   SESSION_SECRET（32 位以上随机字符串）
+

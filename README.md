@@ -78,22 +78,25 @@ npm run deploy
 
 ---
 
-### 方式二：通过 GitHub + Cloudflare Dashboard 自动部署
+### 方式二：通过 GitHub + Cloudflare Dashboard 自动部署（无需修改 `wrangler.toml`）
 
-1. **推送代码到 GitHub**：将本项目推送到你的 GitHub 仓库（切勿在 `wrangler.toml` 中写入真实生产密码）。
-2. **创建 Cloudflare 资源**：
-   - 在 Cloudflare Dashboard → **Storage & Databases → D1 SQL Database** 创建数据库 `cloudflare-file-db`，复制其 `Database ID`。
-   - （可选）在 **R2 Object Storage** 创建存储桶 `cloudflare-file-bucket`。
-   - 将 `database_id` 填入仓库中的 `wrangler.toml` 并提交。
-3. **导入仓库并部署**：
-   - 进入 **Compute (Workers) → Workers & Pages → Create → Import a repository**，选择你的 GitHub 仓库。
+`wrangler.toml` 默认不写死 D1/R2 ID，可直接导入 GitHub 仓库部署，再在 Cloudflare 后台添加绑定：
+
+1. **导入仓库并部署**：
+   - 进入 **Cloudflare Dashboard → Compute (Workers) → Workers & Pages → Create → Import a repository**，选择你的 GitHub 仓库。
    - Deploy command 保持为 `npx wrangler deploy`，点击 **Save and Deploy**。
-4. **配置加密环境变量**：
-   - 部署完成后进入该 Worker 的 **Settings → Variables and Secrets**。
-   - 添加以下两项（类型选择 **Secret**）：
+2. **创建并绑定 D1 / R2**：
+   - 先在 **Storage & Databases → D1 SQL Database** 创建数据库（如 `cloudflare-file-db`）；如使用 R2，在 **R2 Object Storage** 创建存储桶。
+   - 进入刚部署好的 Worker → **Settings → Bindings → Add**：
+     - 添加 **D1 database**：Variable name 填 **`D1`**（同时也兼容 `d1` / `DB`），选择你刚创建的 D1 数据库。
+     - （可选）添加 **R2 bucket**：Variable name 填 **`R2`**（同时也兼容 `R2_BUCKET`），选择你刚创建的 R2 存储桶。
+3. **配置加密环境变量**：
+   - 进入该 Worker 的 **Settings → Variables and Secrets**，添加以下两项（类型选择 **Secret**）：
      - `ADMIN_PASSWORD`：管理员密码
      - `SESSION_SECRET`：32 位以上随机字符串
-   - 保存后自动生效。
+   - 保存后自动生效，首次访问会自动完成 D1 建表与初始化。
+
+> **注意**：如果在后台添加了 Bindings，请不要在 `wrangler.toml` 中再取消注释 `[[d1_databases]]` / `[[r2_buckets]]`，避免重复冲突；如果后续使用本地 `wrangler deploy` 覆盖部署，建议改回在 `wrangler.toml` 声明绑定以防命令行部署重置后台绑定。
 
 ---
 

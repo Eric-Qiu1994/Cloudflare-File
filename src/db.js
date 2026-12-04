@@ -65,7 +65,7 @@ export function resetSchemaCache() {
 export async function ensureInitialized(env) {
   if (schemaReady) return;
   const db = env.DB;
-  if (!db) throw new Error('Missing D1 database binding "DB".');
+  if (!db) throw new Error('Missing D1 database binding ("D1" or "DB"). Please bind D1 in Cloudflare Dashboard Settings.');
 
   for (const sql of SCHEMA_STATEMENTS) {
     await db.prepare(sql).run();
