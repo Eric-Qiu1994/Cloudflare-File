@@ -1750,10 +1750,161 @@ export async function handleApiRoute(request, env, url) {
         const odChunkMb = Math.max(5, Math.min(60, Math.floor(Number(body.onedrive_chunk_mb) || 30)));
         await setSetting(db, 'onedrive_chunk_mb', String(odChunkMb));
       }
+      if (body?.backup_enabled !== undefined) {
+        await setSetting(db, 'backup_enabled', body.backup_enabled ? '1' : '0');
+      }
       if (body?.site_title !== undefined) {
         await setSetting(db, 'site_title', String(body.site_title).trim() || 'Cloudflare-File 私有云盘');
       }
       return jsonResponse({ ok: true, settings: await getAllSettings(db) });
+    }
+
+    // Full Backup Export & Restore (guarded by backup_enabled switch)
+    if (path === '/api/admin/backup/export' && method === 'GET') {
+      const enabled = (await getSetting(db, 'backup_enabled', '1')) === '1';
+      if (!enabled) return jsonResponse({ ok: false, error: '备份与恢复功能已关闭，请先在系统设置中开启' }, 403);
+
+      const [settings, users, channels, folders, files, shares] = await Promise.all([
+        db.prepare('SELECT key, value FROM settings').all(),
+        db.prepare('SELECT id, username, nickname, password_hash, role, enabled, created_at FROM users ORDER BY id ASC').all(),
+        db.prepare('SELECT id, name, type, config_json, is_default, enabled, created_at FROM channels ORDER BY id ASC').all(),
+        db.prepare('SELECT id, name, parent_id, owner_id, created_at FROM folders ORDER BY id ASC').all(),
+        db.prepare('SELECT id, original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, direct_enabled, created_at FROM files ORDER BY id ASC').all(),
+        db.prepare('SELECT id, code, file_id, owner_id, password_hash, expires_at, views, downloads, created_at FROM shares ORDER BY id ASC').all(),
+      ]);
+
+      const snapshot = {
+        app: 'Cloudflare-File',
+        version: 1,
+        exported_at: nowIso(),
+        data: {
+          settings: settings.results || [],
+          users: users.results || [],
+          channels: channels.results || [],
+          folders: folders.results || [],
+          files: files.results || [],
+          shares: shares.results || [],
+        },
+      };
+      const stamp = new Date().toISOString().replace(/[:T-]/g, '').slice(0, 14);
+      return new Response(JSON.stringify(snapshot, null, 2), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="cloudflare-file-backup-${stamp}.json"`,
+          'Cache-Control': 'no-store',
+        },
+      });
+    }
+
+    if (path === '/api/admin/backup/restore' && method === 'POST') {
+      const enabled = (await getSetting(db, 'backup_enabled', '1')) === '1';
+      if (!enabled) return jsonResponse({ ok: false, error: '备份与恢复功能已关闭，请先在系统设置中开启' }, 403);
+
+      const body = await readJson(request);
+      const snapshot = body?.backup || body;
+      const mode = body?.mode === 'merge' ? 'merge' : 'replace';
+      const data = snapshot?.data;
+      if (!data || typeof data !== 'object' || !Array.isArray(data.settings) || !Array.isArray(data.files) || !Array.isArray(data.channels)) {
+        return jsonResponse({ ok: false, error: '无效的备份文件格式（缺少 data.settings / channels / files）' }, 400);
+      }
+
+      if (mode === 'replace') {
+        await db.prepare('DELETE FROM upload_parts').run();
+        await db.prepare('DELETE FROM upload_sessions').run();
+        await db.prepare('DELETE FROM shares').run();
+        await db.prepare('DELETE FROM files').run();
+        await db.prepare('DELETE FROM folders').run();
+        await db.prepare('DELETE FROM channels').run();
+        if (Array.isArray(data.users) && data.users.length > 0) {
+          await db.prepare('DELETE FROM users').run();
+        }
+        await db.prepare('DELETE FROM settings').run();
+      }
+
+      for (const s of data.settings || []) {
+        if (!s?.key) continue;
+        await db
+          .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+          .bind(String(s.key), String(s.value ?? ''))
+          .run();
+      }
+      for (const u of data.users || []) {
+        if (!u?.username || !u?.password_hash) continue;
+        await db
+          .prepare('INSERT OR REPLACE INTO users (id, username, nickname, password_hash, role, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .bind(Number(u.id), String(u.username), String(u.nickname || ''), String(u.password_hash), String(u.role || 'user'), Number(u.enabled ?? 1), String(u.created_at || nowIso()))
+          .run();
+      }
+      for (const c of data.channels || []) {
+        if (!c?.name || !c?.type) continue;
+        await db
+          .prepare('INSERT OR REPLACE INTO channels (id, name, type, config_json, is_default, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
+          .bind(Number(c.id), String(c.name), String(c.type), String(c.config_json || '{}'), Number(c.is_default || 0), Number(c.enabled ?? 1), String(c.created_at || nowIso()))
+          .run();
+      }
+      for (const f of data.folders || []) {
+        if (!f?.name) continue;
+        await db
+          .prepare('INSERT OR REPLACE INTO folders (id, name, parent_id, owner_id, created_at) VALUES (?, ?, ?, ?, ?)')
+          .bind(Number(f.id), String(f.name), f.parent_id ? Number(f.parent_id) : null, f.owner_id ? Number(f.owner_id) : null, String(f.created_at || nowIso()))
+          .run();
+      }
+      for (const fi of data.files || []) {
+        if (!fi?.original_name || !fi?.saved_name || !fi?.storage_key) continue;
+        await db
+          .prepare(
+            `INSERT OR REPLACE INTO files (id, original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, direct_enabled, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          )
+          .bind(
+            Number(fi.id),
+            String(fi.original_name),
+            String(fi.saved_name),
+            Number(fi.size || 0),
+            String(fi.mime_type || 'application/octet-stream'),
+            fi.folder_id ? Number(fi.folder_id) : null,
+            fi.owner_id ? Number(fi.owner_id) : null,
+            fi.channel_id ? Number(fi.channel_id) : null,
+            String(fi.channel_type || 'r2'),
+            String(fi.storage_key),
+            String(fi.storage_meta || '{}'),
+            Number(fi.direct_enabled || 0),
+            String(fi.created_at || nowIso())
+          )
+          .run();
+      }
+      for (const sh of data.shares || []) {
+        if (!sh?.code || !sh?.file_id) continue;
+        await db
+          .prepare(
+            'INSERT OR REPLACE INTO shares (id, code, file_id, owner_id, password_hash, expires_at, views, downloads, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+          )
+          .bind(
+            Number(sh.id),
+            String(sh.code),
+            Number(sh.file_id),
+            sh.owner_id ? Number(sh.owner_id) : null,
+            String(sh.password_hash || ''),
+            sh.expires_at ? String(sh.expires_at) : null,
+            Number(sh.views || 0),
+            Number(sh.downloads || 0),
+            String(sh.created_at || nowIso())
+          )
+          .run();
+      }
+
+      return jsonResponse({
+        ok: true,
+        restored: {
+          settings: (data.settings || []).length,
+          users: (data.users || []).length,
+          channels: (data.channels || []).length,
+          folders: (data.folders || []).length,
+          files: (data.files || []).length,
+          shares: (data.shares || []).length,
+        },
+      });
     }
   }
 

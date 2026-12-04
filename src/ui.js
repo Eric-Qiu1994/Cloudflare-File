@@ -1689,7 +1689,8 @@ function renderProfile() {
       ['overview', '📊 系统概览'],
       ['channels', '☁️ 存储渠道'],
       ['users', '👥 用户管理'],
-      ['settings', '⚙️ API 与设置']
+      ['api', '🔑 API 设置'],
+      ['settings', '⚙️ 系统设置']
     );
   } else if (!['info', 'password'].includes(S.profileTab)) {
     S.profileTab = 'info';
@@ -1784,25 +1785,21 @@ function renderProfile() {
     </tr>\`).join('');
     tabContent = \`<div class="row" style="margin-bottom:12px"><h3 style="margin:0">用户管理</h3><span class="spacer"></span><button class="btn" onclick="openAddUserModal()">+ 新增用户</button></div>
       <table><thead><tr><th>用户名 / 昵称</th><th>角色</th><th>状态</th><th class="hide-sm">创建时间</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table>\`;
-  } else if (S.profileTab === 'settings' && isAdmin) {
+  } else if (S.profileTab === 'api' && isAdmin) {
     const cfg = S.adminSettings || {};
     const apiUrl = location.origin + '/api.php';
-    tabContent = \`<h3 style="margin:0 0 12px">站点与 update-file 兼容 API 设置</h3>
-      <form id="cfgForm">
-        <label>站点名称</label><input id="cTitle" value="\${esc(cfg.site_title||'')}">
-        <label>允许在线编辑的文件后缀（英文逗号分隔，如 txt,md,json,key,conf；留空则关闭在线编辑）</label>
-        <input id="cEditExt" value="\${esc(cfg.editable_ext||'')}" placeholder="txt,md,json,yml,yaml,key,conf,log">
-        <label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input id="cEnabled" type="checkbox" style="width:auto" \${cfg.api_enabled==='1'?'checked':''}> 启用 /api.php 兼容接口</label>
+    tabContent = \`<h3 style="margin:0 0 12px">update-file 兼容 API 设置</h3>
+      <form id="apiCfgForm">
+        <label style="display:flex;align-items:center;gap:8px;margin-top:4px"><input id="cEnabled" type="checkbox" style="width:auto" \${cfg.api_enabled==='1'?'checked':''}> 启用 /api.php 兼容接口</label>
         <label>API Token（支持 Bearer / X-API-Token / ?token=）</label>
         <div class="row"><input id="cToken" value="\${esc(cfg.api_token||'')}" style="flex:1"><button type="button" class="btn btn-ghost" onclick="regenToken()">重新生成</button></div>
         <div class="row">
           <div style="flex:1"><label>允许的后缀（逗号分隔，留空不限）</label><input id="cExt" value="\${esc(cfg.api_allowed_ext||'')}"></div>
-          <div style="width:190px"><label>单文件上限 (MB，0 为不限)</label><input id="cMax" type="number" min="0" value="\${esc(cfg.api_max_mb ?? '100')}"></div>
-          <div style="width:210px"><label>OneDrive 单分片 (MB，5–60)</label><input id="cOdChunk" type="number" min="5" max="60" value="\${esc(cfg.onedrive_chunk_mb ?? '30')}"></div>
+          <div style="width:210px"><label>单文件上限 (MB，0 为不限)</label><input id="cMax" type="number" min="0" value="\${esc(cfg.api_max_mb ?? '100')}"></div>
         </div>
-        <div style="margin-top:14px"><button class="btn" type="submit">保存设置</button></div>
+        <div style="margin-top:14px"><button class="btn" type="submit">保存 API 设置</button></div>
       </form>
-      <h4 style="margin:18px 0 8px">update-file API 调用示例</h4>
+      <h4 style="margin:20px 0 8px">update-file API 调用示例</h4>
       <pre># 上传文件（可选 -F "channel_id=1" 指定存储渠道）
 curl -X POST "\${apiUrl}" -H "Authorization: Bearer \${esc(cfg.api_token||'')}" -F "file=@./demo.png"
 
@@ -1814,6 +1811,35 @@ curl -OJ "\${apiUrl}?action=download&id=1" -H "Authorization: Bearer \${esc(cfg.
 
 # 删除文件
 curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token||'')}"</pre>\`;
+  } else if (S.profileTab === 'settings' && isAdmin) {
+    const cfg = S.adminSettings || {};
+    const backupOn = cfg.backup_enabled !== '0';
+    tabContent = \`<h3 style="margin:0 0 12px">系统基础设置</h3>
+      <form id="sysCfgForm" style="max-width:640px">
+        <label>站点名称</label><input id="cTitle" value="\${esc(cfg.site_title||'')}">
+        <label>允许在线编辑的文件后缀（英文逗号分隔，如 txt,md,json,key,conf；留空则关闭在线编辑）</label>
+        <input id="cEditExt" value="\${esc(cfg.editable_ext||'')}" placeholder="txt,md,json,yml,yaml,key,conf,log">
+        <label>OneDrive 单分片大小 (MB，5–60，默认 30，自动按 320 KiB 对齐)</label>
+        <input id="cOdChunk" type="number" min="5" max="60" value="\${esc(cfg.onedrive_chunk_mb ?? '30')}" style="max-width:220px">
+        <label style="display:flex;align-items:center;gap:8px;margin-top:14px"><input id="cBackupEnabled" type="checkbox" style="width:auto" \${backupOn?'checked':''}> 开启数据备份与恢复功能</label>
+        <div style="margin-top:14px"><button class="btn" type="submit">保存系统设置</button></div>
+      </form>
+      <div style="border-top:1px solid var(--border);margin:22px 0 16px;padding-top:18px;max-width:640px">
+        <h3 style="margin:0 0 8px">💾 全量数据备份与恢复</h3>
+        <p class="muted" style="margin:0 0 14px">备份内容包含：全部系统与 API 设置、用户账号、多渠道完整配置、目录结构、所有文件原名与存储渠道文件 Key 的对应关系、直链开关与分享记录（含敏感密钥，请妥善保管备份文件）。</p>
+        \${backupOn ? \`
+          <div class="row" style="gap:10px;margin-bottom:12px">
+            <a class="btn" href="/api/admin/backup/export" style="text-decoration:none">⬇️ 导出全量备份 (.json)</a>
+            <select id="restoreMode" style="width:auto;min-width:150px">
+              <option value="replace">完全覆盖恢复（推荐）</option>
+              <option value="merge">合并增量恢复</option>
+            </select>
+            <button type="button" class="btn btn-ghost" onclick="triggerRestoreBackup()">⬆️ 导入备份并恢复</button>
+            <input id="restoreFileInput" type="file" accept=".json,application/json" style="display:none">
+          </div>
+          <div id="restoreStatus" class="muted"></div>
+        \` : '<div class="muted" style="padding:10px 12px;background:#f8fafc;border-radius:8px">当前已关闭备份与恢复功能，勾选上方「开启数据备份与恢复功能」并保存后即可使用。</div>'}
+      </div>\`;
   }
 
   renderShell(\`
@@ -1875,8 +1901,25 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
         msg.textContent = err.message;
       }
     };
+  } else if (S.profileTab === 'api' && isAdmin) {
+    $('#apiCfgForm').onsubmit = async (e) => {
+      e.preventDefault();
+      try {
+        await api('/api/admin/settings', {
+          method: 'PUT', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            api_enabled: $('#cEnabled').checked,
+            api_token: $('#cToken').value,
+            api_allowed_ext: $('#cExt').value,
+            api_max_mb: Number($('#cMax').value)
+          })
+        });
+        toast('API 设置已保存');
+        loadProfile();
+      } catch (err) { toast(err.message); }
+    };
   } else if (S.profileTab === 'settings' && isAdmin) {
-    $('#cfgForm').onsubmit = async (e) => {
+    $('#sysCfgForm').onsubmit = async (e) => {
       e.preventDefault();
       try {
         await api('/api/admin/settings', {
@@ -1884,21 +1927,47 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
           body: JSON.stringify({
             site_title: $('#cTitle').value,
             editable_ext: $('#cEditExt').value,
-            api_enabled: $('#cEnabled').checked,
-            api_token: $('#cToken').value,
-            api_allowed_ext: $('#cExt').value,
-            api_max_mb: Number($('#cMax').value),
-            onedrive_chunk_mb: Number($('#cOdChunk').value)
+            onedrive_chunk_mb: Number($('#cOdChunk').value),
+            backup_enabled: $('#cBackupEnabled').checked
           })
         });
         S.editableExt = $('#cEditExt').value.toLowerCase().replace(/[^a-z0-9,]/g, '').split(',').filter(Boolean);
         S.onedriveChunkMb = Math.max(5, Math.min(60, Math.floor(Number($('#cOdChunk').value) || 30)));
-        toast('设置已保存');
+        toast('系统设置已保存');
         loadProfile();
       } catch (err) { toast(err.message); }
     };
+    const ri = $('#restoreFileInput');
+    if (ri) {
+      ri.onchange = async () => {
+        const f = ri.files?.[0];
+        ri.value = '';
+        if (!f) return;
+        const mode = $('#restoreMode')?.value || 'replace';
+        const warn = mode === 'replace' ? '确认执行【完全覆盖恢复】？当前数据库中的设置、目录、渠道与文件映射将被备份内容替换！' : '确认执行【合并增量恢复】？';
+        if (!confirm(warn)) return;
+        const st = $('#restoreStatus');
+        st.textContent = '正在解析并恢复备份...';
+        try {
+          const parsed = JSON.parse(await f.text());
+          const res = await api('/api/admin/backup/restore', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ mode, backup: parsed })
+          });
+          const r = res.restored || {};
+          st.textContent = \`恢复成功：设置 \${r.settings} 条 · 渠道 \${r.channels} 个 · 目录 \${r.folders} 个 · 文件 \${r.files} 个 · 分享 \${r.shares} 条\`;
+          toast('备份已成功恢复');
+          await boot(false);
+          loadProfile();
+        } catch (err) {
+          st.textContent = '恢复失败：' + err.message;
+          toast(err.message);
+        }
+      };
+    }
   }
 }
+window.triggerRestoreBackup = () => { $('#restoreFileInput')?.click(); };
 
 async function loadAdmin() {
   return loadProfile();

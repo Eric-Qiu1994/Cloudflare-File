@@ -146,6 +146,7 @@ export async function ensureInitialized(env) {
     ['api_allowed_ext', ''],
     ['api_max_mb', '100'],
     ['onedrive_chunk_mb', '30'],
+    ['backup_enabled', '1'],
     ['editable_ext', 'txt,md,json,yml,yaml,xml,csv,ini,conf,cfg,env,key,log,toml'],
     ['site_title', env.SITE_TITLE || 'Cloudflare-File 私有云盘'],
   ];

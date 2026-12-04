@@ -1422,4 +1422,68 @@ describe('Cloudflare-File Worker', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('supports full backup export/restore (settings, channels, folders, file name<->storage_key mapping) guarded by backup_enabled switch', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    // Create folder, upload file with direct link enabled, change settings
+    const folder = await (await worker.fetch(new Request('https://drive.test/api/folders', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Vault' }) }), env)).json();
+    const fd = new FormData();
+    fd.append('file', new File(['KEY-DATA-123'], '1.key', { type: 'text/plain' }));
+    fd.append('folder_id', String(folder.id));
+    const up = await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd }), env)).json();
+    await worker.fetch(new Request(`https://drive.test/api/files/${up.file.id}`, { method: 'PATCH', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ direct_enabled: true }) }), env);
+    await worker.fetch(new Request('https://drive.test/api/admin/settings', { method: 'PUT', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ site_title: 'My Vault', onedrive_chunk_mb: 50, backup_enabled: true }) }), env);
+
+    // 1. Export full backup
+    const expRes = await worker.fetch(new Request('https://drive.test/api/admin/backup/export', { headers: auth }), env);
+    assert.equal(expRes.status, 200);
+    const snapshot = await expRes.json();
+    assert.equal(snapshot.version, 1);
+    assert.equal(snapshot.data.files.length, 1);
+    assert.equal(snapshot.data.files[0].original_name, '1.key');
+    assert.ok(snapshot.data.files[0].storage_key.includes(up.file.saved_name));
+    assert.equal(snapshot.data.files[0].direct_enabled, 1);
+
+    // 2. Disable backup switch -> export and restore both blocked with 403
+    await worker.fetch(new Request('https://drive.test/api/admin/settings', { method: 'PUT', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ backup_enabled: false }) }), env);
+    assert.equal((await worker.fetch(new Request('https://drive.test/api/admin/backup/export', { headers: auth }), env)).status, 403);
+    assert.equal((await worker.fetch(new Request('https://drive.test/api/admin/backup/restore', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ mode: 'replace', backup: snapshot }) }), env)).status, 403);
+
+    // 3. Re-enable backup switch, delete DB file row (keep R2 object), then restore snapshot
+    await worker.fetch(new Request('https://drive.test/api/admin/settings', { method: 'PUT', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ backup_enabled: true, site_title: 'Temp Title' }) }), env);
+    await env.DB.prepare('DELETE FROM files').run();
+    await env.DB.prepare('DELETE FROM folders').run();
+
+    const restRes = await worker.fetch(
+      new Request('https://drive.test/api/admin/backup/restore', {
+        method: 'POST',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode: 'replace', backup: snapshot }),
+      }),
+      env
+    );
+    assert.equal(restRes.status, 200);
+    const restData = await restRes.json();
+    assert.equal(restData.restored.files, 1);
+    assert.equal(restData.restored.folders, 1);
+
+    // 4. Verify restored settings AND direct file mapping (/file/<id>/1.key) work identically!
+    const cfgAfter = await (await worker.fetch(new Request('https://drive.test/api/admin/settings', { headers: auth }), env)).json();
+    assert.equal(cfgAfter.settings.site_title, 'My Vault');
+    assert.equal(cfgAfter.settings.onedrive_chunk_mb, '50');
+    const dlDirect = await worker.fetch(new Request(`https://drive.test/file/${up.file.id}/1.key`), env);
+    assert.equal(dlDirect.status, 200);
+    assert.equal(await dlDirect.text(), 'KEY-DATA-123');
+  });
 });
