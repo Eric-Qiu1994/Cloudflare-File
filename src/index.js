@@ -1,7 +1,7 @@
 import { ensureInitialized, getSetting } from './db.js';
 import { handleCompatApi, handleDirectFile } from './routes/compat-api.js';
 import { handleApiRoute } from './routes/drive.js';
-import { renderAppHtml } from './ui.js';
+import { FAVICON_SVG, renderAppHtml } from './ui.js';
 import { jsonResponse } from './utils.js';
 
 export default {
@@ -21,6 +21,17 @@ export default {
 
     const url = new URL(request.url);
     const path = url.pathname;
+
+    // 0. Site favicon
+    if ((path === '/favicon.ico' || path === '/favicon.svg') && request.method === 'GET') {
+      return new Response(FAVICON_SVG, {
+        status: 200,
+        headers: {
+          'Content-Type': 'image/svg+xml; charset=utf-8',
+          'Cache-Control': 'public, max-age=86400',
+        },
+      });
+    }
 
     // 1. update-file compatible API endpoint (/api.php and /api/v1/compat)
     if (path === '/api.php' || path === '/api/v1/compat') {

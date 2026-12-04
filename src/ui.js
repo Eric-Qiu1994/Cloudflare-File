@@ -1,3 +1,15 @@
+export const FAVICON_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <defs>
+    <linearGradient id="g" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4f46e5"/>
+      <stop offset="100%" stop-color="#7c3aed"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#g)"/>
+  <path d="M44.5 44H21a9 9 0 0 1-1.3-17.9A12 12 0 0 1 42.6 23a8.5 8.5 0 0 1 1.9 16.8V44z" fill="#fff"/>
+  <path d="M32 39v-9m0 0-3.5 3.5M32 30l3.5 3.5" stroke="#4f46e5" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+</svg>`;
+
 export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   const safeTitle = String(siteTitle).replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
   return `<!doctype html>
@@ -5,6 +17,7 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>${safeTitle}</title>
 <style>
   :root{--bg:#f3f4f8;--card:#fff;--text:#1e293b;--muted:#64748b;--border:#e2e8f0;--primary:#4f46e5;--primary2:#7c3aed;--danger:#dc2626;--ok:#16a34a}
