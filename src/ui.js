@@ -732,6 +732,100 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
     return;
   }
 
+  // Hugging Face LFS Multipart Upload (>20MB, supports >100MB multi-GB files)
+  if (file.size > CHUNK_THRESHOLD && tx.channelType === 'huggingface') {
+    if (!tx.hfState) {
+      tx.statusText = '计算 SHA-256...';
+      updateTransferDom(tx);
+      const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+      const oid = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, '0')).join('');
+      if (tx.status !== 'uploading') return;
+      tx.statusText = '初始化 HF LFS 分片...';
+      updateTransferDom(tx);
+      const init = await api('/api/files/hf-lfs/init', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filename: resolved.filename,
+          size: file.size,
+          oid,
+          mime_type: file.type || '',
+          folder_id: targetFolderId,
+          channel_id: tx.channelId ? Number(tx.channelId) : null,
+        })
+      });
+      tx.hfState = { ...init, oid, uploadedParts: [], nextIdx: 0 };
+    }
+    const hf = tx.hfState;
+    if (hf.mode === 'multipart') {
+      const totalParts = hf.parts.length;
+      const chunkSize = hf.chunk_size;
+      for (let i = hf.nextIdx; i < totalParts; i++) {
+        if (tx.status !== 'uploading') return;
+        const p = hf.parts[i];
+        const start = (p.partNumber - 1) * chunkSize;
+        const end = Math.min(file.size, start + chunkSize);
+        const chunk = file.slice(start, end);
+        tx.statusText = \`HF 分片 \${p.partNumber}/\${totalParts}\`;
+        updateTransferDom(tx);
+        const pRes = await xhrUpload('/api/files/hf-lfs/part?pt=' + encodeURIComponent(p.token), {
+          method: 'PUT',
+          body: chunk,
+          onRegisterAbort: (fn) => { tx._abort = fn; },
+          onProgress: (loaded) => {
+            tx.loaded = start + loaded;
+            updateTransferDom(tx);
+          },
+        });
+        tx._abort = null;
+        hf.uploadedParts.push({ partNumber: p.partNumber, etag: pRes.etag });
+        hf.nextIdx = i + 1;
+        tx.loaded = end;
+        updateTransferDom(tx);
+      }
+    } else if (hf.mode === 'basic') {
+      tx.statusText = 'HF LFS 上传中...';
+      updateTransferDom(tx);
+      await xhrUpload('/api/files/hf-lfs/part?pt=' + encodeURIComponent(hf.upload_token), {
+        method: 'PUT',
+        body: file,
+        onRegisterAbort: (fn) => { tx._abort = fn; },
+        onProgress: (loaded) => {
+          tx.loaded = Math.min(file.size, loaded);
+          updateTransferDom(tx);
+        },
+      });
+      tx._abort = null;
+    }
+    if (tx.status !== 'uploading') return;
+    tx.statusText = '提交到 Hugging Face...';
+    updateTransferDom(tx);
+    await api('/api/files/hf-lfs/complete', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        mode: hf.mode,
+        channel_id: hf.channel_id,
+        repo: hf.repo,
+        repo_type: hf.repo_type,
+        storage_key: hf.storage_key,
+        saved_name: hf.saved_name,
+        filename: resolved.filename,
+        size: file.size,
+        oid: hf.oid,
+        mime_type: hf.mime_type,
+        folder_id: targetFolderId,
+        overwrite_file_id: resolved.overwriteId || 0,
+        completion_token: hf.completion_token || '',
+        parts: hf.uploadedParts || [],
+        verify_token: hf.verify_token || '',
+      })
+    });
+    tx.hfState = null;
+    tx.loaded = file.size;
+    tx.status = 'done';
+    tx.statusText = '';
+    return;
+  }
+
   const fd = new FormData();
   fd.append('file', file);
   if (resolved.filename !== file.name) fd.append('override_name', resolved.filename);

@@ -1,4 +1,5 @@
 import { getAllSettings, getSetting, setSetting } from '../db.js';
+import { commitLfsFile, initLfsUpload } from '../storage/huggingface.js';
 import {
   SUPPORTED_CHANNEL_TYPES,
   downloadFromChannel,
@@ -743,6 +744,198 @@ export async function handleApiRoute(request, env, url) {
       await env.R2_BUCKET.resumeMultipartUpload(body.storage_key, body.upload_id).abort().catch(() => {});
     }
     return jsonResponse({ ok: true });
+  }
+
+  // Hugging Face LFS Multipart Upload (supports >100MB files by streaming parts through Worker)
+  if (path === '/api/files/hf-lfs/init' && method === 'POST') {
+    const body = await readJson(request);
+    const origName = safeBaseName(String(body?.filename || '').trim());
+    const size = Number(body?.size || 0);
+    const oid = String(body?.oid || '').trim().toLowerCase();
+    if (!origName || size <= 0 || !/^[a-f0-9]{64}$/.test(oid)) {
+      return jsonResponse({ ok: false, error: '无效的文件名、大小或 SHA-256 oid' }, 400);
+    }
+    const ext = getExtension(origName);
+    if (ext && BLOCKED_EXTENSIONS.has(ext)) {
+      return jsonResponse({ ok: false, error: '不允许上传该后缀文件' }, 400);
+    }
+    const channelId = body?.channel_id ? Number(body.channel_id) : null;
+    let channel;
+    try {
+      channel = await resolveUploadChannel(db, env, channelId);
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message }, 400);
+    }
+    if (channel.type !== 'huggingface') {
+      return jsonResponse({ ok: false, error: '所选渠道不是 Hugging Face' }, 400);
+    }
+    const savedName = generateSavedName(origName);
+    const mime = guessMimeType(origName, String(body?.mime_type || ''));
+    try {
+      const init = await initLfsUpload({ channel, key: savedName, size, oid });
+      const secret = sessionSecret(env);
+      if (init.mode === 'multipart') {
+        const signedParts = await Promise.all(
+          init.parts.map(async (p) => ({
+            partNumber: p.partNumber,
+            token: await signToken({ hfPartUrl: p.url }, secret, 3600),
+          }))
+        );
+        const completionToken = await signToken({ hfCompleteUrl: init.completionUrl }, secret, 3600);
+        return jsonResponse({
+          ok: true,
+          mode: 'multipart',
+          saved_name: savedName,
+          storage_key: init.storageKey,
+          repo: init.repo,
+          repo_type: init.repoType,
+          channel_id: channel.id,
+          mime_type: mime,
+          chunk_size: init.chunkSize,
+          parts: signedParts,
+          completion_token: completionToken,
+        });
+      }
+      if (init.mode === 'basic') {
+        const uploadToken = await signToken({ hfPartUrl: init.uploadUrl, headers: init.uploadHeaders }, secret, 3600);
+        const verifyToken = init.verifyUrl
+          ? await signToken({ hfVerifyUrl: init.verifyUrl, headers: init.verifyHeaders }, secret, 3600)
+          : '';
+        return jsonResponse({
+          ok: true,
+          mode: 'basic',
+          saved_name: savedName,
+          storage_key: init.storageKey,
+          repo: init.repo,
+          repo_type: init.repoType,
+          channel_id: channel.id,
+          mime_type: mime,
+          upload_token: uploadToken,
+          verify_token: verifyToken,
+        });
+      }
+      return jsonResponse({
+        ok: true,
+        mode: 'already_exists',
+        saved_name: savedName,
+        storage_key: init.storageKey,
+        repo: init.repo,
+        repo_type: init.repoType,
+        channel_id: channel.id,
+        mime_type: mime,
+      });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message || '初始化 Hugging Face LFS 失败' }, 502);
+    }
+  }
+
+  if (path === '/api/files/hf-lfs/part' && method === 'PUT') {
+    const pt = url.searchParams.get('pt') || '';
+    const payload = await verifyToken(pt, sessionSecret(env));
+    if (!payload?.hfPartUrl) {
+      return jsonResponse({ ok: false, error: '无效或过期的分片上传令牌' }, 403);
+    }
+    const headers = new Headers(payload.headers || {});
+    const cl = request.headers.get('Content-Length');
+    if (cl) headers.set('Content-Length', cl);
+    const putRes = await fetch(payload.hfPartUrl, {
+      method: 'PUT',
+      headers,
+      body: request.body,
+    });
+    if (!putRes.ok) {
+      return jsonResponse({ ok: false, error: `Hugging Face 分片上传失败 (${putRes.status})` }, 502);
+    }
+    const etag = (putRes.headers.get('ETag') || putRes.headers.get('etag') || '').replace(/^"|"$/g, '');
+    return jsonResponse({ ok: true, etag });
+  }
+
+  if (path === '/api/files/hf-lfs/complete' && method === 'POST') {
+    const body = await readJson(request);
+    const origName = safeBaseName(String(body?.filename || '').trim());
+    const size = Number(body?.size || 0);
+    const oid = String(body?.oid || '').trim().toLowerCase();
+    const storageKey = String(body?.storage_key || '');
+    const savedName = String(body?.saved_name || '');
+    const repo = String(body?.repo || '');
+    const repoType = String(body?.repo_type || 'dataset');
+    const channelId = body?.channel_id ? Number(body.channel_id) : null;
+    const folderId = body?.folder_id ? Number(body.folder_id) || null : null;
+    const overwriteId = body?.overwrite_file_id ? Number(body.overwrite_file_id) : 0;
+    const mime = guessMimeType(origName, String(body?.mime_type || ''));
+
+    if (!origName || !storageKey || !savedName || !repo || !oid) {
+      return jsonResponse({ ok: false, error: 'LFS 合并参数不完整' }, 400);
+    }
+    let channel;
+    try {
+      channel = await resolveUploadChannel(db, env, channelId);
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message }, 400);
+    }
+
+    try {
+      if (body.mode === 'multipart' && body.completion_token) {
+        const comp = await verifyToken(body.completion_token, sessionSecret(env));
+        if (!comp?.hfCompleteUrl) return jsonResponse({ ok: false, error: '合并令牌无效' }, 403);
+        const compRes = await fetch(comp.hfCompleteUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/vnd.git-lfs+json' },
+          body: JSON.stringify({ oid, parts: body.parts || [] }),
+        });
+        if (!compRes.ok) {
+          throw new Error(`Hugging Face LFS 合并失败 (${compRes.status})`);
+        }
+      } else if (body.mode === 'basic' && body.verify_token) {
+        const ver = await verifyToken(body.verify_token, sessionSecret(env));
+        if (ver?.hfVerifyUrl) {
+          await fetch(ver.hfVerifyUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/vnd.git-lfs+json', ...(ver.headers || {}) },
+            body: JSON.stringify({ oid, size }),
+          });
+        }
+      }
+
+      await commitLfsFile({ channel, repo, repoType, storageKey, oid, size });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message || '提交 Hugging Face 失败' }, 502);
+    }
+
+    const now = nowIso();
+    const metaJson = JSON.stringify({ uploadMode: 'lfs', repo, repoType });
+    if (overwriteId > 0) {
+      const oldRow = await db.prepare('SELECT * FROM files WHERE id = ?').bind(overwriteId).first();
+      if (oldRow && (user.role === 'admin' || !oldRow.owner_id || Number(oldRow.owner_id) === user.id)) {
+        try {
+          const oldChan = await resolveFileChannel(db, env, oldRow);
+          await removeFromChannel({ env, channel: oldChan, fileRow: oldRow });
+        } catch {}
+        await db
+          .prepare(
+            `UPDATE files SET original_name = ?, saved_name = ?, size = ?, mime_type = ?, channel_id = ?, channel_type = 'huggingface', storage_key = ?, storage_meta = ?, created_at = ? WHERE id = ?`
+          )
+          .bind(origName, savedName, size, mime, channel.id, storageKey, metaJson, now, overwriteId)
+          .run();
+        return jsonResponse({
+          ok: true,
+          file: { id: overwriteId, original_name: origName, saved_name: savedName, size, mime_type: mime, folder_id: oldRow.folder_id, channel_id: channel.id, channel_type: 'huggingface', direct_enabled: Number(oldRow.direct_enabled) === 1, url: `file/${overwriteId}/${encodeURIComponent(origName)}`, created_at: now },
+        });
+      }
+    }
+
+    const res = await db
+      .prepare(
+        `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'huggingface', ?, ?, ?)`
+      )
+      .bind(origName, savedName, size, mime, folderId, user.id, channel.id, storageKey, metaJson, now)
+      .run();
+    const id = Number(res.meta?.last_row_id || 0);
+    return jsonResponse({
+      ok: true,
+      file: { id, original_name: origName, saved_name: savedName, size, mime_type: mime, folder_id: folderId, channel_id: channel.id, channel_type: 'huggingface', direct_enabled: false, url: `file/${id}/${encodeURIComponent(origName)}`, created_at: now },
+    });
   }
 
   // Upload file in Drive UI

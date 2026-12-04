@@ -1009,5 +1009,100 @@ describe('Cloudflare-File Worker', () => {
       await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fdRen }), env)
     ).json();
     assert.equal(renRes.file.original_name, 'big (1).bin');
+
+    // 5. Hugging Face LFS multipart upload (>100MB streaming flow)
+    const hfChan = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'HF Big', type: 'huggingface', config: { token: 'hf_tok', repo: 'alice/big' } }),
+        }),
+        env
+      )
+    ).json();
+
+    const fakeOid = 'a'.repeat(64);
+    const origFetch = globalThis.fetch;
+    let completedParts = null;
+    let committed = false;
+    globalThis.fetch = async (u, init = {}) => {
+      const urlStr = typeof u === 'string' ? u : u.url;
+      if (urlStr.includes('/info/lfs/objects/batch')) {
+        return new Response(
+          JSON.stringify({
+            transfer: 'multipart',
+            objects: [{
+              oid: fakeOid,
+              actions: {
+                upload: {
+                  href: 'https://hf.mock.local/complete',
+                  header: { chunk_size: '5', '1': 'https://hf.mock.local/part1', '2': 'https://hf.mock.local/part2' },
+                },
+              },
+            }],
+          }),
+          { status: 200 }
+        );
+      }
+      if (urlStr === 'https://hf.mock.local/part1') return new Response('', { status: 200, headers: { ETag: '"e1"' } });
+      if (urlStr === 'https://hf.mock.local/part2') return new Response('', { status: 200, headers: { ETag: '"e2"' } });
+      if (urlStr === 'https://hf.mock.local/complete') {
+        completedParts = JSON.parse(init.body).parts;
+        return new Response('', { status: 200 });
+      }
+      if (urlStr.includes('/commit/')) {
+        committed = true;
+        return new Response(JSON.stringify({ commitOid: 'c1' }), { status: 200 });
+      }
+      throw new Error(`Unexpected HF LFS fetch: ${urlStr}`);
+    };
+    try {
+      const hfInit = await (
+        await worker.fetch(
+          new Request('https://drive.test/api/files/hf-lfs/init', {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ filename: 'huge.iso', size: 10, oid: fakeOid, channel_id: hfChan.id }),
+          }),
+          env
+        )
+      ).json();
+      assert.equal(hfInit.mode, 'multipart');
+      assert.equal(hfInit.parts.length, 2);
+
+      const hp1 = await (await worker.fetch(new Request(`https://drive.test/api/files/hf-lfs/part?pt=${encodeURIComponent(hfInit.parts[0].token)}`, { method: 'PUT', headers: auth, body: '12345' }), env)).json();
+      const hp2 = await (await worker.fetch(new Request(`https://drive.test/api/files/hf-lfs/part?pt=${encodeURIComponent(hfInit.parts[1].token)}`, { method: 'PUT', headers: auth, body: '67890' }), env)).json();
+      assert.equal(hp1.etag, 'e1');
+      assert.equal(hp2.etag, 'e2');
+
+      const hfComp = await (
+        await worker.fetch(
+          new Request('https://drive.test/api/files/hf-lfs/complete', {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              mode: 'multipart',
+              channel_id: hfChan.id,
+              repo: hfInit.repo,
+              repo_type: hfInit.repo_type,
+              storage_key: hfInit.storage_key,
+              saved_name: hfInit.saved_name,
+              filename: 'huge.iso',
+              size: 10,
+              oid: fakeOid,
+              completion_token: hfInit.completion_token,
+              parts: [{ partNumber: 1, etag: hp1.etag }, { partNumber: 2, etag: hp2.etag }],
+            }),
+          }),
+          env
+        )
+      ).json();
+      assert.equal(hfComp.ok, true);
+      assert.equal(completedParts.length, 2);
+      assert.equal(committed, true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

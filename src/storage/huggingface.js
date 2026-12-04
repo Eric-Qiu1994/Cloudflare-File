@@ -273,6 +273,107 @@ export async function remove({ channel, storageKey, meta }) {
   }).catch(() => {});
 }
 
+export async function initLfsUpload({ channel, key, size, oid }) {
+  const cfg = channel.config;
+  const token = cleanToken(cfg);
+  const base = getBase(cfg);
+  const { repo, repoType, plural } = await resolveFullRepo(base, token, cfg);
+  if (!token || !repo || !repo.includes('/')) {
+    throw new Error('Hugging Face channel requires token and repo.');
+  }
+  const branch = String(cfg.branch || 'main').trim() || 'main';
+  const prefix = String(cfg.prefix || '').replace(/^\/+|\/+$/g, '');
+  const storageKey = prefix ? `${prefix}/${key}` : key;
+  const isPrivate = cfg.isPrivate !== false;
+  const repoPrefix = repoType === 'model' ? repo : `${plural}/${repo}`;
+  const batchUrl = `${base}/${repoPrefix}.git/info/lfs/objects/batch`;
+  const batchBody = JSON.stringify({
+    operation: 'upload',
+    transfers: ['multipart', 'basic'],
+    hash_algo: 'sha256',
+    objects: [{ oid, size }],
+  });
+  const batchHeaders = {
+    Authorization: `Bearer ${token}`,
+    Accept: 'application/vnd.git-lfs+json',
+    'Content-Type': 'application/vnd.git-lfs+json',
+  };
+
+  let batchRes = await fetch(batchUrl, { method: 'POST', headers: batchHeaders, body: batchBody });
+  if (batchRes.status === 404) {
+    const created = await tryCreateRepo(base, token, repoType, repo, isPrivate);
+    if (!created.ok && created.status !== 409) {
+      throw new Error(`Hugging Face auto-create repo failed (${created.status}): ${created.detail}`);
+    }
+    batchRes = await fetch(batchUrl, { method: 'POST', headers: batchHeaders, body: batchBody });
+  }
+  const batch = await batchRes.json().catch(() => ({}));
+  if (!batchRes.ok || !Array.isArray(batch.objects) || !batch.objects[0]) {
+    throw new Error(`Hugging Face LFS batch failed (${batchRes.status}): ${batch.message || batch.error || ''}`);
+  }
+  const obj = batch.objects[0];
+  if (obj.error) throw new Error(`Hugging Face LFS error: ${obj.error.message || obj.error.code}`);
+
+  const uploadAction = obj.actions?.upload;
+  if (!uploadAction?.href) {
+    return { mode: 'already_exists', storageKey, repo, repoType, branch };
+  }
+
+  if (batch.transfer === 'multipart' && uploadAction.header?.chunk_size) {
+    const chunkSize = Number(uploadAction.header.chunk_size);
+    const parts = [];
+    for (const [k, v] of Object.entries(uploadAction.header)) {
+      if (/^\d+$/.test(k) && typeof v === 'string') {
+        parts.push({ partNumber: Number(k), url: v });
+      }
+    }
+    parts.sort((a, b) => a.partNumber - b.partNumber);
+    return {
+      mode: 'multipart',
+      storageKey,
+      repo,
+      repoType,
+      branch,
+      chunkSize,
+      parts,
+      completionUrl: uploadAction.href,
+    };
+  }
+
+  return {
+    mode: 'basic',
+    storageKey,
+    repo,
+    repoType,
+    branch,
+    uploadUrl: uploadAction.href,
+    uploadHeaders: uploadAction.header || {},
+    verifyUrl: obj.actions?.verify?.href || '',
+    verifyHeaders: obj.actions?.verify?.header || {},
+  };
+}
+
+export async function commitLfsFile({ channel, repo, repoType, storageKey, oid, size }) {
+  const cfg = channel.config;
+  const token = cleanToken(cfg);
+  const base = getBase(cfg);
+  const plural = `${repoType || 'dataset'}s`;
+  const branch = String(cfg.branch || 'main').trim() || 'main';
+  const body =
+    JSON.stringify({ key: 'header', value: { summary: `Upload ${storageKey}`, description: '' } }) +
+    '\n' +
+    JSON.stringify({ key: 'lfsFile', value: { path: storageKey, algo: 'sha256', oid, size } }) +
+    '\n';
+  const res = await fetch(`${base}/api/${plural}/${repo}/commit/${encodeURIComponent(branch)}`, {
+    method: 'POST',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/x-ndjson' },
+    body,
+  });
+  if (!res.ok) {
+    throw new Error(`Hugging Face commit failed (${res.status}): ${await res.text().catch(() => '')}`);
+  }
+}
+
 export async function test({ channel }) {
   const cfg = channel.config;
   const token = cleanToken(cfg);
