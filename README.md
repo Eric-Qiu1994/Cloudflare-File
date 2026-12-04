@@ -103,7 +103,7 @@ npm run deploy
 ## 部署后首次配置
 
 1. 打开你的访问地址，使用默认用户名 `admin` 和你设置的 `ADMIN_PASSWORD` 登录。
-2. **配置多渠道存储（共支持 15 种存储渠道）**：进入 **个人中心 → ☁️ 存储渠道 → 新增存储渠道**：
+2. **配置多渠道存储（共支持 20 种存储渠道）**：进入 **个人中心 → ☁️ 存储渠道 → 新增存储渠道**：
    - **对象存储（OSSshelf 全系）**：
      - **Cloudflare R2**：直接使用绑定的 `R2`，支持 >100 MB 大文件自动分片上传。
      - **阿里云 OSS / 腾讯云 COS / 华为云 OBS**：内置 Virtual-Hosted 风格 S3 SigV4 签名。
@@ -111,8 +111,13 @@ npm run deploy
    - **主流网盘（OpenList 生态）**：
      - **Microsoft OneDrive**：支持国际版与世纪互联（Graph API v1.0，>4 MB 自动走 Upload Session）。
      - **Google Drive**：Drive API v3，支持指定父目录 ID。
+     - **Yandex 云盘**：官方 Yandex.Disk REST API v1（OAuth Token，测试自动返回已用/总空间）。
      - **阿里云盘 Open**：兼容 OpenList Refresh Token 刷新，支持资源库 / 备份盘。
-     - **OpenList / AList 网关**：连接你部署的 OpenList / OpenList-Worker，一键接入百度网盘、夸克网盘、115、123、天翼云盘、PikPak 等 40+ 网盘。
+     - **光鸭云盘**：支持 Access Token / Refresh Token + Client ID。
+     - **中国联通云盘（沃盘）**：支持 `pan.wo.cn` Access Token 挂载。
+     - **电信天翼云盘**：支持 `cloud.189.cn` Cookie 挂载。
+     - **中国移动云盘（139）**：支持 `personal_new` Authorization（Basic）挂载。
+     - **OpenList / AList 网关**：连接你部署的 OpenList / OpenList-Worker，一键接入百度网盘、夸克网盘、115、123、PikPak 等 40+ 网盘。
    - **社区与协议存储**：
      - **Hugging Face**：默认私有库 + 404 自动创建仓库 + >20 MB 自动走 LFS 分片流式上传（支持 >100 MB 大文件）。
      - **GitHub 仓库存储**：Contents API，适合轻量文件免费托管。

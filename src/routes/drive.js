@@ -1401,7 +1401,7 @@ export async function handleApiRoute(request, env, url) {
         let nextConfig = parsed.config;
         if (body?.config && typeof body.config === 'object') {
           nextConfig = { ...parsed.config };
-          const secretKeys = new Set(['botToken', 'secretAccessKey', 'password', 'token', 'clientSecret', 'refreshToken', 'dirPassword']);
+          const secretKeys = new Set(['botToken', 'secretAccessKey', 'password', 'token', 'clientSecret', 'refreshToken', 'dirPassword', 'cookie', 'authorization', 'accessToken']);
           for (const [k, v] of Object.entries(body.config)) {
             if (typeof v === 'string' && (v.includes('****') || (secretKeys.has(k) && v.trim() === ''))) continue;
             nextConfig[k] = v;

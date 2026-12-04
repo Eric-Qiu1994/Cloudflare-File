@@ -1139,6 +1139,11 @@ describe('Cloudflare-File Worker', () => {
     const gdId = await add('Google Drive', 'gdrive', { clientId: 'cid', clientSecret: 'csec', refreshToken: 'rt' });
     const aliId = await add('AliyunDrive', 'aliyundrive', { refreshToken: 'rt' });
     const olId = await add('OpenList Quark', 'openlist', { url: 'https://ol.mock.local', mountPath: '/quark', token: 'oltok' });
+    const ydId = await add('Yandex Disk', 'yandex', { token: 'yd_tok' });
+    const gyId = await add('GuangYa', 'guangya', { accessToken: 'gy_tok', clientId: 'cid1' });
+    const woId = await add('WoPan', 'wopan', { accessToken: 'wo_tok' });
+    const c189Id = await add('Cloud189', 'cloud189', { cookie: 'COOKIE_LOGIN_USER=abc' });
+    const cyId = await add('CaiYun', 'caiyun', { authorization: 'Basic test123' });
 
     const store = new Map();
     const origFetch = globalThis.fetch;
@@ -1193,6 +1198,37 @@ describe('Cloudflare-File Worker', () => {
       if (u === 'https://ol.mock.local/api/fs/get') return new Response(JSON.stringify({ code: 200, data: { raw_url: 'https://ol-dl.mock/1', size: 10 } }));
       if (u === 'https://ol-dl.mock/1') return new Response(store.get('ol'), { status: 200 });
       if (u === 'https://ol.mock.local/api/fs/remove') return new Response(JSON.stringify({ code: 200 }));
+      // Yandex Disk
+      if (u.startsWith('https://cloud-api.yandex.net/v1/disk/resources/upload')) return new Response(JSON.stringify({ href: 'https://yd-up.mock/1' }));
+      if (u === 'https://yd-up.mock/1') { store.set('yd', new Uint8Array(init.body)); return new Response('', { status: 201 }); }
+      if (u.startsWith('https://cloud-api.yandex.net/v1/disk/resources/download')) return new Response(JSON.stringify({ href: 'https://yd-dl.mock/1' }));
+      if (u === 'https://yd-dl.mock/1') return new Response(store.get('yd'), { status: 200 });
+      if (u.startsWith('https://cloud-api.yandex.net/v1/disk/resources')) return new Response('', { status: 204 });
+      // GuangYa
+      if (u === 'https://api-pan.xunlei.com/drive/v1/files' && m === 'POST') return new Response(JSON.stringify({ file: { id: 'gy1' }, resumable: { params: { upload_url: 'https://gy-up.mock/1' } } }));
+      if (u === 'https://gy-up.mock/1') { store.set('gy', new Uint8Array(init.body)); return new Response('', { status: 200 }); }
+      if (u === 'https://api-pan.xunlei.com/drive/v1/files/gy1') return new Response(JSON.stringify({ web_content_link: 'https://gy-dl.mock/1' }));
+      if (u === 'https://gy-dl.mock/1') return new Response(store.get('gy'), { status: 200 });
+      if (u === 'https://api-pan.xunlei.com/drive/v1/files:batchTrash') return new Response('{}', { status: 200 });
+      // WoPan
+      if (u.endsWith('/file/initUpload')) return new Response(JSON.stringify({ data: { fid: 'wo1', uploadUrl: 'https://wo-up.mock/1' } }));
+      if (u === 'https://wo-up.mock/1') { store.set('wo', new Uint8Array(init.body)); return new Response('', { status: 200 }); }
+      if (u.endsWith('/file/getDownloadUrl') && u.includes('panservice')) return new Response(JSON.stringify({ data: { downloadUrl: 'https://wo-dl.mock/1' } }));
+      if (u === 'https://wo-dl.mock/1') return new Response(store.get('wo'), { status: 200 });
+      if (u.endsWith('/file/delete')) return new Response('{}', { status: 200 });
+      // Cloud189
+      if (u.includes('initMultiUpload.action')) return new Response(JSON.stringify({ res_code: 0, data: { fileId: 'c189_1', uploadUrl: 'https://c189-up.mock/1' } }));
+      if (u === 'https://c189-up.mock/1') { store.set('c189', new Uint8Array(init.body)); return new Response('', { status: 200 }); }
+      if (u.includes('getFileDownloadUrl.action')) return new Response(JSON.stringify({ fileDownloadUrl: 'https://c189-dl.mock/1' }));
+      if (u === 'https://c189-dl.mock/1') return new Response(store.get('c189'), { status: 200 });
+      if (u.includes('createBatchTask.action')) return new Response('{}', { status: 200 });
+      // CaiYun (139)
+      if (u.endsWith('/hcy/file/create')) return new Response(JSON.stringify({ data: { fileId: 'cy1', uploadId: 'u1', partInfos: [{ uploadUrl: 'https://cy-up.mock/1' }] } }));
+      if (u === 'https://cy-up.mock/1') { store.set('cy', new Uint8Array(init.body)); return new Response('', { status: 200 }); }
+      if (u.endsWith('/hcy/file/complete')) return new Response('{}', { status: 200 });
+      if (u.endsWith('/hcy/file/getDownloadUrl')) return new Response(JSON.stringify({ data: { url: 'https://cy-dl.mock/1' } }));
+      if (u === 'https://cy-dl.mock/1') return new Response(store.get('cy'), { status: 200 });
+      if (u.endsWith('/hcy/recyclebin/batchTrash')) return new Response('{}', { status: 200 });
 
       throw new Error(`Unexpected fetch: ${m} ${u}`);
     };
@@ -1205,6 +1241,11 @@ describe('Cloudflare-File Worker', () => {
         [gdId, 'gdrive', 'gd-payload'],
         [aliId, 'aliyundrive', 'ali-payload'],
         [olId, 'openlist', 'ol-payload'],
+        [ydId, 'yandex', 'yd-payload'],
+        [gyId, 'guangya', 'gy-payload'],
+        [woId, 'wopan', 'wo-payload'],
+        [c189Id, 'cloud189', 'c189-payload'],
+        [cyId, 'caiyun', 'cy-payload'],
       ]) {
         const fd = new FormData();
         fd.append('file', new File([payload], `${type}.txt`, { type: 'text/plain' }));
