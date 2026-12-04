@@ -1,0 +1,23 @@
+name = "cloudflare-file"
+main = "src/index.js"
+compatibility_date = "2025-05-01"
+
+# Cloudflare D1 数据库（存储元数据、用户、分享、渠道与设置）
+[[d1_databases]]
+binding = "DB"
+database_name = "cloudflare-file-db"
+database_id = "REPLACE_WITH_YOUR_D1_DATABASE_ID"
+
+# Cloudflare R2 存储桶（默认存储渠道，可选；若仅使用 Telegram/S3/WebDAV 可注释掉）
+[[r2_buckets]]
+binding = "R2_BUCKET"
+bucket_name = "cloudflare-file-bucket"
+
+[vars]
+SITE_TITLE = "Cloudflare-File 私有云盘"
+ADMIN_USERNAME = "admin"
+# 生产环境建议通过 `wrangler secret put ADMIN_PASSWORD` 和 `wrangler secret put SESSION_SECRET` 设置
+ADMIN_PASSWORD = "change-me-in-production"
+SESSION_SECRET = "change-me-to-a-random-32-char-secret"
+# 可选：初始 API Token（未设置时首次启动自动生成并存入 D1 settings 表）
+# API_TOKEN = ""
