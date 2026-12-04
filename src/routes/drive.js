@@ -46,13 +46,14 @@ export async function getCurrentUser(request, env) {
   const payload = await verifyToken(token, sessionSecret(env));
   if (!payload?.uid) return null;
   const user = await env.DB
-    .prepare('SELECT id, username, role, enabled, created_at FROM users WHERE id = ?')
+    .prepare('SELECT id, username, nickname, role, enabled, created_at FROM users WHERE id = ?')
     .bind(payload.uid)
     .first();
   if (!user || Number(user.enabled) !== 1) return null;
   return {
     id: Number(user.id),
     username: user.username,
+    nickname: user.nickname || '',
     role: user.role,
     enabled: true,
     created_at: user.created_at,
@@ -139,7 +140,7 @@ export async function handleApiRoute(request, env, url) {
       {
         ok: true,
         token,
-        user: { id: Number(row.id), username: row.username, role: row.role },
+        user: { id: Number(row.id), username: row.username, nickname: row.nickname || '', role: row.role },
       },
       200,
       { 'Set-Cookie': makeSessionCookie(token, 86400 * 7, isHttps) }
@@ -254,6 +255,50 @@ export async function handleApiRoute(request, env, url) {
   // --- Authenticated Routes Below ---
   const user = await getCurrentUser(request, env);
   if (!user) return jsonResponse({ ok: false, error: '请先登录' }, 401);
+
+  // Profile (Personal Center)
+  if (path === '/api/profile' && method === 'GET') {
+    const myFiles = await db
+      .prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_size FROM files WHERE owner_id = ?')
+      .bind(user.id)
+      .first();
+    const myShares = await db
+      .prepare('SELECT COUNT(*) AS cnt FROM shares WHERE owner_id = ?')
+      .bind(user.id)
+      .first();
+    return jsonResponse({
+      ok: true,
+      user,
+      stats: {
+        files: Number(myFiles?.cnt || 0),
+        total_size: Number(myFiles?.total_size || 0),
+        shares: Number(myShares?.cnt || 0),
+      },
+    });
+  }
+
+  if (path === '/api/profile' && method === 'PUT') {
+    const body = await readJson(request);
+    const nickname = String(body?.nickname ?? '').trim().slice(0, 40);
+    await db.prepare('UPDATE users SET nickname = ? WHERE id = ?').bind(nickname, user.id).run();
+    return jsonResponse({ ok: true, user: { ...user, nickname } });
+  }
+
+  if (path === '/api/profile/password' && method === 'PUT') {
+    const body = await readJson(request);
+    const currentPassword = String(body?.current_password || '');
+    const newPassword = String(body?.new_password || '');
+    if (!currentPassword || newPassword.length < 6) {
+      return jsonResponse({ ok: false, error: '请输入当前密码，且新密码长度至少 6 位' }, 400);
+    }
+    const row = await db.prepare('SELECT password_hash FROM users WHERE id = ?').bind(user.id).first();
+    if (!row || !(await verifyPassword(currentPassword, row.password_hash))) {
+      return jsonResponse({ ok: false, error: '当前密码不正确' }, 400);
+    }
+    const nextHash = await hashPassword(newPassword);
+    await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(nextHash, user.id).run();
+    return jsonResponse({ ok: true });
+  }
 
   // Folders
   if (path === '/api/folders' && method === 'POST') {
@@ -576,11 +621,11 @@ export async function handleApiRoute(request, env, url) {
     // Users CRUD
     if (path === '/api/admin/users' && method === 'GET') {
       const { results } = await db
-        .prepare('SELECT id, username, role, enabled, created_at FROM users ORDER BY id ASC')
+        .prepare('SELECT id, username, nickname, role, enabled, created_at FROM users ORDER BY id ASC')
         .all();
       return jsonResponse({
         ok: true,
-        users: (results || []).map((u) => ({ ...u, id: Number(u.id), enabled: Number(u.enabled) === 1 })),
+        users: (results || []).map((u) => ({ ...u, id: Number(u.id), nickname: u.nickname || '', enabled: Number(u.enabled) === 1 })),
       });
     }
 

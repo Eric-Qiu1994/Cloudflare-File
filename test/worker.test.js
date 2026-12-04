@@ -484,4 +484,103 @@ describe('Cloudflare-File Worker', () => {
     assert.equal(data.ok, true);
     assert.equal(data.user.role, 'admin');
   });
+
+  it('supports Personal Center: profile stats, nickname update, and password change', async () => {
+    // Login as admin and create a regular user
+    const adminLogin = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+
+    const createRes = await worker.fetch(
+      new Request('https://drive.test/api/admin/users', {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${adminLogin.token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'alice', password: 'oldpassword', role: 'user' }),
+      }),
+      env
+    );
+    assert.equal(createRes.status, 201);
+
+    // Login as alice
+    const userLogin = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'alice', password: 'oldpassword' }),
+        }),
+        env
+      )
+    ).json();
+    const userAuth = { Authorization: `Bearer ${userLogin.token}` };
+
+    // Update nickname
+    const nickRes = await worker.fetch(
+      new Request('https://drive.test/api/profile', {
+        method: 'PUT',
+        headers: { ...userAuth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: '爱丽丝' }),
+      }),
+      env
+    );
+    assert.equal(nickRes.status, 200);
+    const nickData = await nickRes.json();
+    assert.equal(nickData.user.nickname, '爱丽丝');
+
+    // Verify GET /api/profile returns nickname and stats
+    const profRes = await worker.fetch(new Request('https://drive.test/api/profile', { headers: userAuth }), env);
+    const prof = await profRes.json();
+    assert.equal(prof.user.nickname, '爱丽丝');
+    assert.equal(prof.stats.files, 0);
+
+    // Wrong current password rejected
+    const badPwdRes = await worker.fetch(
+      new Request('https://drive.test/api/profile/password', {
+        method: 'PUT',
+        headers: { ...userAuth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current_password: 'wrong', new_password: 'newpassword123' }),
+      }),
+      env
+    );
+    assert.equal(badPwdRes.status, 400);
+
+    // Change password succeeds
+    const okPwdRes = await worker.fetch(
+      new Request('https://drive.test/api/profile/password', {
+        method: 'PUT',
+        headers: { ...userAuth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current_password: 'oldpassword', new_password: 'newpassword123' }),
+      }),
+      env
+    );
+    assert.equal(okPwdRes.status, 200);
+
+    // Old password no longer works; new password works
+    const oldTry = await worker.fetch(
+      new Request('https://drive.test/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'alice', password: 'oldpassword' }),
+      }),
+      env
+    );
+    assert.equal(oldTry.status, 401);
+
+    const newTry = await worker.fetch(
+      new Request('https://drive.test/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ username: 'alice', password: 'newpassword123' }),
+      }),
+      env
+    );
+    assert.equal(newTry.status, 200);
+  });
 });

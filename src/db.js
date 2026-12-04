@@ -6,6 +6,7 @@ const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL UNIQUE,
+    nickname TEXT NOT NULL DEFAULT '',
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'user',
     enabled INTEGER NOT NULL DEFAULT 1,
@@ -69,6 +70,13 @@ export async function ensureInitialized(env) {
 
   for (const sql of SCHEMA_STATEMENTS) {
     await db.prepare(sql).run();
+  }
+
+  // Idempotent migration for existing deployments without nickname column
+  try {
+    await db.prepare("ALTER TABLE users ADD COLUMN nickname TEXT NOT NULL DEFAULT ''").run();
+  } catch {
+    // Column already exists
   }
 
   // Bootstrap default admin user if none exists

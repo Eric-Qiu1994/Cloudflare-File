@@ -241,8 +241,9 @@ function renderShell(innerHtml) {
       <nav>
         <button class="nav-btn \${S.view==='drive'?'active':''}" onclick="switchView('drive')">我的文件</button>
         <button class="nav-btn \${S.view==='shares'?'active':''}" onclick="switchView('shares')">分享管理</button>
+        <button class="nav-btn \${S.view==='profile'?'active':''}" onclick="switchView('profile')">个人中心</button>
         \${S.user.role==='admin' ? \`<button class="nav-btn \${S.view==='admin'?'active':''}" onclick="switchView('admin')">管理后台</button>\` : ''}
-        <span style="font-size:12px;opacity:.9;padding:0 6px">\${esc(S.user.username)} (\${S.user.role})</span>
+        <span style="font-size:12px;opacity:.9;padding:0 6px">\${esc(S.user.nickname || S.user.username)} (\${S.user.role})</span>
         <button class="nav-btn" onclick="doLogout()">退出</button>
       </nav>
     </header>
@@ -421,6 +422,85 @@ window.delShare = async (id) => {
   if (!confirm('确认撤销此分享？')) return;
   try { await api('/api/shares/' + id, { method: 'DELETE' }); toast('已撤销'); loadShares(); } catch (e) { toast(e.message); }
 };
+
+// --- Profile (Personal Center) View ---
+async function loadProfile() {
+  const data = await api('/api/profile');
+  S.user = data.user;
+  const st = data.stats || { files: 0, total_size: 0, shares: 0 };
+  renderShell(\`
+    <div class="grid">
+      <div class="stat"><div class="k">我的文件</div><div class="v">\${st.files}</div></div>
+      <div class="stat"><div class="k">我的存储占用</div><div class="v">\${fmtSize(st.total_size)}</div></div>
+      <div class="stat"><div class="k">我的分享</div><div class="v">\${st.shares}</div></div>
+      <div class="stat"><div class="k">账号角色</div><div class="v" style="font-size:18px">\${S.user.role==='admin'?'管理员':'普通用户'}</div></div>
+    </div>
+    <div class="card" style="max-width:640px">
+      <h2 style="margin:0 0 12px">基本资料</h2>
+      <form id="nickForm">
+        <label>用户名（登录账号，不可修改）</label>
+        <input value="\${esc(S.user.username)}" disabled style="background:#f8fafc;color:var(--muted)">
+        <label>注册时间</label>
+        <input value="\${esc(S.user.created_at || '')}" disabled style="background:#f8fafc;color:var(--muted)">
+        <label>昵称（最多 40 字，留空则显示用户名）</label>
+        <input id="pNick" maxlength="40" value="\${esc(S.user.nickname || '')}" placeholder="输入你的显示昵称">
+        <div style="margin-top:14px"><button class="btn" type="submit">保存资料</button></div>
+      </form>
+    </div>
+    <div class="card" style="max-width:640px">
+      <h2 style="margin:0 0 12px">修改密码</h2>
+      <form id="pwdForm">
+        <div id="pwdMsg" style="display:none;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px"></div>
+        <label>当前密码</label>
+        <input id="pOld" type="password" required autocomplete="current-password">
+        <label>新密码（至少 6 位）</label>
+        <input id="pNew" type="password" required minlength="6" autocomplete="new-password">
+        <label>确认新密码</label>
+        <input id="pNew2" type="password" required minlength="6" autocomplete="new-password">
+        \${S.user.role==='admin' ? '<div class="muted" style="margin-top:8px">提示：若在 Cloudflare 后台配置了 ADMIN_PASSWORD 环境变量，建议同步更新该 Secret。</div>' : ''}
+        <div style="margin-top:14px"><button class="btn" type="submit">更新密码</button></div>
+      </form>
+    </div>
+  \`);
+
+  $('#nickForm').onsubmit = async (e) => {
+    e.preventDefault();
+    try {
+      const r = await api('/api/profile', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ nickname: $('#pNick').value })
+      });
+      S.user = r.user;
+      toast('资料已保存');
+      loadProfile();
+    } catch (err) { toast(err.message); }
+  };
+
+  $('#pwdForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const msg = $('#pwdMsg');
+    msg.style.display = 'none';
+    const p1 = $('#pNew').value, p2 = $('#pNew2').value;
+    if (p1 !== p2) {
+      msg.style.cssText = 'display:block;background:#fee2e2;color:#b91c1c;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px';
+      msg.textContent = '两次输入的新密码不一致';
+      return;
+    }
+    try {
+      await api('/api/profile/password', {
+        method: 'PUT', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current_password: $('#pOld').value, new_password: p1 })
+      });
+      $('#pOld').value = ''; $('#pNew').value = ''; $('#pNew2').value = '';
+      msg.style.cssText = 'display:block;background:#dcfce7;color:#15803d;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px';
+      msg.textContent = '密码修改成功';
+      toast('密码已更新');
+    } catch (err) {
+      msg.style.cssText = 'display:block;background:#fee2e2;color:#b91c1c;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px';
+      msg.textContent = err.message;
+    }
+  };
+}
 
 // --- Admin View ---
 async function loadAdmin() {
@@ -620,6 +700,7 @@ window.switchView = (v) => {
   S.view = v;
   if (v === 'drive') loadDrive();
   else if (v === 'shares') loadShares();
+  else if (v === 'profile') loadProfile();
   else if (v === 'admin') loadAdmin();
 };
 window.doLogout = async () => {
