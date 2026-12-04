@@ -96,7 +96,7 @@ npm run deploy
      - `SESSION_SECRET`：32 位以上随机字符串
    - 保存后自动生效，首次访问会自动完成 D1 建表与初始化。
 
-> **注意**：如果在后台添加了 Bindings，请不要在 `wrangler.toml` 中再取消注释 `[[d1_databases]]` / `[[r2_buckets]]`，避免重复冲突；如果后续使用本地 `wrangler deploy` 覆盖部署，建议改回在 `wrangler.toml` 声明绑定以防命令行部署重置后台绑定。
+> **重要（防止自动部署丢失 D1/R2 绑定）**：`wrangler.toml` 已开启 `keep_vars = true`（会保留你在后台设置的环境变量与 Secret），但 Wrangler 部署机制**不会**保留未写入 `wrangler.toml` 的 D1/R2 绑定。如果你使用 GitHub 自动部署，建议取消 `wrangler.toml` 中 `[[d1_databases]]` 和 `[[r2_buckets]]` 的注释并填入真实 `database_id` / `bucket_name`（仓库可设为 Private 私有库），这样每次自动部署都不会重置绑定。
 
 ---
 

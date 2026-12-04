@@ -1,6 +1,8 @@
 name = "cloudflare-file"
 main = "src/index.js"
 compatibility_date = "2025-05-01"
+# 保留 Cloudflare Dashboard 中手动设置的环境变量（Secret 本身也会保留）
+keep_vars = true
 
 # 推荐直接在 Cloudflare Dashboard → Worker → Settings → Bindings 中添加绑定：
 #   - D1 Database 变量名：D1（同时也兼容 d1 / DB）
