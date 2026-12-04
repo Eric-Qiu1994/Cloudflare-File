@@ -728,7 +728,7 @@ function renderProfile() {
       <td>
         <div class="row" style="gap:6px">
           <button class="btn btn-sm btn-ghost" onclick="testChan(\${c.id})">测试</button>
-          <button class="btn btn-sm btn-ghost" onclick="editChanQuota(\${c.id}, \${quotaGb})">容量</button>
+          <button class="btn btn-sm btn-ghost" onclick="openEditChannelModal(\${c.id})">编辑</button>
           \${!c.is_default ? \`<button class="btn btn-sm btn-ghost" onclick="setDefaultChan(\${c.id})">设为默认</button>\` : ''}
           <button class="btn btn-sm btn-ghost" onclick="toggleChan(\${c.id}, \${!c.enabled})">\${c.enabled?'禁用':'启用'}</button>
           <button class="btn btn-sm btn-danger" onclick="delChan(\${c.id})">删除</button>
@@ -868,32 +868,60 @@ async function loadAdmin() {
   return loadProfile();
 }
 
-window.openAddChannelModal = () => {
-  const fieldsByType = {
-    r2: '<label>对象键前缀（可选）</label><input id="cfPrefix" value="uploads">',
-    telegram: '<label>Bot Token</label><input id="cfBotToken" placeholder="123456:ABC..."><label>Chat ID / 频道 ID</label><input id="cfChatId" placeholder="-1001234567890"><label>自定义 API 反代（可选）</label><input id="cfApiBase" placeholder="https://api.telegram.org">',
-    s3: '<label>Endpoint</label><input id="cfEndpoint" placeholder="https://s3.amazonaws.com"><label>Bucket</label><input id="cfBucket"><label>Region</label><input id="cfRegion" value="auto"><label>Access Key ID</label><input id="cfAk"><label>Secret Access Key</label><input id="cfSk" type="password"><label>对象前缀（可选）</label><input id="cfPrefix" value="uploads">',
-    webdav: '<label>WebDAV URL</label><input id="cfUrl" placeholder="https://dav.example.com/dav"><label>用户名</label><input id="cfUser"><label>密码</label><input id="cfPass" type="password"><label>基础目录（可选）</label><input id="cfBasePath" value="uploads">',
-    huggingface: '<label>Access Token（需 Write 权限）</label><input id="cfHfToken" type="password" placeholder="hf_..."><label>仓库名（填 仓库名 或 用户名/仓库名，不存在将自动创建）</label><input id="cfHfRepo" placeholder="File 或 username/File"><label>仓库类型</label><select id="cfHfType"><option value="dataset" selected>Dataset（数据集，推荐）</option><option value="model">Model（模型）</option><option value="space">Space</option></select><label style="display:flex;align-items:center;gap:8px;margin-top:10px"><input id="cfHfPrivate" type="checkbox" style="width:auto" checked> 私有仓库（推荐，不存在时自动创建私有库）</label><label>分支</label><input id="cfHfBranch" value="main"><label>目录前缀（可选）</label><input id="cfPrefix" value="uploads"><label>自定义反代地址（可选）</label><input id="cfApiBase" placeholder="https://huggingface.co">'
+window.openAddChannelModal = () => openChannelModal(null);
+window.openEditChannelModal = (id) => {
+  const ch = (S.adminChannels || []).find((c) => c.id === id);
+  if (!ch) return toast('渠道不存在');
+  openChannelModal(ch);
+};
+
+function openChannelModal(existing) {
+  const isEdit = Boolean(existing);
+  const cfg = existing?.config || {};
+  const secretHint = isEdit ? '留空则保持原密钥不变' : '';
+  const buildFields = (type) => {
+    if (type === 'r2') {
+      return \`<label>对象键前缀（可选）</label><input id="cfPrefix" value="\${esc(cfg.prefix ?? (isEdit ? '' : 'uploads'))}">\`;
+    }
+    if (type === 'telegram') {
+      return \`<label>Bot Token</label><input id="cfBotToken" type="password" placeholder="\${secretHint || '123456:ABC...'}"><label>Chat ID / 频道 ID</label><input id="cfChatId" value="\${esc(cfg.chatId || '')}" placeholder="-1001234567890"><label>自定义 API 反代（可选）</label><input id="cfApiBase" value="\${esc(cfg.apiBase || '')}" placeholder="https://api.telegram.org">\`;
+    }
+    if (type === 's3') {
+      return \`<label>Endpoint</label><input id="cfEndpoint" value="\${esc(cfg.endpoint || '')}" placeholder="https://s3.amazonaws.com"><label>Bucket</label><input id="cfBucket" value="\${esc(cfg.bucket || '')}"><label>Region</label><input id="cfRegion" value="\${esc(cfg.region || 'auto')}"><label>Access Key ID</label><input id="cfAk" value="\${esc(cfg.accessKeyId || '')}"><label>Secret Access Key</label><input id="cfSk" type="password" placeholder="\${secretHint}"><label>对象前缀（可选）</label><input id="cfPrefix" value="\${esc(cfg.prefix ?? (isEdit ? '' : 'uploads'))}">\`;
+    }
+    if (type === 'webdav') {
+      return \`<label>WebDAV URL</label><input id="cfUrl" value="\${esc(cfg.url || '')}" placeholder="https://dav.example.com/dav"><label>用户名</label><input id="cfUser" value="\${esc(cfg.username || '')}"><label>密码</label><input id="cfPass" type="password" placeholder="\${secretHint}"><label>基础目录（可选）</label><input id="cfBasePath" value="\${esc(cfg.basePath ?? (isEdit ? '' : 'uploads'))}">\`;
+    }
+    return \`<label>Access Token（需 Write 权限）</label><input id="cfHfToken" type="password" placeholder="\${secretHint || 'hf_...'}"><label>仓库名（填 仓库名 或 用户名/仓库名，不存在将自动创建）</label><input id="cfHfRepo" value="\${esc(cfg.repo || '')}" placeholder="File 或 username/File"><label>仓库类型</label><select id="cfHfType"><option value="dataset" \${(cfg.repoType||'dataset')==='dataset'?'selected':''}>Dataset（数据集，推荐）</option><option value="model" \${cfg.repoType==='model'?'selected':''}>Model（模型）</option><option value="space" \${cfg.repoType==='space'?'selected':''}>Space</option></select><label style="display:flex;align-items:center;gap:8px;margin-top:10px"><input id="cfHfPrivate" type="checkbox" style="width:auto" \${cfg.isPrivate!==false?'checked':''}> 私有仓库（推荐，不存在时自动创建私有库）</label><label>分支</label><input id="cfHfBranch" value="\${esc(cfg.branch || 'main')}"><label>目录前缀（可选）</label><input id="cfPrefix" value="\${esc(cfg.prefix ?? (isEdit ? '' : 'uploads'))}"><label>自定义反代地址（可选）</label><input id="cfApiBase" value="\${esc(cfg.apiBase || '')}" placeholder="https://huggingface.co">\`;
   };
+  const initType = existing?.type || 'r2';
+  const initQuota = isEdit ? String(existing.quota_gb || 0) : '10';
   openModal(\`
-    <h3 style="margin:0 0 10px">新增存储渠道</h3>
-    <label>渠道名称</label><input id="chName" placeholder="例如：Telegram 图床 / Hugging Face">
+    <h3 style="margin:0 0 10px">\${isEdit ? '编辑存储渠道' : '新增存储渠道'}</h3>
+    <label>渠道名称</label><input id="chName" value="\${esc(existing?.name || '')}" placeholder="例如：Telegram 图床 / Hugging Face">
     <label>渠道类型</label>
-    <select id="chType"><option value="r2">Cloudflare R2</option><option value="telegram">Telegram Bot</option><option value="s3">S3 兼容存储</option><option value="webdav">WebDAV</option><option value="huggingface">Hugging Face</option></select>
-    <div id="chFields">\${fieldsByType.r2}</div>
-    <label>容量上限（GB，留空或填 0 表示不限）</label><input id="chQuota" type="number" min="0" step="0.1" value="10" placeholder="例如 R2 免费版 10，HF 100，0 为不限">
-    <label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input id="chDef" type="checkbox" style="width:auto"> 设为默认上传渠道</label>
+    <select id="chType" \${isEdit ? 'disabled style="background:#f8fafc;color:var(--muted)"' : ''}>
+      <option value="r2" \${initType==='r2'?'selected':''}>Cloudflare R2</option>
+      <option value="telegram" \${initType==='telegram'?'selected':''}>Telegram Bot</option>
+      <option value="s3" \${initType==='s3'?'selected':''}>S3 兼容存储</option>
+      <option value="webdav" \${initType==='webdav'?'selected':''}>WebDAV</option>
+      <option value="huggingface" \${initType==='huggingface'?'selected':''}>Hugging Face</option>
+    </select>
+    <div id="chFields">\${buildFields(initType)}</div>
+    <label>容量上限（GB，留空或填 0 表示不限）</label><input id="chQuota" type="number" min="0" step="0.1" value="\${esc(initQuota)}" placeholder="例如 R2 免费版 10，HF 100，0 为不限">
+    <label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input id="chDef" type="checkbox" style="width:auto" \${existing?.is_default?'checked':''}> 设为默认上传渠道</label>
     <div class="row" style="margin-top:16px;justify-content:flex-end">
       <button class="btn btn-ghost" onclick="closeModal()">取消</button>
       <button class="btn" id="chSave">保存</button>
     </div>
   \`);
   const defaultQuotas = { r2: '10', telegram: '0', s3: '0', webdav: '0', huggingface: '100' };
-  $('#chType').onchange = (e) => {
-    $('#chFields').innerHTML = fieldsByType[e.target.value];
-    $('#chQuota').value = defaultQuotas[e.target.value] ?? '0';
-  };
+  if (!isEdit) {
+    $('#chType').onchange = (e) => {
+      $('#chFields').innerHTML = buildFields(e.target.value);
+      $('#chQuota').value = defaultQuotas[e.target.value] ?? '0';
+    };
+  }
   $('#chSave').onclick = async () => {
     const type = $('#chType').value;
     let config = {};
@@ -904,11 +932,18 @@ window.openAddChannelModal = () => {
     if (type === 'huggingface') config = { token: $('#cfHfToken').value.trim(), repo: $('#cfHfRepo').value.trim(), repoType: $('#cfHfType').value, isPrivate: $('#cfHfPrivate').checked, branch: $('#cfHfBranch').value.trim() || 'main', prefix: $('#cfPrefix').value.trim(), apiBase: $('#cfApiBase').value.trim() };
     config.quotaGb = Math.max(0, Number($('#chQuota').value) || 0);
     try {
-      await api('/api/admin/channels', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: $('#chName').value.trim(), type, config, is_default: $('#chDef').checked }) });
-      closeModal(); toast('渠道已添加'); await boot(false); loadAdmin();
+      const payload = { name: $('#chName').value.trim(), config, is_default: $('#chDef').checked };
+      if (isEdit) {
+        await api('/api/admin/channels/' + existing.id, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+        toast('渠道已更新');
+      } else {
+        await api('/api/admin/channels', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...payload, type }) });
+        toast('渠道已添加');
+      }
+      closeModal(); await boot(false); loadProfile();
     } catch (e) { toast(e.message); }
   };
-};
+}
 
 window.testChan = async (id) => {
   try { const r = await api('/api/admin/channels/' + id + '/test', { method: 'POST' }); toast(r.message || '连接正常'); } catch (e) { toast(e.message); }
