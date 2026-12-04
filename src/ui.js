@@ -1438,7 +1438,7 @@ function renderProfile() {
         <div class="row"><input id="cToken" value="\${esc(cfg.api_token||'')}" style="flex:1"><button type="button" class="btn btn-ghost" onclick="regenToken()">重新生成</button></div>
         <div class="row">
           <div style="flex:1"><label>允许的后缀（逗号分隔，留空不限）</label><input id="cExt" value="\${esc(cfg.api_allowed_ext||'')}"></div>
-          <div style="width:160px"><label>单文件上限 (MB)</label><input id="cMax" type="number" min="1" max="1024" value="\${esc(cfg.api_max_mb||'100')}"></div>
+          <div style="width:200px"><label>单文件上限 (MB，0 为不限)</label><input id="cMax" type="number" min="0" value="\${esc(cfg.api_max_mb ?? '100')}"></div>
         </div>
         <div style="margin-top:14px"><button class="btn" type="submit">保存设置</button></div>
       </form>

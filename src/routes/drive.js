@@ -21,6 +21,7 @@ import {
   jsonResponse,
   maskChannelConfig,
   nowIso,
+  parseMaxMb,
   randomCode,
   randomHex,
   safeBaseName,
@@ -430,8 +431,8 @@ export async function handleApiRoute(request, env, url) {
     }
     const content = typeof body?.content === 'string' ? body.content : '';
     const bytes = new TextEncoder().encode(content);
-    const maxMb = Math.max(1, Number(await getSetting(db, 'api_max_mb', '100')) || 100);
-    if (bytes.byteLength > maxMb * 1024 * 1024) {
+    const maxMb = parseMaxMb(await getSetting(db, 'api_max_mb', '100'), 100);
+    if (maxMb > 0 && bytes.byteLength > maxMb * 1024 * 1024) {
       return jsonResponse({ ok: false, error: `文件大小超过上限 ${maxMb} MB` }, 413);
     }
     const folderId = body?.folder_id ? Number(body.folder_id) || null : null;
@@ -548,7 +549,7 @@ export async function handleApiRoute(request, env, url) {
       }
       origName = safeBaseName(origName);
       const bytes = new Uint8Array(await remoteRes.arrayBuffer());
-      const maxMb = Math.max(1, Number(await getSetting(db, 'api_max_mb', '100')) || 100);
+      const maxMb = parseMaxMb(await getSetting(db, 'api_max_mb', '100'), 100);
       const vErr = validateUploadFile(origName, bytes.byteLength, { maxMb, allowedExt: '' });
       if (vErr) throw new Error(vErr.error);
 
@@ -951,7 +952,7 @@ export async function handleApiRoute(request, env, url) {
       return jsonResponse({ ok: false, error: '缺少文件字段 file' }, 400);
     }
 
-    const maxMb = Math.max(1, Number(await getSetting(db, 'api_max_mb', '100')) || 100);
+    const maxMb = parseMaxMb(await getSetting(db, 'api_max_mb', '100'), 100);
     const overrideName = formData.get('override_name');
     const origName = safeBaseName((typeof overrideName === 'string' && overrideName.trim()) ? overrideName.trim() : (uploaded.name || 'file'));
     const bytes = new Uint8Array(await uploaded.arrayBuffer());
@@ -1451,7 +1452,7 @@ export async function handleApiRoute(request, env, url) {
         await setSetting(db, 'editable_ext', cleanEdit);
       }
       if (body?.api_max_mb !== undefined) {
-        const maxMb = Math.max(1, Math.min(1024, Number(body.api_max_mb) || 100));
+        const maxMb = parseMaxMb(body.api_max_mb, 0);
         await setSetting(db, 'api_max_mb', String(maxMb));
       }
       if (body?.site_title !== undefined) {

@@ -206,8 +206,18 @@ export function buildContentDisposition(origName, savedName, inline = false) {
   return `${mode}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(origName)}`;
 }
 
+export function parseMaxMb(raw, fallback = 100) {
+  if (raw === '' || raw === null || raw === undefined) return fallback;
+  const n = Number(raw);
+  if (!Number.isFinite(n) || n < 0) return fallback;
+  return Math.floor(n); // 0 = unlimited
+}
+
 export function validateUploadFile(origName, size, { maxMb = 100, allowedExt = '' } = {}) {
-  if (size <= 0 || size > maxMb * 1024 * 1024) {
+  if (size <= 0) {
+    return { status: 413, error: 'File size must be at least 1 byte.' };
+  }
+  if (maxMb > 0 && size > maxMb * 1024 * 1024) {
     return { status: 413, error: `File size must be between 1 byte and ${maxMb} MB.` };
   }
   const ext = getExtension(origName);

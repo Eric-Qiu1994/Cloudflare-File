@@ -12,6 +12,7 @@ import {
   guessMimeType,
   jsonResponse,
   nowIso,
+  parseMaxMb,
   safeBaseName,
   timingSafeEqual,
   validateUploadFile,
@@ -157,7 +158,7 @@ export async function handleCompatApi(request, env, url) {
     return jsonResponse({ ok: false, error: 'Missing uploaded file field "file".' }, 400);
   }
 
-  const maxMb = Math.max(1, Number(await getSetting(db, 'api_max_mb', '100')) || 100);
+  const maxMb = parseMaxMb(await getSetting(db, 'api_max_mb', '100'), 100);
   const allowedExt = await getSetting(db, 'api_allowed_ext', '');
   const origName = safeBaseName(uploaded.name || 'file');
   const bytes = new Uint8Array(await uploaded.arrayBuffer());
