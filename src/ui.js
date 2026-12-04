@@ -112,7 +112,10 @@ const S = {
   siteTitle: ${JSON.stringify(siteTitle)},
   channels: [],
   editableExt: [],
-  view: 'drive', // drive | shares | profile
+  transfers: [],
+  txSeq: 1,
+  txRunning: false,
+  view: 'drive', // drive | shares | transfers | profile
   profileTab: 'info', // info | password | overview | channels | users | settings
   profileStats: { files: 0, total_size: 0, shares: 0 },
   folderId: null,
@@ -288,11 +291,13 @@ function renderLogin() {
 function renderShell(innerHtml) {
   const displayName = S.user.nickname || S.user.username;
   const initial = (displayName || 'U').slice(0, 1).toUpperCase();
+  const activeTx = (S.transfers || []).filter((t) => t.status === 'uploading' || t.status === 'queued').length;
   $('#app').innerHTML = \`
     <header class="grad">
       <div class="brand" onclick="switchView('drive')">☁️ \${esc(S.siteTitle)}</div>
       <nav>
         <button class="nav-btn \${S.view==='drive'?'active':''}" onclick="switchView('drive')">我的文件</button>
+        <button class="nav-btn \${S.view==='transfers'?'active':''}" onclick="switchView('transfers')">传输列表\${activeTx ? ' (' + activeTx + ')' : ''}</button>
         <button class="nav-btn \${S.view==='shares'?'active':''}" onclick="switchView('shares')">分享管理</button>
         <div class="user-menu">
           <button class="user-trigger" id="userMenuBtn" onclick="toggleUserMenu(event)">
@@ -495,150 +500,354 @@ async function resolveConflict(filename, folderId, batchPolicy) {
   return { action: 'upload', filename: choice.newName, overwriteId: 0 };
 }
 
-async function uploadSingleFile(file, targetFolderId, label, resolved) {
-  const CHUNK_THRESHOLD = 20 * 1024 * 1024; // 20 MB
-  const CHUNK_SIZE = 10 * 1024 * 1024;      // 10 MB per part (R2 minimum 5 MB)
-  const chanType = getActiveChannelType();
+function xhrUpload(url, { method = 'POST', body, onProgress, onRegisterAbort }) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open(method, url, true);
+    xhr.withCredentials = true;
+    if (onRegisterAbort) onRegisterAbort(() => xhr.abort());
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && onProgress) onProgress(e.loaded, e.total);
+    };
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText || '{}'); } catch { data = { ok: false, error: 'HTTP ' + xhr.status }; }
+      if (xhr.status >= 200 && xhr.status < 300 && data.ok !== false) resolve(data);
+      else reject(new Error(data.error || data.message || ('请求失败 ' + xhr.status)));
+    };
+    xhr.onerror = () => reject(new Error('网络错误'));
+    xhr.onabort = () => reject(Object.assign(new Error('ABORTED'), { aborted: true }));
+    xhr.send(body);
+  });
+}
 
-  if (file.size > CHUNK_THRESHOLD && chanType === 'r2') {
-    setUploadProgress(\`\${label} · 初始化分片上传 (\${fmtSize(file.size)})...\`, 1);
-    const init = await api('/api/files/multipart/init', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        filename: resolved.filename,
-        size: file.size,
-        mime_type: file.type || '',
-        folder_id: targetFolderId,
-        channel_id: S.selectedChannelId ? Number(S.selectedChannelId) : null,
-      })
-    });
-    const totalParts = Math.ceil(file.size / CHUNK_SIZE);
-    const parts = [];
-    try {
-      for (let partNum = 1; partNum <= totalParts; partNum++) {
-        const start = (partNum - 1) * CHUNK_SIZE;
-        const end = Math.min(file.size, start + CHUNK_SIZE);
-        const chunk = file.slice(start, end);
-        const pct = Math.round(((partNum - 1) / totalParts) * 95);
-        setUploadProgress(\`\${label} · 分片 \${partNum}/\${totalParts} (\${pct}%)\`, pct);
-        const pQs = new URLSearchParams({
-          upload_id: init.upload_id,
-          storage_key: init.storage_key,
-          part_number: String(partNum),
-        });
-        const pRes = await api('/api/files/multipart/part?' + pQs.toString(), {
-          method: 'PUT',
-          body: chunk,
-        });
-        parts.push({ partNumber: pRes.partNumber, etag: pRes.etag });
-      }
-      setUploadProgress(\`\${label} · 合并分片中...\`, 98);
-      await api('/api/files/multipart/complete', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          upload_id: init.upload_id,
-          storage_key: init.storage_key,
-          saved_name: init.saved_name,
-          filename: resolved.filename,
-          size: file.size,
-          mime_type: init.mime_type,
-          folder_id: targetFolderId,
-          channel_id: init.channel_id,
-          parts,
-          overwrite_file_id: resolved.overwriteId || 0,
-        })
-      });
-      setUploadProgress(\`\${label} · 上传完成 (100%)\`, 100);
-      return;
-    } catch (err) {
-      await fetch('/api/files/multipart/abort', {
+function updateTransferDom(tx) {
+  const row = document.getElementById('tx-row-' + tx.id);
+  if (!row) return;
+  const pct = tx.size > 0 ? Math.min(100, Math.round((tx.loaded / tx.size) * 100)) : (tx.status === 'done' ? 100 : 0);
+  const bar = row.querySelector('.tx-bar-fill');
+  const txt = row.querySelector('.tx-status');
+  const pctEl = row.querySelector('.tx-pct');
+  if (bar) bar.style.width = (tx.status === 'done' ? 100 : Math.max(pct > 0 ? 2 : 0, pct)) + '%';
+  if (pctEl) pctEl.textContent = pct + '% · ' + fmtSize(tx.loaded) + ' / ' + fmtSize(tx.size);
+  if (txt) txt.innerHTML = transferStatusHtml(tx);
+}
+
+function transferStatusHtml(tx) {
+  if (tx.status === 'done') return '<span class="badge badge-on">已完成</span>';
+  if (tx.status === 'uploading') return \`<span class="badge">上传中</span> <span class="muted">\${esc(tx.statusText || '')}</span>\`;
+  if (tx.status === 'queued') return '<span class="badge badge-tg">等待中</span>';
+  if (tx.status === 'paused') return '<span class="badge badge-s3">已暂停</span>';
+  if (tx.status === 'skipped') return '<span class="badge" style="background:#e2e8f0;color:#475569">已跳过</span>';
+  return \`<span class="badge" style="background:#fee2e2;color:#b91c1c">失败</span> <span class="muted">\${esc(tx.statusText || '')}</span>\`;
+}
+
+function renderTransfers() {
+  const list = S.transfers || [];
+  const selectedCount = list.filter((t) => t.selected).length;
+  const allChecked = list.length > 0 && selectedCount === list.length;
+
+  const rows = list.map((tx) => {
+    const pct = tx.size > 0 ? Math.min(100, Math.round((tx.loaded / tx.size) * 100)) : (tx.status === 'done' ? 100 : 0);
+    return \`<tr id="tx-row-\${tx.id}">
+      <td style="width:36px"><input type="checkbox" style="width:auto" \${tx.selected?'checked':''} onchange="toggleTxSelect(\${tx.id}, this.checked)"></td>
+      <td>
+        <strong>\${esc(tx.displayName)}</strong>
+        <div class="bar" style="max-width:320px;margin-top:6px"><span class="tx-bar-fill" style="width:\${tx.status==='done'?100:Math.max(pct>0?2:0,pct)}%"></span></div>
+        <div class="muted tx-pct" style="font-size:11.5px;margin-top:3px">\${pct}% · \${fmtSize(tx.loaded)} / \${fmtSize(tx.size)}</div>
+      </td>
+      <td class="tx-status">\${transferStatusHtml(tx)}</td>
+    </tr>\`;
+  }).join('') || '<tr><td colspan="3" class="muted" style="text-align:center;padding:28px">暂无传输任务，可在「我的文件」中选择文件或文件夹上传</td></tr>';
+
+  renderShell(\`
+    <div class="card">
+      <div class="row" style="gap:8px;margin-bottom:14px">
+        <h2 style="margin:0;font-size:17px">传输列表</h2>
+        <span class="muted">（共 \${list.length} 项）</span>
+        <span class="spacer"></span>
+        <button class="btn btn-sm btn-ghost" onclick="pauseAllTransfers()">⏸ 全部暂停</button>
+        <button class="btn btn-sm" onclick="resumeAllTransfers()">▶️ 全部开始</button>
+        <button class="btn btn-sm btn-danger" onclick="removeAllTransfers()">🗑️ 全部删除</button>
+      </div>
+      \${selectedCount > 0 ? \`
+        <div class="row" style="gap:8px;padding:10px 12px;background:#eef2ff;border-radius:10px;margin-bottom:14px">
+          <strong style="font-size:13px;color:var(--primary)">已选中 \${selectedCount} 项</strong>
+          <span class="spacer"></span>
+          <button class="btn btn-sm btn-ghost" onclick="pauseSelectedTransfers()">⏸ 暂停</button>
+          <button class="btn btn-sm" onclick="resumeSelectedTransfers()">▶️ 开始</button>
+          <button class="btn btn-sm btn-danger" onclick="removeSelectedTransfers()">🗑️ 删除</button>
+        </div>
+      \` : ''}
+      <table>
+        <thead>
+          <tr>
+            <th style="width:36px"><input type="checkbox" style="width:auto" \${allChecked?'checked':''} onchange="toggleAllTxSelect(this.checked)"></th>
+            <th>文件名 / 上传进度</th>
+            <th>状态</th>
+          </tr>
+        </thead>
+        <tbody>\${rows}</tbody>
+      </table>
+    </div>
+  \`);
+}
+
+window.toggleTxSelect = (id, checked) => {
+  const tx = S.transfers.find((t) => t.id === id);
+  if (tx) tx.selected = Boolean(checked);
+  if (S.view === 'transfers') renderTransfers();
+};
+window.toggleAllTxSelect = (checked) => {
+  S.transfers.forEach((t) => { t.selected = Boolean(checked); });
+  if (S.view === 'transfers') renderTransfers();
+};
+
+function pauseTx(tx) {
+  if (tx.status === 'uploading' || tx.status === 'queued') {
+    tx.status = 'paused';
+    tx.statusText = '已暂停';
+    if (tx._abort) { const fn = tx._abort; tx._abort = null; fn(); }
+  }
+}
+function resumeTx(tx) {
+  if (tx.status === 'paused' || tx.status === 'error') {
+    tx.status = 'queued';
+    tx.statusText = '';
+  }
+}
+function removeTxList(predicate) {
+  const toRemove = S.transfers.filter(predicate);
+  for (const tx of toRemove) {
+    tx.status = 'removed';
+    if (tx._abort) { const fn = tx._abort; tx._abort = null; fn(); }
+    if (tx.mpState?.upload_id) {
+      fetch('/api/files/multipart/abort', {
         method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ upload_id: init.upload_id, storage_key: init.storage_key })
+        body: JSON.stringify({ upload_id: tx.mpState.upload_id, storage_key: tx.mpState.storage_key })
       }).catch(() => {});
-      throw err;
     }
   }
+  S.transfers = S.transfers.filter((t) => !predicate(t));
+  if (S.view === 'transfers') renderTransfers();
+}
 
-  setUploadProgress(\`\${label} (\${fmtSize(file.size)})...\`, 30);
+window.pauseAllTransfers = () => { S.transfers.forEach(pauseTx); if (S.view === 'transfers') renderTransfers(); };
+window.resumeAllTransfers = () => { S.transfers.forEach(resumeTx); if (S.view === 'transfers') renderTransfers(); processTransferQueue(); };
+window.removeAllTransfers = () => { removeTxList(() => true); };
+window.pauseSelectedTransfers = () => { S.transfers.filter((t) => t.selected).forEach(pauseTx); if (S.view === 'transfers') renderTransfers(); };
+window.resumeSelectedTransfers = () => { S.transfers.filter((t) => t.selected).forEach(resumeTx); if (S.view === 'transfers') renderTransfers(); processTransferQueue(); };
+window.removeSelectedTransfers = () => { removeTxList((t) => t.selected); };
+
+async function runSingleTransfer(tx, batchPolicy, folderCtx) {
+  const CHUNK_THRESHOLD = 20 * 1024 * 1024;
+  const CHUNK_SIZE = 10 * 1024 * 1024;
+
+  let targetFolderId = tx.baseFolderId;
+  if (tx.dirParts && tx.dirParts.length) {
+    targetFolderId = await folderCtx.ensureDir(tx.baseFolderId, tx.dirParts);
+  }
+  if (tx.status !== 'uploading') return;
+
+  if (!tx.resolved) {
+    tx.resolved = await resolveConflict(tx.filename, targetFolderId, batchPolicy);
+    if (tx.resolved.action === 'skip') {
+      tx.status = 'skipped';
+      tx.statusText = '已跳过';
+      return;
+    }
+  }
+  if (tx.status !== 'uploading') return;
+
+  const file = tx.file;
+  const resolved = tx.resolved;
+
+  if (file.size > CHUNK_THRESHOLD && tx.channelType === 'r2') {
+    if (!tx.mpState) {
+      tx.statusText = '初始化分片...';
+      updateTransferDom(tx);
+      const init = await api('/api/files/multipart/init', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filename: resolved.filename,
+          size: file.size,
+          mime_type: file.type || '',
+          folder_id: targetFolderId,
+          channel_id: tx.channelId ? Number(tx.channelId) : null,
+        })
+      });
+      tx.mpState = { ...init, parts: [], nextPart: 1 };
+    }
+    const mp = tx.mpState;
+    const totalParts = Math.ceil(file.size / CHUNK_SIZE);
+    for (let partNum = mp.nextPart; partNum <= totalParts; partNum++) {
+      if (tx.status !== 'uploading') return;
+      const start = (partNum - 1) * CHUNK_SIZE;
+      const end = Math.min(file.size, start + CHUNK_SIZE);
+      const chunk = file.slice(start, end);
+      tx.statusText = \`分片 \${partNum}/\${totalParts}\`;
+      updateTransferDom(tx);
+      const pQs = new URLSearchParams({
+        upload_id: mp.upload_id,
+        storage_key: mp.storage_key,
+        part_number: String(partNum),
+      });
+      const pRes = await xhrUpload('/api/files/multipart/part?' + pQs.toString(), {
+        method: 'PUT',
+        body: chunk,
+        onRegisterAbort: (fn) => { tx._abort = fn; },
+        onProgress: (loaded) => {
+          tx.loaded = start + loaded;
+          updateTransferDom(tx);
+        },
+      });
+      tx._abort = null;
+      mp.parts.push({ partNumber: pRes.partNumber, etag: pRes.etag });
+      mp.nextPart = partNum + 1;
+      tx.loaded = end;
+      updateTransferDom(tx);
+    }
+    if (tx.status !== 'uploading') return;
+    tx.statusText = '合并分片中...';
+    updateTransferDom(tx);
+    await api('/api/files/multipart/complete', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        upload_id: mp.upload_id,
+        storage_key: mp.storage_key,
+        saved_name: mp.saved_name,
+        filename: resolved.filename,
+        size: file.size,
+        mime_type: mp.mime_type,
+        folder_id: targetFolderId,
+        channel_id: mp.channel_id,
+        parts: mp.parts,
+        overwrite_file_id: resolved.overwriteId || 0,
+      })
+    });
+    tx.mpState = null;
+    tx.loaded = file.size;
+    tx.status = 'done';
+    tx.statusText = '';
+    return;
+  }
+
   const fd = new FormData();
   fd.append('file', file);
   if (resolved.filename !== file.name) fd.append('override_name', resolved.filename);
   if (resolved.overwriteId) fd.append('overwrite_file_id', String(resolved.overwriteId));
   if (targetFolderId) fd.append('folder_id', String(targetFolderId));
-  if (S.selectedChannelId) fd.append('channel_id', String(S.selectedChannelId));
-  await api('/api/files/upload', { method: 'POST', body: fd });
+  if (tx.channelId) fd.append('channel_id', String(tx.channelId));
+  await xhrUpload('/api/files/upload', {
+    method: 'POST',
+    body: fd,
+    onRegisterAbort: (fn) => { tx._abort = fn; },
+    onProgress: (loaded, total) => {
+      tx.loaded = Math.min(file.size, Math.round((loaded / (total || 1)) * file.size));
+      updateTransferDom(tx);
+    },
+  });
+  tx._abort = null;
+  tx.loaded = file.size;
+  tx.status = 'done';
+  tx.statusText = '';
 }
 
-async function uploadFiles(fileList) {
-  if (!fileList || !fileList.length) return;
+async function processTransferQueue() {
+  if (S.txRunning) return;
+  S.txRunning = true;
   const batchPolicy = { mode: null };
-  let ok = 0, skipped = 0;
-  for (let i = 0; i < fileList.length; i++) {
-    const f = fileList[i];
-    const label = \`正在上传 (\${i + 1}/\${fileList.length}): \${f.name}\`;
-    try {
-      const resolved = await resolveConflict(f.name, S.folderId, batchPolicy);
-      if (resolved.action === 'skip') { skipped++; continue; }
-      await uploadSingleFile(f, S.folderId, label, resolved);
-      ok++;
-    } catch (e) { toast(f.name + ': ' + e.message); }
-  }
-  setUploadProgress(\`上传完成：成功 \${ok} 个\${skipped ? '，跳过 ' + skipped + ' 个' : ''}\`, 100);
-  toast(\`上传完成：成功 \${ok} 个\${skipped ? '，跳过 ' + skipped + ' 个' : ''}\`);
-  await loadDrive();
-}
-
-async function uploadFolderFiles(fileList) {
-  if (!fileList || !fileList.length) return;
-  const batchPolicy = { mode: null };
-  const allFoldersRes = await api('/api/folders/all').catch(() => ({ folders: [] }));
-  const existingFolders = allFoldersRes.folders || [];
+  let existingFolders = null;
   const folderCache = new Map();
-  const findExistingFolder = (parentId, name) =>
-    existingFolders.find((x) => (x.parent_id || null) === (parentId || null) && x.name === name);
-
-  const ensureDir = async (relParts) => {
-    let parentId = S.folderId;
-    let key = '';
-    for (const part of relParts) {
-      key = key ? key + '/' + part : part;
-      if (folderCache.has(key)) {
-        parentId = folderCache.get(key);
-        continue;
+  const folderCtx = {
+    async ensureDir(baseFolderId, relParts) {
+      if (!existingFolders) {
+        const res = await api('/api/folders/all').catch(() => ({ folders: [] }));
+        existingFolders = res.folders || [];
       }
-      const hit = findExistingFolder(parentId, part);
-      if (hit) {
-        parentId = hit.id;
-      } else {
-        const created = await api('/api/folders', {
-          method: 'POST', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ name: part, parent_id: parentId })
-        });
-        parentId = created.id;
-        existingFolders.push({ id: created.id, name: part, parent_id: parentId });
+      let parentId = baseFolderId || null;
+      let key = String(parentId || 0);
+      for (const part of relParts) {
+        key += '/' + part;
+        if (folderCache.has(key)) { parentId = folderCache.get(key); continue; }
+        const hit = existingFolders.find((x) => (x.parent_id || null) === (parentId || null) && x.name === part);
+        if (hit) {
+          parentId = hit.id;
+        } else {
+          const created = await api('/api/folders', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: part, parent_id: parentId })
+          });
+          existingFolders.push({ id: created.id, name: part, parent_id: parentId });
+          parentId = created.id;
+        }
+        folderCache.set(key, parentId);
       }
-      folderCache.set(key, parentId);
-    }
-    return parentId;
+      return parentId;
+    },
   };
-  let ok = 0, skipped = 0;
+
+  try {
+    while (true) {
+      const next = S.transfers.find((t) => t.status === 'queued');
+      if (!next) break;
+      next.status = 'uploading';
+      next.statusText = '';
+      if (S.view === 'transfers') renderTransfers();
+      try {
+        await runSingleTransfer(next, batchPolicy, folderCtx);
+      } catch (err) {
+        next._abort = null;
+        if (err?.aborted || next.status === 'paused' || next.status === 'removed') {
+          if (next.status === 'uploading') next.status = 'paused';
+        } else {
+          next.status = 'error';
+          next.statusText = err.message || '上传失败';
+          toast(next.filename + ': ' + next.statusText);
+        }
+      }
+      if (S.view === 'transfers') renderTransfers();
+    }
+  } finally {
+    S.txRunning = false;
+    if (S.view === 'transfers') renderTransfers();
+    else if (S.view === 'drive') loadDrive();
+  }
+}
+
+function enqueueTransfers(fileList, isFolder = false) {
+  if (!fileList || !fileList.length) return;
+  const chanType = getActiveChannelType();
   for (let i = 0; i < fileList.length; i++) {
     const f = fileList[i];
-    const rel = (f.webkitRelativePath || f.name).split('/').filter(Boolean);
-    const dirParts = rel.length > 1 ? rel.slice(0, -1) : [];
-    const label = \`正在上传文件夹 (\${i + 1}/\${fileList.length}): \${f.webkitRelativePath || f.name}\`;
-    try {
-      const targetFolderId = dirParts.length ? await ensureDir(dirParts) : S.folderId;
-      const resolved = await resolveConflict(f.name, targetFolderId, batchPolicy);
-      if (resolved.action === 'skip') { skipped++; continue; }
-      await uploadSingleFile(f, targetFolderId, label, resolved);
-      ok++;
-    } catch (e) { toast(f.name + ': ' + e.message); }
+    const rel = isFolder ? (f.webkitRelativePath || f.name).split('/').filter(Boolean) : [f.name];
+    const dirParts = isFolder && rel.length > 1 ? rel.slice(0, -1) : [];
+    S.transfers.unshift({
+      id: S.txSeq++,
+      file: f,
+      displayName: isFolder ? (f.webkitRelativePath || f.name) : f.name,
+      filename: f.name,
+      size: f.size,
+      loaded: 0,
+      dirParts,
+      baseFolderId: S.folderId,
+      channelId: S.selectedChannelId,
+      channelType: chanType,
+      status: 'queued',
+      statusText: '',
+      selected: false,
+      resolved: null,
+      mpState: null,
+      _abort: null,
+    });
   }
-  setUploadProgress(\`文件夹上传完成：成功 \${ok} 个\${skipped ? '，跳过 ' + skipped + ' 个' : ''}\`, 100);
-  toast(\`文件夹上传完成：成功 \${ok} 个\${skipped ? '，跳过 ' + skipped + ' 个' : ''}\`);
-  await loadDrive();
+  S.view = 'transfers';
+  renderTransfers();
+  processTransferQueue();
 }
+
+function uploadFiles(fileList) { enqueueTransfers(fileList, false); }
+function uploadFolderFiles(fileList) { enqueueTransfers(fileList, true); }
 
 window.openCreateFileModal = () => {
   openModal(\`
@@ -1372,6 +1581,7 @@ window.regenToken = async () => {
 window.switchView = (v) => {
   S.view = v;
   if (v === 'drive') loadDrive();
+  else if (v === 'transfers') renderTransfers();
   else if (v === 'shares') loadShares();
   else if (v === 'profile') loadProfile();
 };
