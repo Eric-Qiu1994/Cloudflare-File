@@ -1137,6 +1137,7 @@ describe('Cloudflare-File Worker', () => {
     const ghId = await add('GitHub Repo', 'github', { token: 'ghp_test', repo: 'alice/store' });
     const odId = await add('OneDrive', 'onedrive', { clientId: 'cid', clientSecret: 'csec', refreshToken: 'rt' });
     const gdId = await add('Google Drive', 'gdrive', { clientId: 'cid', clientSecret: 'csec', refreshToken: 'rt' });
+    const gdsId = await add('Google Shared Drive', 'gdrive_shared', { clientId: 'cid', clientSecret: 'csec', refreshToken: 'rt', driveId: '0ASharedDriveID' });
     const aliId = await add('AliyunDrive', 'aliyundrive', { refreshToken: 'rt' });
     const olId = await add('OpenList 115', 'openlist', { url: 'https://ol.mock.local', mountPath: '/115', token: 'oltok' });
     const ydId = await add('Yandex Disk', 'yandex', { token: 'yd_tok' });
@@ -1227,6 +1228,7 @@ describe('Cloudflare-File Worker', () => {
         [ghId, 'github', 'gh-payload'],
         [odId, 'onedrive', 'od-payload'],
         [gdId, 'gdrive', 'gd-payload'],
+        [gdsId, 'gdrive_shared', 'gd-payload'],
         [aliId, 'aliyundrive', 'ali-payload'],
         [olId, 'openlist', 'ol-payload'],
         [ydId, 'yandex', 'yd-payload'],

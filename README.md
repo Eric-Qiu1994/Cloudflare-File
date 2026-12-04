@@ -110,7 +110,7 @@ npm run deploy
      - **Backblaze B2 / MinIO / Amazon S3 及自定义 S3**：支持 Path-Style 与 Virtual-Hosted 自由切换。
    - **主流网盘（OpenList 生态）**：
      - **Microsoft OneDrive**：支持国际版与世纪互联（Graph API v1.0，>4 MB 自动走 Upload Session）。
-     - **Google Drive**：Drive API v3，支持指定父目录 ID。
+     - **Google Drive / Google 共享云端硬盘（Shared Drive）**：Drive API v3，支持个人盘与团队共享盘（`supportsAllDrives=true`）。
      - **Yandex 云盘**：官方 Yandex.Disk REST API v1（OAuth Token，测试自动返回已用/总空间）。
      - **阿里云盘 Open**：兼容 OpenList Refresh Token 刷新，支持资源库 / 备份盘。
      - **夸克网盘**：支持 `pan.quark.cn` Cookie 挂载与目录 ID。

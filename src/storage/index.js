@@ -24,6 +24,7 @@ export const ADAPTERS = {
   // Cloud Drives
   onedrive,
   gdrive,
+  gdrive_shared: gdrive,
   yandex,
   aliyundrive,
   quark,

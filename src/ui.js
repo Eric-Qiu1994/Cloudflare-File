@@ -169,7 +169,7 @@ function badgeClass(type) {
   if (type === 'webdav') return 'badge badge-webdav';
   if (type === 'huggingface') return 'badge badge-hf';
   if (type === 'github') return 'badge badge-gh';
-  if (['onedrive', 'gdrive', 'yandex', 'aliyundrive', 'quark', 'baidu', 'openlist'].includes(type)) return 'badge badge-drive';
+  if (['onedrive', 'gdrive', 'gdrive_shared', 'yandex', 'aliyundrive', 'quark', 'baidu', 'openlist'].includes(type)) return 'badge badge-drive';
   return 'badge';
 }
 function isEditableFile(name) {
@@ -1589,6 +1589,13 @@ function openChannelModal(existing) {
         <label>Refresh Token</label><input id="cfRefreshToken" type="password" placeholder="\${secretHint}">
         <label>父文件夹 ID（可选，留空存根目录）</label><input id="cfFolderId" value="\${esc(cfg.folderId || '')}" placeholder="Google Drive Folder ID">\`;
     }
+    if (type === 'gdrive_shared') {
+      return \`<label>Client ID</label><input id="cfClientId" value="\${esc(cfg.clientId || '')}">
+        <label>Client Secret</label><input id="cfClientSecret" type="password" placeholder="\${secretHint}">
+        <label>Refresh Token</label><input id="cfRefreshToken" type="password" placeholder="\${secretHint}">
+        <label>共享云端硬盘 ID（Shared Drive ID，URL 中 /drive/folders/ 后的 ID）</label><input id="cfDriveId" value="\${esc(cfg.driveId || '')}" placeholder="0Axxxxxxxxxxxxxx">
+        <label>共享盘内子文件夹 ID（可选，留空存共享盘根目录）</label><input id="cfFolderId" value="\${esc(cfg.folderId || '')}" placeholder="可选，覆盖上方共享盘根目录">\`;
+    }
     if (type === 'aliyundrive') {
       return \`<label>Refresh Token（可用 OpenList 授权工具获取）</label><input id="cfRefreshToken" type="password" placeholder="\${secretHint || '从 api.oplist.org 获取'}">
         <label>网盘类型</label><select id="cfAliDrive"><option value="resource" \${cfg.driveType!=='backup'?'selected':''}>资源库 (resource，推荐)</option><option value="backup" \${cfg.driveType==='backup'?'selected':''}>备份盘 (backup)</option></select>
@@ -1654,6 +1661,7 @@ function openChannelModal(existing) {
       <optgroup label="主流网盘（OpenList 生态）">
         <option value="onedrive" \${initType==='onedrive'?'selected':''}>Microsoft OneDrive</option>
         <option value="gdrive" \${initType==='gdrive'?'selected':''}>Google Drive</option>
+        <option value="gdrive_shared" \${initType==='gdrive_shared'?'selected':''}>Google 共享云端硬盘 (Shared Drive)</option>
         <option value="yandex" \${initType==='yandex'?'selected':''}>Yandex 云盘</option>
         <option value="aliyundrive" \${initType==='aliyundrive'?'selected':''}>阿里云盘 Open</option>
         <option value="quark" \${initType==='quark'?'selected':''}>夸克网盘</option>
@@ -1675,7 +1683,7 @@ function openChannelModal(existing) {
       <button class="btn" id="chSave">保存</button>
     </div>
   \`);
-  const defaultQuotas = { r2: '10', oss: '0', cos: '50', obs: '0', b2: '10', minio: '0', s3: '0', onedrive: '1024', gdrive: '15', yandex: '10', aliyundrive: '0', quark: '0', baidu: '0', openlist: '0', huggingface: '100', github: '1', telegram: '0', webdav: '0' };
+  const defaultQuotas = { r2: '10', oss: '0', cos: '50', obs: '0', b2: '10', minio: '0', s3: '0', onedrive: '1024', gdrive: '15', gdrive_shared: '0', yandex: '10', aliyundrive: '0', quark: '0', baidu: '0', openlist: '0', huggingface: '100', github: '1', telegram: '0', webdav: '0' };
   if (!isEdit) {
     $('#chType').onchange = (e) => {
       $('#chFields').innerHTML = buildFields(e.target.value);
@@ -1689,6 +1697,7 @@ function openChannelModal(existing) {
     else if (S3_PRESETS[type]) config = { endpoint: $('#cfEndpoint').value.trim(), bucket: $('#cfBucket').value.trim(), region: $('#cfRegion').value.trim() || S3_PRESETS[type].reg, accessKeyId: $('#cfAk').value.trim(), secretAccessKey: $('#cfSk').value.trim(), prefix: $('#cfPrefix').value.trim(), pathStyle: $('#cfPathStyle').checked };
     else if (type === 'onedrive') config = { region: $('#cfOdRegion').value, clientId: $('#cfClientId').value.trim(), clientSecret: $('#cfClientSecret').value.trim(), refreshToken: $('#cfRefreshToken').value.trim(), rootPath: $('#cfRootPath').value.trim() };
     else if (type === 'gdrive') config = { clientId: $('#cfClientId').value.trim(), clientSecret: $('#cfClientSecret').value.trim(), refreshToken: $('#cfRefreshToken').value.trim(), folderId: $('#cfFolderId').value.trim() };
+    else if (type === 'gdrive_shared') config = { clientId: $('#cfClientId').value.trim(), clientSecret: $('#cfClientSecret').value.trim(), refreshToken: $('#cfRefreshToken').value.trim(), driveId: $('#cfDriveId').value.trim(), folderId: $('#cfFolderId').value.trim() };
     else if (type === 'aliyundrive') config = { refreshToken: $('#cfRefreshToken').value.trim(), driveType: $('#cfAliDrive').value, rootFolderId: $('#cfAliRoot').value.trim() || 'root', oauthTokenUrl: $('#cfOauthUrl').value.trim(), clientId: $('#cfClientId').value.trim(), clientSecret: $('#cfClientSecret').value.trim() };
     else if (type === 'yandex') config = { token: $('#cfYandexTok').value.trim(), rootPath: $('#cfRootPath').value.trim() || 'disk:/CloudflareFile' };
     else if (type === 'quark') config = { cookie: $('#cfCookie').value.trim(), rootFolderId: $('#cfRootId').value.trim() || '0' };

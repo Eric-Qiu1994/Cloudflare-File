@@ -26,8 +26,12 @@ export async function upload({ channel, key, bytes, mimeType }) {
   const token = await getAccessToken(cfg);
   const boundary = 'cf_file_boundary_' + Date.now();
   const metadata = { name: key };
-  if (cfg.folderId && String(cfg.folderId).trim()) {
-    metadata.parents = [String(cfg.folderId).trim()];
+  const targetParent = String(cfg.folderId || cfg.driveId || '').trim();
+  if (channel.type === 'gdrive_shared' && !targetParent) {
+    throw new Error('Google 共享云端硬盘需要填写共享盘 ID 或子文件夹 ID');
+  }
+  if (targetParent) {
+    metadata.parents = [targetParent];
   }
   const enc = new TextEncoder();
   const part1 = enc.encode(
@@ -39,14 +43,17 @@ export async function upload({ channel, key, bytes, mimeType }) {
   body.set(bytes, part1.byteLength);
   body.set(part2, part1.byteLength + bytes.byteLength);
 
-  const res = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&fields=id,name', {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': `multipart/related; boundary=${boundary}`,
-    },
-    body,
-  });
+  const res = await fetch(
+    'https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,name',
+    {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+      },
+      body,
+    }
+  );
   const data = await res.json().catch(() => ({}));
   if (!res.ok || !data.id) {
     throw new Error(`Google Drive upload failed (${res.status}): ${data.error?.message || ''}`);
@@ -61,10 +68,13 @@ export async function download({ channel, storageKey, request }) {
   const range = request?.headers?.get('Range');
   if (range) headers.Range = range;
 
-  const res = await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(storageKey)}?alt=media`, {
-    method: 'GET',
-    headers,
-  });
+  const res = await fetch(
+    `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(storageKey)}?alt=media&supportsAllDrives=true`,
+    {
+      method: 'GET',
+      headers,
+    }
+  );
   if (res.status === 404) return null;
   if (!res.ok && res.status !== 206) throw new Error(`Google Drive download failed (${res.status})`);
   const outHeaders = {};
@@ -83,10 +93,13 @@ export async function remove({ channel, storageKey }) {
   if (!cfg.refreshToken || !storageKey) return;
   try {
     const token = await getAccessToken(cfg);
-    await fetch(`https://www.googleapis.com/drive/v3/files/${encodeURIComponent(storageKey)}`, {
-      method: 'DELETE',
-      headers: { Authorization: `Bearer ${token}` },
-    });
+    await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(storageKey)}?supportsAllDrives=true`,
+      {
+        method: 'DELETE',
+        headers: { Authorization: `Bearer ${token}` },
+      }
+    );
   } catch {}
 }
 
@@ -96,6 +109,28 @@ export async function test({ channel }) {
     return { ok: false, message: '请填写 Google Drive Client ID、Client Secret 和 Refresh Token' };
   }
   const token = await getAccessToken(cfg);
+  const targetId = String(cfg.folderId || cfg.driveId || '').trim();
+  if (channel.type === 'gdrive_shared') {
+    if (!targetId) return { ok: false, message: '请填写谷歌共享云端硬盘 ID（或共享盘内的子文件夹 ID）' };
+    const fRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(targetId)}?supportsAllDrives=true&fields=id,name,driveId`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    const fData = await fRes.json().catch(() => ({}));
+    if (fRes.ok && fData.id) {
+      return { ok: true, message: `谷歌共享云端硬盘「${fData.name || targetId}」连接正常` };
+    }
+    const dRes = await fetch(
+      `https://www.googleapis.com/drive/v3/drives/${encodeURIComponent(targetId)}`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    const dData = await dRes.json().catch(() => ({}));
+    if (dRes.ok && dData.id) {
+      return { ok: true, message: `谷歌共享云端硬盘「${dData.name || targetId}」连接正常` };
+    }
+    return { ok: false, message: `谷歌共享云端硬盘连接失败 (${fRes.status}): ${fData.error?.message || dData.error?.message || '请检查共享盘 ID 与账号权限'}` };
+  }
+
   const res = await fetch('https://www.googleapis.com/drive/v3/about?fields=user(emailAddress)', {
     headers: { Authorization: `Bearer ${token}` },
   });
