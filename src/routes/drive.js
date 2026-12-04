@@ -1,6 +1,12 @@
 import { getAllSettings, getSetting, setSetting } from '../db.js';
 import { commitLfsFile, initLfsUpload } from '../storage/huggingface.js';
 import {
+  abortMultipart as abortS3Multipart,
+  completeMultipart as completeS3Multipart,
+  initMultipart as initS3Multipart,
+  uploadMultipartPart as uploadS3Part,
+} from '../storage/s3.js';
+import {
   SUPPORTED_CHANNEL_TYPES,
   downloadFromChannel,
   parseChannelRow,
@@ -635,7 +641,44 @@ export async function handleApiRoute(request, env, url) {
     });
   }
 
-  // R2 Multipart Upload (bypasses 100MB single-request & 128MB Worker memory limits)
+  // List unfinished server-side resumable upload sessions
+  if (path === '/api/files/multipart/sessions' && method === 'GET') {
+    const { results } = await db
+      .prepare('SELECT id, fingerprint, channel_id, channel_type, filename, size, chunk_size, folder_id, uploaded_bytes, updated_at FROM upload_sessions WHERE owner_id = ? ORDER BY updated_at DESC LIMIT 50')
+      .bind(user.id)
+      .all();
+    return jsonResponse({
+      ok: true,
+      sessions: (results || []).map((s) => ({
+        ...s,
+        id: Number(s.id),
+        size: Number(s.size),
+        chunk_size: Number(s.chunk_size),
+        uploaded_bytes: Number(s.uploaded_bytes || 0),
+      })),
+    });
+  }
+
+  const mpSessDel = path.match(/^\/api\/files\/multipart\/sessions\/(\d+)$/);
+  if (mpSessDel && method === 'DELETE') {
+    const sid = Number(mpSessDel[1]);
+    const sess = await db.prepare('SELECT * FROM upload_sessions WHERE id = ? AND owner_id = ?').bind(sid, user.id).first();
+    if (!sess) return jsonResponse({ ok: false, error: '断点记录不存在' }, 404);
+    try {
+      if (sess.channel_type === 'r2' && env.R2_BUCKET) {
+        await env.R2_BUCKET.resumeMultipartUpload(sess.storage_key, sess.upload_id).abort().catch(() => {});
+      } else {
+        const ch = await resolveUploadChannel(db, env, sess.channel_id);
+        await abortS3Multipart({ channel: ch, storageKey: sess.storage_key, uploadId: sess.upload_id });
+      }
+    } catch {}
+    await db.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(sid).run();
+    return jsonResponse({ ok: true });
+  }
+
+  const S3_MULTIPART_TYPES = new Set(['s3', 'oss', 'cos', 'obs', 'b2', 'minio']);
+
+  // R2 & S3-family Resumable Multipart Upload (persisted in D1 upload_sessions)
   if (path === '/api/files/multipart/init' && method === 'POST') {
     const body = await readJson(request);
     const origName = safeBaseName(String(body?.filename || '').trim());
@@ -648,67 +691,215 @@ export async function handleApiRoute(request, env, url) {
       return jsonResponse({ ok: false, error: '不允许上传该后缀文件' }, 400);
     }
     const channelId = body?.channel_id ? Number(body.channel_id) : null;
+    const folderId = body?.folder_id ? Number(body.folder_id) || null : null;
+    const overwriteId = body?.overwrite_file_id ? Number(body.overwrite_file_id) : 0;
+    const chunkSize = Math.max(5 * 1024 * 1024, Number(body?.chunk_size || 5 * 1024 * 1024));
     let channel;
     try {
       channel = await resolveUploadChannel(db, env, channelId);
     } catch (err) {
       return jsonResponse({ ok: false, error: err.message }, 400);
     }
-    if (channel.type !== 'r2' || !env.R2_BUCKET) {
-      return jsonResponse({ ok: false, error: '超过 20 MB 的分片上传目前仅支持 Cloudflare R2 渠道' }, 400);
+    const isR2 = channel.type === 'r2' && Boolean(env.R2_BUCKET);
+    const isS3 = S3_MULTIPART_TYPES.has(channel.type);
+    if (!isR2 && !isS3) {
+      return jsonResponse({ ok: false, error: `渠道类型 ${channel.type} 暂不支持通用分片断点续传` }, 400);
     }
+
+    const rawFp = String(body?.fingerprint || '').trim();
+    const fingerprint = rawFp ? `u${user.id}:${rawFp}` : '';
+    const forceNew = Boolean(body?.force_new);
+
+    if (fingerprint && !forceNew) {
+      const existing = await db
+        .prepare('SELECT * FROM upload_sessions WHERE fingerprint = ? AND owner_id = ?')
+        .bind(fingerprint, user.id)
+        .first();
+      if (existing && Number(existing.size) === size && existing.channel_type === channel.type) {
+        let parts = [];
+        try { parts = JSON.parse(existing.parts_json || '[]'); } catch { parts = []; }
+        const uploadedSet = new Set(parts.map((p) => Number(p.partNumber)));
+        const totalParts = Math.ceil(size / Number(existing.chunk_size));
+        let nextPart = 1;
+        while (nextPart <= totalParts && uploadedSet.has(nextPart)) nextPart++;
+        return jsonResponse({
+          ok: true,
+          resumed: true,
+          session_id: Number(existing.id),
+          upload_id: existing.upload_id,
+          storage_key: existing.storage_key,
+          saved_name: existing.saved_name,
+          channel_id: existing.channel_id ? Number(existing.channel_id) : channel.id,
+          channel_type: existing.channel_type,
+          mime_type: existing.mime_type,
+          chunk_size: Number(existing.chunk_size),
+          uploaded_parts: parts,
+          next_part: nextPart,
+          uploaded_bytes: Number(existing.uploaded_bytes || 0),
+        });
+      }
+      if (existing) {
+        await db.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(existing.id).run();
+      }
+    } else if (fingerprint && forceNew) {
+      await db.prepare('DELETE FROM upload_sessions WHERE fingerprint = ? AND owner_id = ?').bind(fingerprint, user.id).run();
+    }
+
     const savedName = generateSavedName(origName);
-    const prefix = (channel.config?.prefix || '').replace(/^\/+|\/+$/g, '');
-    const storageKey = prefix ? `${prefix}/${savedName}` : savedName;
     const mime = guessMimeType(origName, String(body?.mime_type || ''));
-    const mp = await env.R2_BUCKET.createMultipartUpload(storageKey, {
-      httpMetadata: { contentType: mime },
-    });
+    let uploadId;
+    let storageKey;
+    try {
+      if (isR2) {
+        const prefix = (channel.config?.prefix || '').replace(/^\/+|\/+$/g, '');
+        storageKey = prefix ? `${prefix}/${savedName}` : savedName;
+        const mp = await env.R2_BUCKET.createMultipartUpload(storageKey, {
+          httpMetadata: { contentType: mime },
+        });
+        uploadId = mp.uploadId;
+      } else {
+        const mp = await initS3Multipart({ channel, key: savedName, mimeType: mime });
+        uploadId = mp.uploadId;
+        storageKey = mp.storageKey;
+      }
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message || '初始化分片上传失败' }, 502);
+    }
+
+    let sessionId = 0;
+    if (fingerprint) {
+      const ins = await db
+        .prepare(
+          `INSERT INTO upload_sessions (fingerprint, owner_id, channel_id, channel_type, upload_id, storage_key, saved_name, filename, mime_type, size, chunk_size, folder_id, overwrite_file_id, parts_json, uploaded_bytes, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', 0, ?)`
+        )
+        .bind(fingerprint, user.id, channel.id, channel.type, uploadId, storageKey, savedName, origName, mime, size, chunkSize, folderId, overwriteId, nowIso())
+        .run();
+      sessionId = Number(ins.meta?.last_row_id || 0);
+    }
+
     return jsonResponse({
       ok: true,
-      upload_id: mp.uploadId,
+      resumed: false,
+      session_id: sessionId,
+      upload_id: uploadId,
       storage_key: storageKey,
       saved_name: savedName,
       channel_id: channel.id,
+      channel_type: channel.type,
       mime_type: mime,
+      chunk_size: chunkSize,
+      uploaded_parts: [],
+      next_part: 1,
+      uploaded_bytes: 0,
     });
   }
 
   if (path === '/api/files/multipart/part' && method === 'PUT') {
-    if (!env.R2_BUCKET) return jsonResponse({ ok: false, error: 'R2_BUCKET 未绑定' }, 400);
-    const uploadId = url.searchParams.get('upload_id') || '';
-    const storageKey = url.searchParams.get('storage_key') || '';
+    const sessionId = Number(url.searchParams.get('session_id') || 0);
     const partNumber = Number(url.searchParams.get('part_number') || 0);
-    if (!uploadId || !storageKey || partNumber < 1) {
+    if (partNumber < 1) return jsonResponse({ ok: false, error: '无效的 part_number' }, 400);
+
+    let sess = null;
+    if (sessionId > 0) {
+      sess = await db.prepare('SELECT * FROM upload_sessions WHERE id = ? AND owner_id = ?').bind(sessionId, user.id).first();
+      if (!sess) return jsonResponse({ ok: false, error: '断点会话不存在或已过期', expired: true }, 404);
+    }
+
+    const uploadId = sess?.upload_id || url.searchParams.get('upload_id') || '';
+    const storageKey = sess?.storage_key || url.searchParams.get('storage_key') || '';
+    const channelType = sess?.channel_type || 'r2';
+    if (!uploadId || !storageKey) {
       return jsonResponse({ ok: false, error: '缺少分片参数' }, 400);
     }
-    const mp = env.R2_BUCKET.resumeMultipartUpload(storageKey, uploadId);
+
+    let part;
+    let partBytesLen = Number(request.headers.get('Content-Length') || 0) || 0;
     try {
-      const part = await mp.uploadPart(partNumber, request.body);
-      return jsonResponse({ ok: true, partNumber: part.partNumber, etag: part.etag });
+      if (channelType === 'r2') {
+        if (!env.R2_BUCKET) return jsonResponse({ ok: false, error: 'R2_BUCKET 未绑定' }, 400);
+        const mp = env.R2_BUCKET.resumeMultipartUpload(storageKey, uploadId);
+        part = await mp.uploadPart(partNumber, request.body);
+      } else {
+        const ch = await resolveUploadChannel(db, env, sess?.channel_id || null);
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        partBytesLen = bytes.byteLength;
+        part = await uploadS3Part({ channel: ch, storageKey, uploadId, partNumber, bytes });
+      }
     } catch (err) {
       const msg = err?.message || '分片上传失败';
-      const expired = /NoSuchUpload|not found|expired/i.test(msg);
+      const expired = Boolean(err?.expired) || /NoSuchUpload|not found|expired/i.test(msg);
+      if (expired && sess) {
+        await db.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(sess.id).run();
+      }
       return jsonResponse({ ok: false, error: msg, expired }, expired ? 404 : 502);
     }
+
+    // Persist completed part checkpoint into D1 immediately
+    if (sess) {
+      let parts = [];
+      try { parts = JSON.parse(sess.parts_json || '[]'); } catch { parts = []; }
+      const filtered = parts.filter((p) => Number(p.partNumber) !== Number(part.partNumber));
+      filtered.push({ partNumber: Number(part.partNumber), etag: String(part.etag), size: partBytesLen || Number(sess.chunk_size) });
+      filtered.sort((a, b) => a.partNumber - b.partNumber);
+      const uploadedBytes = Math.min(
+        Number(sess.size),
+        filtered.reduce((sum, p) => sum + Number(p.size || sess.chunk_size), 0)
+      );
+      await db
+        .prepare('UPDATE upload_sessions SET parts_json = ?, uploaded_bytes = ?, updated_at = ? WHERE id = ?')
+        .bind(JSON.stringify(filtered), uploadedBytes, nowIso(), sess.id)
+        .run();
+    }
+
+    return jsonResponse({ ok: true, partNumber: part.partNumber, etag: part.etag });
   }
 
   if (path === '/api/files/multipart/complete' && method === 'POST') {
-    if (!env.R2_BUCKET) return jsonResponse({ ok: false, error: 'R2_BUCKET 未绑定' }, 400);
     const body = await readJson(request);
-    const { upload_id: uploadId, storage_key: storageKey, saved_name: savedName, parts } = body || {};
-    const origName = safeBaseName(String(body?.filename || '').trim());
-    const size = Number(body?.size || 0);
-    const mime = guessMimeType(origName, String(body?.mime_type || ''));
-    const folderId = body?.folder_id ? Number(body.folder_id) || null : null;
-    const channelId = body?.channel_id ? Number(body.channel_id) : null;
-    const overwriteId = body?.overwrite_file_id ? Number(body.overwrite_file_id) : 0;
+    const sessionId = Number(body?.session_id || 0);
+    let sess = null;
+    if (sessionId > 0) {
+      sess = await db.prepare('SELECT * FROM upload_sessions WHERE id = ? AND owner_id = ?').bind(sessionId, user.id).first();
+    }
 
-    if (!uploadId || !storageKey || !savedName || !origName || !Array.isArray(parts) || !parts.length) {
+    const uploadId = sess?.upload_id || body?.upload_id;
+    const storageKey = sess?.storage_key || body?.storage_key;
+    const savedName = sess?.saved_name || body?.saved_name;
+    const origName = safeBaseName(String(body?.filename || sess?.filename || '').trim());
+    const size = Number(body?.size || sess?.size || 0);
+    const mime = guessMimeType(origName, String(body?.mime_type || sess?.mime_type || ''));
+    const folderId = body?.folder_id !== undefined ? (body.folder_id ? Number(body.folder_id) || null : null) : (sess?.folder_id ? Number(sess.folder_id) : null);
+    const channelId = body?.channel_id ? Number(body.channel_id) : (sess?.channel_id ? Number(sess.channel_id) : null);
+    const channelType = sess?.channel_type || body?.channel_type || 'r2';
+    const overwriteId = Number(body?.overwrite_file_id || sess?.overwrite_file_id || 0);
+
+    let parts = Array.isArray(body?.parts) && body.parts.length ? body.parts : [];
+    if (!parts.length && sess) {
+      try { parts = JSON.parse(sess.parts_json || '[]'); } catch { parts = []; }
+    }
+
+    if (!uploadId || !storageKey || !savedName || !origName || !parts.length) {
       return jsonResponse({ ok: false, error: '分片合并参数不完整' }, 400);
     }
-    const mp = env.R2_BUCKET.resumeMultipartUpload(storageKey, uploadId);
-    await mp.complete(parts.map((p) => ({ partNumber: Number(p.partNumber), etag: String(p.etag) })));
+
+    try {
+      const normalizedParts = parts.map((p) => ({ partNumber: Number(p.partNumber), etag: String(p.etag) }));
+      if (channelType === 'r2') {
+        if (!env.R2_BUCKET) return jsonResponse({ ok: false, error: 'R2_BUCKET 未绑定' }, 400);
+        const mp = env.R2_BUCKET.resumeMultipartUpload(storageKey, uploadId);
+        await mp.complete(normalizedParts);
+      } else {
+        const ch = await resolveUploadChannel(db, env, channelId);
+        await completeS3Multipart({ channel: ch, storageKey, uploadId, parts: normalizedParts });
+      }
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message || '合并分片失败' }, 502);
+    }
+
+    if (sess) {
+      await db.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(sess.id).run();
+    }
 
     const now = nowIso();
     if (overwriteId > 0) {
@@ -720,13 +911,13 @@ export async function handleApiRoute(request, env, url) {
         } catch {}
         await db
           .prepare(
-            `UPDATE files SET original_name = ?, saved_name = ?, size = ?, mime_type = ?, channel_id = ?, channel_type = 'r2', storage_key = ?, storage_meta = '{}', created_at = ? WHERE id = ?`
+            `UPDATE files SET original_name = ?, saved_name = ?, size = ?, mime_type = ?, channel_id = ?, channel_type = ?, storage_key = ?, storage_meta = '{}', created_at = ? WHERE id = ?`
           )
-          .bind(origName, savedName, size, mime, channelId, storageKey, now, overwriteId)
+          .bind(origName, savedName, size, mime, channelId, channelType, storageKey, now, overwriteId)
           .run();
         return jsonResponse({
           ok: true,
-          file: { id: overwriteId, original_name: origName, saved_name: savedName, size, mime_type: mime, folder_id: oldRow.folder_id, channel_id: channelId, channel_type: 'r2', direct_enabled: Number(oldRow.direct_enabled) === 1, url: `file/${overwriteId}/${encodeURIComponent(origName)}`, created_at: now },
+          file: { id: overwriteId, original_name: origName, saved_name: savedName, size, mime_type: mime, folder_id: oldRow.folder_id, channel_id: channelId, channel_type: channelType, direct_enabled: Number(oldRow.direct_enabled) === 1, url: `file/${overwriteId}/${encodeURIComponent(origName)}`, created_at: now },
         });
       }
     }
@@ -734,21 +925,39 @@ export async function handleApiRoute(request, env, url) {
     const res = await db
       .prepare(
         `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'r2', ?, '{}', ?)`
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', ?)`
       )
-      .bind(origName, savedName, size, mime, folderId, user.id, channelId, storageKey, now)
+      .bind(origName, savedName, size, mime, folderId, user.id, channelId, channelType, storageKey, now)
       .run();
     const id = Number(res.meta?.last_row_id || 0);
     return jsonResponse({
       ok: true,
-      file: { id, original_name: origName, saved_name: savedName, size, mime_type: mime, folder_id: folderId, channel_id: channelId, channel_type: 'r2', direct_enabled: false, url: `file/${id}/${encodeURIComponent(origName)}`, created_at: now },
+      file: { id, original_name: origName, saved_name: savedName, size, mime_type: mime, folder_id: folderId, channel_id: channelId, channel_type: channelType, direct_enabled: false, url: `file/${id}/${encodeURIComponent(origName)}`, created_at: now },
     });
   }
 
   if (path === '/api/files/multipart/abort' && method === 'POST') {
     const body = await readJson(request);
-    if (env.R2_BUCKET && body?.upload_id && body?.storage_key) {
-      await env.R2_BUCKET.resumeMultipartUpload(body.storage_key, body.upload_id).abort().catch(() => {});
+    const sessionId = Number(body?.session_id || 0);
+    let sess = null;
+    if (sessionId > 0) {
+      sess = await db.prepare('SELECT * FROM upload_sessions WHERE id = ? AND owner_id = ?').bind(sessionId, user.id).first();
+    }
+    const uploadId = sess?.upload_id || body?.upload_id;
+    const storageKey = sess?.storage_key || body?.storage_key;
+    const channelType = sess?.channel_type || body?.channel_type || 'r2';
+    try {
+      if (uploadId && storageKey) {
+        if (channelType === 'r2' && env.R2_BUCKET) {
+          await env.R2_BUCKET.resumeMultipartUpload(storageKey, uploadId).abort().catch(() => {});
+        } else if (S3_MULTIPART_TYPES.has(channelType)) {
+          const ch = await resolveUploadChannel(db, env, sess?.channel_id || body?.channel_id || null);
+          await abortS3Multipart({ channel: ch, storageKey, uploadId });
+        }
+      }
+    } catch {}
+    if (sess) {
+      await db.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(sess.id).run();
     }
     return jsonResponse({ ok: true });
   }
@@ -785,10 +994,10 @@ export async function handleApiRoute(request, env, url) {
         const signedParts = await Promise.all(
           init.parts.map(async (p) => ({
             partNumber: p.partNumber,
-            token: await signToken({ hfPartUrl: p.url }, secret, 3600),
+            token: await signToken({ hfPartUrl: p.url }, secret, 43200),
           }))
         );
-        const completionToken = await signToken({ hfCompleteUrl: init.completionUrl }, secret, 3600);
+        const completionToken = await signToken({ hfCompleteUrl: init.completionUrl }, secret, 43200);
         return jsonResponse({
           ok: true,
           mode: 'multipart',
@@ -804,9 +1013,9 @@ export async function handleApiRoute(request, env, url) {
         });
       }
       if (init.mode === 'basic') {
-        const uploadToken = await signToken({ hfPartUrl: init.uploadUrl, headers: init.uploadHeaders }, secret, 3600);
+        const uploadToken = await signToken({ hfPartUrl: init.uploadUrl, headers: init.uploadHeaders }, secret, 43200);
         const verifyToken = init.verifyUrl
-          ? await signToken({ hfVerifyUrl: init.verifyUrl, headers: init.verifyHeaders }, secret, 3600)
+          ? await signToken({ hfVerifyUrl: init.verifyUrl, headers: init.verifyHeaders }, secret, 43200)
           : '';
         return jsonResponse({
           ok: true,

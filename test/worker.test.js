@@ -1254,4 +1254,102 @@ describe('Cloudflare-File Worker', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('resumes interrupted multipart upload from server-persisted D1 checkpoint without re-uploading completed parts', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+    const fp = 'r2:1:0:huge.iso:10485760:1700000000';
+
+    // 1. Start upload and upload ONLY part 1 (simulate disconnect after 5MB of 10MB)
+    const init1 = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/files/multipart/init', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fingerprint: fp, filename: 'huge.iso', size: 10485760, chunk_size: 5242880 }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(init1.resumed, false);
+    assert.ok(init1.session_id > 0);
+
+    const p1 = await (
+      await worker.fetch(
+        new Request(`https://drive.test/api/files/multipart/part?session_id=${init1.session_id}&part_number=1`, {
+          method: 'PUT',
+          headers: { ...auth, 'Content-Length': '5' },
+          body: 'PART1',
+        }),
+        env
+      )
+    ).json();
+    assert.equal(p1.ok, true);
+
+    // 2. Simulate page reload: list unfinished server sessions
+    const sessList = await (
+      await worker.fetch(new Request('https://drive.test/api/files/multipart/sessions', { headers: auth }), env)
+    ).json();
+    assert.equal(sessList.sessions.length, 1);
+    assert.equal(sessList.sessions[0].filename, 'huge.iso');
+    assert.equal(sessList.sessions[0].uploaded_bytes, 5);
+
+    // 3. Re-init with same fingerprint -> server resumes directly at part 2 (never re-uploads part 1!)
+    const init2 = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/files/multipart/init', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ fingerprint: fp, filename: 'huge.iso', size: 10485760, chunk_size: 5242880 }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(init2.resumed, true);
+    assert.equal(init2.session_id, init1.session_id);
+    assert.equal(init2.next_part, 2);
+    assert.equal(init2.uploaded_parts.length, 1);
+
+    // 4. Upload ONLY part 2 and complete (server stitches part 1 + part 2 from D1 checkpoint)
+    const p2 = await (
+      await worker.fetch(
+        new Request(`https://drive.test/api/files/multipart/part?session_id=${init2.session_id}&part_number=2`, {
+          method: 'PUT',
+          headers: { ...auth, 'Content-Length': '5' },
+          body: 'PART2',
+        }),
+        env
+      )
+    ).json();
+    assert.equal(p2.ok, true);
+
+    const comp = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/files/multipart/complete', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: init2.session_id }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(comp.ok, true);
+
+    // Verify full stitched content and session cleanup
+    const dl = await worker.fetch(new Request(`https://drive.test/api/files/${comp.file.id}/download`, { headers: auth }), env);
+    assert.equal(await dl.text(), 'PART1PART2');
+    const sessAfter = await (
+      await worker.fetch(new Request('https://drive.test/api/files/multipart/sessions', { headers: auth }), env)
+    ).json();
+    assert.equal(sessAfter.sessions.length, 0);
+  });
 });

@@ -72,6 +72,25 @@ const SCHEMA_STATEMENTS = [
     error TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS upload_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    fingerprint TEXT NOT NULL UNIQUE,
+    owner_id INTEGER NOT NULL,
+    channel_id INTEGER,
+    channel_type TEXT NOT NULL,
+    upload_id TEXT NOT NULL,
+    storage_key TEXT NOT NULL,
+    saved_name TEXT NOT NULL,
+    filename TEXT NOT NULL,
+    mime_type TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    chunk_size INTEGER NOT NULL,
+    folder_id INTEGER,
+    overwrite_file_id INTEGER NOT NULL DEFAULT 0,
+    parts_json TEXT NOT NULL DEFAULT '[]',
+    uploaded_bytes INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+  )`,
 ];
 
 export function resetSchemaCache() {

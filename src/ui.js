@@ -115,6 +115,7 @@ const S = {
   channels: [],
   editableExt: [],
   transfers: [],
+  serverSessions: [],
   txSeq: 1,
   txRunning: false,
   view: 'drive', // drive | shares | transfers | profile
@@ -608,10 +609,97 @@ function transferStatusHtml(tx) {
   return \`<span class="badge" style="background:#fee2e2;color:#b91c1c">失败</span> <span class="muted">\${esc(tx.statusText || '')}</span>\`;
 }
 
+async function loadTransfers() {
+  try {
+    const r = await api('/api/files/multipart/sessions');
+    S.serverSessions = r.sessions || [];
+  } catch {
+    S.serverSessions = [];
+  }
+  renderTransfers();
+}
+
+window.discardServerSession = async (id) => {
+  try {
+    await api('/api/files/multipart/sessions/' + id, { method: 'DELETE' });
+    toast('已清理断点');
+    loadTransfers();
+  } catch (e) { toast(e.message); }
+};
+
+window.resumeServerSession = (sid) => {
+  const sess = (S.serverSessions || []).find((s) => s.id === sid);
+  if (!sess) return;
+  const picker = document.createElement('input');
+  picker.type = 'file';
+  picker.onchange = () => {
+    const f = picker.files?.[0];
+    if (!f) return;
+    if (f.name !== sess.filename || f.size !== sess.size) {
+      toast(\`请选择原文件「\${sess.filename}」（\${fmtSize(sess.size)}）才能从断点续传\`);
+      return;
+    }
+    S.transfers.unshift({
+      id: S.txSeq++,
+      file: f,
+      displayName: f.name,
+      filename: f.name,
+      size: f.size,
+      loaded: sess.uploaded_bytes || 0,
+      dirParts: [],
+      baseFolderId: sess.folder_id || null,
+      channelId: sess.channel_id ? String(sess.channel_id) : '',
+      channelType: sess.channel_type,
+      status: 'queued',
+      statusText: \`准备从 \${fmtSize(sess.uploaded_bytes || 0)} 处续传...\`,
+      selected: false,
+      resolved: { action: 'upload', filename: sess.filename, overwriteId: 0 },
+      mpState: null,
+      hfState: null,
+      _abort: null,
+    });
+    renderTransfers();
+    processTransferQueue();
+  };
+  picker.click();
+};
+
 function renderTransfers() {
   const list = S.transfers || [];
+  const activeUploadIds = new Set(list.map((t) => t.mpState?.session_id).filter(Boolean));
+  const pendingSessions = (S.serverSessions || []).filter((s) => !activeUploadIds.has(s.id));
   const selectedCount = list.filter((t) => t.selected).length;
   const allChecked = list.length > 0 && selectedCount === list.length;
+
+  const pendingHtml = pendingSessions.length
+    ? \`<div class="card" style="border:1px solid #c7d2fe;background:#fafaff">
+        <div class="row" style="margin-bottom:10px">
+          <strong style="color:var(--primary)">⚡ 服务端未完成断点（刷新/断网可从已传位置继续）</strong>
+          <span class="spacer"></span>
+          <button class="btn btn-sm btn-ghost" onclick="loadTransfers()">刷新</button>
+        </div>
+        <table>
+          <thead><tr><th>文件 / 已传进度</th><th class="hide-sm">渠道</th><th>操作</th></tr></thead>
+          <tbody>\${pendingSessions.map((s) => {
+            const pct = s.size > 0 ? Math.min(99, Math.round((s.uploaded_bytes / s.size) * 100)) : 0;
+            return \`<tr>
+              <td>
+                <strong>\${esc(s.filename)}</strong>
+                <div class="bar" style="max-width:280px;margin-top:5px"><span style="width:\${Math.max(pct>0?2:0,pct)}%"></span></div>
+                <div class="muted" style="font-size:11.5px;margin-top:2px">已传 \${fmtSize(s.uploaded_bytes)} / \${fmtSize(s.size)} (\${pct}%)</div>
+              </td>
+              <td class="hide-sm"><span class="\${badgeClass(s.channel_type)}">\${esc(s.channel_type)}</span></td>
+              <td>
+                <div class="row" style="gap:6px">
+                  <button class="btn btn-sm" onclick="resumeServerSession(\${s.id})">继续续传</button>
+                  <button class="btn btn-sm btn-danger" onclick="discardServerSession(\${s.id})">放弃</button>
+                </div>
+              </td>
+            </tr>\`;
+          }).join('')}</tbody>
+        </table>
+      </div>\`
+    : '';
 
   const rows = list.map((tx) => {
     const pct = tx.size > 0 ? Math.min(100, Math.round((tx.loaded / tx.size) * 100)) : (tx.status === 'done' ? 100 : 0);
@@ -627,6 +715,7 @@ function renderTransfers() {
   }).join('') || '<tr><td colspan="3" class="muted" style="text-align:center;padding:28px">暂无传输任务，可在「我的文件」中选择文件或文件夹上传</td></tr>';
 
   renderShell(\`
+    \${pendingHtml}
     <div class="card">
       <div class="row" style="gap:8px;margin-bottom:14px">
         <h2 style="margin:0;font-size:17px">传输列表</h2>
@@ -688,10 +777,10 @@ function removeTxList(predicate) {
     tx.status = 'removed';
     if (tx._abort) { const fn = tx._abort; tx._abort = null; fn(); }
     clearCheckpoint(tx.resumeKey);
-    if (tx.mpState?.upload_id) {
+    if (tx.mpState?.upload_id || tx.mpState?.session_id) {
       fetch('/api/files/multipart/abort', {
         method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ upload_id: tx.mpState.upload_id, storage_key: tx.mpState.storage_key })
+        body: JSON.stringify({ session_id: tx.mpState.session_id || 0, upload_id: tx.mpState.upload_id, storage_key: tx.mpState.storage_key, channel_type: tx.mpState.channel_type, channel_id: tx.mpState.channel_id })
       }).catch(() => {});
     }
   }
@@ -717,21 +806,14 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
   if (tx.status !== 'uploading') return;
 
   const file = tx.file;
+  const MULTIPART_TYPES = new Set(['r2', 's3', 'oss', 'cos', 'obs', 'b2', 'minio']);
 
-  // R2 Resumable Multipart Upload (with persistent checkpoint + auto-retry)
-  if (file.size > CHUNK_THRESHOLD && tx.channelType === 'r2') {
-    const ckKey = resumeStorageKey('r2', tx, targetFolderId);
+  // R2 & S3-family Server-Persisted Resumable Multipart Upload (true byte-offset resume!)
+  if (file.size > CHUNK_THRESHOLD && MULTIPART_TYPES.has(tx.channelType)) {
+    const fp = \`\${tx.channelType}:\${tx.channelId || 0}:\${targetFolderId || 0}:\${file.name}:\${file.size}:\${file.lastModified || 0}\`;
+    const ckKey = 'cf_resume_mp:' + fp;
     tx.resumeKey = ckKey;
-    if (!tx.mpState) {
-      const saved = loadCheckpoint(ckKey);
-      if (saved?.upload_id && saved?.storage_key) {
-        tx.mpState = saved;
-        if (!tx.resolved && saved.resolved) tx.resolved = saved.resolved;
-        tx.loaded = Math.min(file.size, (saved.nextPart - 1) * CHUNK_SIZE);
-        tx.statusText = \`检测到断点，从分片 \${saved.nextPart} 续传...\`;
-        updateTransferDom(tx);
-      }
-    }
+
     if (!tx.resolved) {
       tx.resolved = await resolveConflict(tx.filename, targetFolderId, batchPolicy);
       if (tx.resolved.action === 'skip') { tx.status = 'skipped'; tx.statusText = '已跳过'; return; }
@@ -741,32 +823,55 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
 
     for (let restartTry = 0; restartTry < 2; restartTry++) {
       if (!tx.mpState) {
-        tx.statusText = '初始化分片...';
+        tx.statusText = '查询服务端断点...';
         updateTransferDom(tx);
         const init = await api('/api/files/multipart/init', {
           method: 'POST', headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
+            fingerprint: fp,
             filename: resolved.filename,
             size: file.size,
+            chunk_size: CHUNK_SIZE,
             mime_type: file.type || '',
             folder_id: targetFolderId,
             channel_id: tx.channelId ? Number(tx.channelId) : null,
+            overwrite_file_id: resolved.overwriteId || 0,
+            force_new: restartTry > 0,
           })
         });
-        tx.mpState = { ...init, parts: [], nextPart: 1, resolved };
-        saveCheckpoint(ckKey, tx.mpState, 24 * 3600 * 1000);
+        const doneMap = new Map((init.uploaded_parts || []).map((p) => [Number(p.partNumber), p]));
+        tx.mpState = {
+          ...init,
+          partsMap: doneMap,
+          nextPart: Number(init.next_part || 1),
+          chunkSize: Number(init.chunk_size || CHUNK_SIZE),
+          resolved,
+        };
+        if (init.resumed && init.uploaded_bytes > 0) {
+          tx.loaded = Math.min(file.size, Number(init.uploaded_bytes));
+          tx.statusText = \`已定位断点：\${fmtSize(tx.loaded)}，从分片 \${tx.mpState.nextPart} 继续...\`;
+          updateTransferDom(tx);
+        }
       }
+
       const mp = tx.mpState;
-      const totalParts = Math.ceil(file.size / CHUNK_SIZE);
+      const partSize = mp.chunkSize || CHUNK_SIZE;
+      const totalParts = Math.ceil(file.size / partSize);
       let sessionExpired = false;
+
       for (let partNum = mp.nextPart; partNum <= totalParts; partNum++) {
         if (tx.status !== 'uploading') return;
-        const start = (partNum - 1) * CHUNK_SIZE;
-        const end = Math.min(file.size, start + CHUNK_SIZE);
+        if (mp.partsMap && mp.partsMap.has(partNum)) {
+          mp.nextPart = partNum + 1;
+          continue;
+        }
+        const start = (partNum - 1) * partSize;
+        const end = Math.min(file.size, start + partSize);
         const chunk = file.slice(start, end);
         tx.statusText = \`分片 \${partNum}/\${totalParts}\`;
         updateTransferDom(tx);
         const pQs = new URLSearchParams({
+          session_id: String(mp.session_id || 0),
           upload_id: mp.upload_id,
           storage_key: mp.storage_key,
           part_number: String(partNum),
@@ -782,14 +887,13 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
             },
           });
           tx._abort = null;
-          mp.parts.push({ partNumber: pRes.partNumber, etag: pRes.etag });
+          if (!mp.partsMap) mp.partsMap = new Map();
+          mp.partsMap.set(Number(pRes.partNumber), { partNumber: Number(pRes.partNumber), etag: pRes.etag });
           mp.nextPart = partNum + 1;
           tx.loaded = end;
-          saveCheckpoint(ckKey, mp, 24 * 3600 * 1000);
           updateTransferDom(tx);
         } catch (err) {
           if ((err?.expired || err?.status === 404) && restartTry === 0) {
-            clearCheckpoint(ckKey);
             tx.mpState = null;
             tx.loaded = 0;
             sessionExpired = true;
@@ -802,9 +906,11 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
       if (tx.status !== 'uploading') return;
       tx.statusText = '合并分片中...';
       updateTransferDom(tx);
+      const partsArr = [...(mp.partsMap ? mp.partsMap.values() : [])].sort((a, b) => a.partNumber - b.partNumber);
       await api('/api/files/multipart/complete', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          session_id: mp.session_id || 0,
           upload_id: mp.upload_id,
           storage_key: mp.storage_key,
           saved_name: mp.saved_name,
@@ -813,7 +919,8 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
           mime_type: mp.mime_type,
           folder_id: targetFolderId,
           channel_id: mp.channel_id,
-          parts: mp.parts,
+          channel_type: mp.channel_type,
+          parts: partsArr,
           overwrite_file_id: resolved.overwriteId || 0,
         })
       });
@@ -822,6 +929,7 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
       tx.loaded = file.size;
       tx.status = 'done';
       tx.statusText = '';
+      S.serverSessions = (S.serverSessions || []).filter((s) => s.id !== mp.session_id);
       return;
     }
   }
@@ -870,7 +978,7 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
           })
         });
         tx.hfState = { ...init, oid, uploadedParts: [], nextIdx: 0, resolved };
-        saveCheckpoint(ckKey, tx.hfState, 50 * 60 * 1000);
+        saveCheckpoint(ckKey, tx.hfState, 11 * 3600 * 1000);
       }
       const hf = tx.hfState;
       let tokenExpired = false;
@@ -899,7 +1007,7 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
             hf.uploadedParts.push({ partNumber: p.partNumber, etag: pRes.etag });
             hf.nextIdx = i + 1;
             tx.loaded = end;
-            saveCheckpoint(ckKey, hf, 50 * 60 * 1000);
+            saveCheckpoint(ckKey, hf, 11 * 3600 * 1000);
             updateTransferDom(tx);
           } catch (err) {
             if (err?.status === 403 && restartTry === 0) {
@@ -1923,7 +2031,7 @@ window.regenToken = async () => {
 window.switchView = (v) => {
   S.view = v;
   if (v === 'drive') loadDrive();
-  else if (v === 'transfers') renderTransfers();
+  else if (v === 'transfers') loadTransfers();
   else if (v === 'shares') loadShares();
   else if (v === 'profile') loadProfile();
 };

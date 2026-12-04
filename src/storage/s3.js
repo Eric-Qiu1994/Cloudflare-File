@@ -181,6 +181,100 @@ export async function remove({ channel, storageKey }) {
   await fetch(url.toString(), { method: 'DELETE', headers }).catch(() => {});
 }
 
+export async function initMultipart({ channel, key, mimeType }) {
+  const cfg = channel.config;
+  if (!cfg.endpoint || !cfg.bucket || !cfg.accessKeyId || !cfg.secretAccessKey) {
+    throw new Error('S3 channel requires endpoint, bucket, accessKeyId, and secretAccessKey.');
+  }
+  const prefix = (cfg.prefix || '').replace(/^\/+|\/+$/g, '');
+  const storageKey = prefix ? `${prefix}/${key}` : key;
+  const url = buildS3Url(cfg, storageKey, channel.type);
+  url.searchParams.set('uploads', '');
+  const emptyHash = await sha256Hex('');
+  const headers = await signS3Request({
+    method: 'POST',
+    url,
+    region: cfg.region || 'auto',
+    accessKeyId: cfg.accessKeyId,
+    secretAccessKey: cfg.secretAccessKey,
+    payloadHash: emptyHash,
+    extraHeaders: { 'content-type': mimeType || 'application/octet-stream' },
+  });
+  const res = await fetch(url.toString(), { method: 'POST', headers });
+  const xml = await res.text().catch(() => '');
+  if (!res.ok) throw new Error(`S3 initiate multipart failed (${res.status}): ${xml.slice(0, 200)}`);
+  const m = xml.match(/<UploadId>([^<]+)<\/UploadId>/);
+  if (!m) throw new Error('S3 initiate multipart response missing UploadId.');
+  return { uploadId: m[1], storageKey };
+}
+
+export async function uploadMultipartPart({ channel, storageKey, uploadId, partNumber, bytes }) {
+  const cfg = channel.config;
+  const url = buildS3Url(cfg, storageKey, channel.type);
+  url.searchParams.set('partNumber', String(partNumber));
+  url.searchParams.set('uploadId', uploadId);
+  const payloadHash = await sha256Hex(bytes);
+  const headers = await signS3Request({
+    method: 'PUT',
+    url,
+    region: cfg.region || 'auto',
+    accessKeyId: cfg.accessKeyId,
+    secretAccessKey: cfg.secretAccessKey,
+    payloadHash,
+  });
+  const res = await fetch(url.toString(), { method: 'PUT', headers, body: bytes });
+  if (!res.ok) {
+    const txt = await res.text().catch(() => '');
+    const err = new Error(`S3 uploadPart failed (${res.status}): ${txt.slice(0, 160)}`);
+    if (res.status === 404 || /NoSuchUpload/i.test(txt)) err.expired = true;
+    throw err;
+  }
+  const etag = (res.headers.get('ETag') || res.headers.get('etag') || '').replace(/^"|"$/g, '');
+  return { partNumber: Number(partNumber), etag };
+}
+
+export async function completeMultipart({ channel, storageKey, uploadId, parts }) {
+  const cfg = channel.config;
+  const url = buildS3Url(cfg, storageKey, channel.type);
+  url.searchParams.set('uploadId', uploadId);
+  const sorted = [...parts].sort((a, b) => a.partNumber - b.partNumber);
+  const xml =
+    '<CompleteMultipartUpload>' +
+    sorted.map((p) => `<Part><PartNumber>${p.partNumber}</PartNumber><ETag>"${String(p.etag).replace(/"/g, '')}"</ETag></Part>`).join('') +
+    '</CompleteMultipartUpload>';
+  const payloadHash = await sha256Hex(xml);
+  const headers = await signS3Request({
+    method: 'POST',
+    url,
+    region: cfg.region || 'auto',
+    accessKeyId: cfg.accessKeyId,
+    secretAccessKey: cfg.secretAccessKey,
+    payloadHash,
+    extraHeaders: { 'content-type': 'application/xml' },
+  });
+  const res = await fetch(url.toString(), { method: 'POST', headers, body: xml });
+  if (!res.ok) {
+    throw new Error(`S3 complete multipart failed (${res.status}): ${(await res.text().catch(() => '')).slice(0, 200)}`);
+  }
+}
+
+export async function abortMultipart({ channel, storageKey, uploadId }) {
+  const cfg = channel.config;
+  if (!cfg.endpoint || !cfg.bucket || !uploadId) return;
+  const url = buildS3Url(cfg, storageKey, channel.type);
+  url.searchParams.set('uploadId', uploadId);
+  const emptyHash = await sha256Hex('');
+  const headers = await signS3Request({
+    method: 'DELETE',
+    url,
+    region: cfg.region || 'auto',
+    accessKeyId: cfg.accessKeyId,
+    secretAccessKey: cfg.secretAccessKey,
+    payloadHash: emptyHash,
+  });
+  await fetch(url.toString(), { method: 'DELETE', headers }).catch(() => {});
+}
+
 export async function test({ channel }) {
   const cfg = channel.config;
   if (!cfg.endpoint || !cfg.bucket || !cfg.accessKeyId || !cfg.secretAccessKey) {
