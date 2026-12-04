@@ -27,13 +27,18 @@ export default {
       return handleCompatApi(request, runtimeEnv, url);
     }
 
-    // 2. Direct file serving (/file/<saved_name>) matching update-file URL format
+    // 2. Direct file serving: /file/<id>/<original_name> or /file/<name>
     if (path.startsWith('/file/') && request.method === 'GET') {
-      const savedName = decodeURIComponent(path.slice('/file/'.length));
-      if (!savedName || savedName.includes('/')) {
-        return jsonResponse({ ok: false, error: 'Invalid file name.' }, 400);
+      const rest = path.slice('/file/'.length);
+      if (!rest) return jsonResponse({ ok: false, error: 'Invalid file name.' }, 400);
+      const segments = rest.split('/').map((s) => decodeURIComponent(s));
+      if (segments.length === 2 && /^\d+$/.test(segments[0]) && segments[1]) {
+        return handleDirectFile(request, runtimeEnv, { id: Number(segments[0]), name: segments[1] });
       }
-      return handleDirectFile(request, runtimeEnv, savedName);
+      if (segments.length === 1 && segments[0]) {
+        return handleDirectFile(request, runtimeEnv, { id: 0, name: segments[0] });
+      }
+      return jsonResponse({ ok: false, error: 'Invalid file path.' }, 400);
     }
 
     // 3. Drive, Share & Admin JSON APIs

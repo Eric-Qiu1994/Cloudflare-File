@@ -82,7 +82,7 @@ export async function handleCompatApi(request, env, url) {
     const total = Number(totalRow?.cnt || 0);
     const { results } = await db
       .prepare(
-        'SELECT id, original_name, saved_name, size, mime_type, channel_id, channel_type, created_at FROM files ORDER BY id DESC LIMIT ? OFFSET ?'
+        'SELECT id, original_name, saved_name, size, mime_type, channel_id, channel_type, direct_enabled, created_at FROM files ORDER BY id DESC LIMIT ? OFFSET ?'
       )
       .bind(limit, offset)
       .all();
@@ -95,8 +95,9 @@ export async function handleCompatApi(request, env, url) {
       mime_type: r.mime_type,
       channel_id: r.channel_id ? Number(r.channel_id) : null,
       channel_type: r.channel_type,
+      direct_enabled: Number(r.direct_enabled) === 1,
       created_at: r.created_at,
-      url: `file/${r.saved_name}`,
+      url: `file/${r.id}/${encodeURIComponent(r.original_name)}`,
       download_url: `api.php?action=download&id=${r.id}`,
     }));
 
@@ -219,8 +220,9 @@ export async function handleCompatApi(request, env, url) {
     id,
     original_name: origName,
     saved_name: savedName,
-    url: `file/${savedName}`,
+    url: `file/${id}/${encodeURIComponent(origName)}`,
     download_url: `api.php?action=download&id=${id}`,
+    direct_enabled: false,
     size: bytes.byteLength,
     mime_type: mime,
     channel_id: channel.id,
@@ -229,13 +231,25 @@ export async function handleCompatApi(request, env, url) {
   });
 }
 
-export async function handleDirectFile(request, env, savedName) {
+export async function handleDirectFile(request, env, target) {
   const db = env.DB;
-  const row = await db
-    .prepare('SELECT * FROM files WHERE saved_name = ?')
-    .bind(safeBaseName(savedName))
-    .first();
+  const id = typeof target === 'object' ? Number(target.id || 0) : 0;
+  const rawName = typeof target === 'object' ? target.name : target;
+  const cleanName = safeBaseName(rawName);
+
+  let row = null;
+  if (id > 0) {
+    row = await db.prepare('SELECT * FROM files WHERE id = ?').bind(id).first();
+  } else if (cleanName) {
+    row = await db
+      .prepare('SELECT * FROM files WHERE saved_name = ? OR original_name = ? ORDER BY direct_enabled DESC, id DESC LIMIT 1')
+      .bind(cleanName, cleanName)
+      .first();
+  }
   if (!row) return jsonResponse({ ok: false, error: 'File not found.' }, 404);
+  if (Number(row.direct_enabled) !== 1) {
+    return jsonResponse({ ok: false, error: 'Direct link is disabled for this file.' }, 403);
+  }
 
   try {
     const channel = await resolveFileChannel(db, env, row);

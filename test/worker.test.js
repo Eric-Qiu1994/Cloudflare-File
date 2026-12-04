@@ -122,8 +122,9 @@ describe('Cloudflare-File Worker', () => {
     assert.equal(up.ok, true);
     assert.equal(up.original_name, 'hello.txt');
     assert.equal(up.channel_type, 'r2');
+    assert.equal(up.direct_enabled, false);
     assert.ok(up.saved_name.endsWith('.txt'));
-    assert.equal(up.url, `file/${up.saved_name}`);
+    assert.equal(up.url, `file/${up.id}/hello.txt`);
     assert.equal(up.download_url, `api.php?action=download&id=${up.id}`);
 
     // 4. List files via ?token=
@@ -146,10 +147,9 @@ describe('Cloudflare-File Worker', () => {
     assert.equal(res.status, 200);
     assert.equal(await res.text(), 'hello cloudflare');
 
-    // 6. Direct access via /file/<saved_name>
-    res = await worker.fetch(new Request(`https://drive.test/file/${up.saved_name}`), env);
-    assert.equal(res.status, 200);
-    assert.equal(await res.text(), 'hello cloudflare');
+    // 6. Direct access is disabled by default (403)
+    res = await worker.fetch(new Request(`https://drive.test/${up.url}`), env);
+    assert.equal(res.status, 403);
 
     // 7. Delete via DELETE /api.php?id=...
     res = await worker.fetch(
@@ -457,7 +457,12 @@ describe('Cloudflare-File Worker', () => {
     assert.equal(up.ok, true);
     assert.equal(customEnv.R2.store.size, 1);
 
-    const dlRes = await worker.fetch(new Request(`https://drive.test/file/${up.saved_name}`), customEnv);
+    const dlRes = await worker.fetch(
+      new Request(`https://drive.test/api.php?action=download&id=${up.id}`, {
+        headers: { Authorization: `Bearer ${customEnv.API_TOKEN}` },
+      }),
+      customEnv
+    );
     assert.equal(dlRes.status, 200);
     assert.equal(await dlRes.text(), 'bound via D1+R2');
   });
@@ -582,5 +587,103 @@ describe('Cloudflare-File Worker', () => {
       env
     );
     assert.equal(newTry.status, 200);
+  });
+
+  it('supports moving files between folders, per-file direct link toggle with original filename, and HF URL normalization', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    // Create two folders
+    const f1 = await (await worker.fetch(new Request('https://drive.test/api/folders', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Keys' }) }), env)).json();
+    const f2 = await (await worker.fetch(new Request('https://drive.test/api/folders', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Archive' }) }), env)).json();
+
+    // Upload 1.key into f1
+    const fd = new FormData();
+    fd.append('file', new File(['SECRET-KEY-CONTENT'], '1.key', { type: 'text/plain' }));
+    fd.append('folder_id', String(f1.id));
+    const up = await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd }), env)).json();
+    assert.equal(up.file.direct_enabled, false);
+    assert.equal(up.file.url, `file/${up.file.id}/1.key`);
+
+    // Direct link blocked by default
+    let directRes = await worker.fetch(new Request(`https://drive.test/file/${up.file.id}/1.key`), env);
+    assert.equal(directRes.status, 403);
+
+    // Enable direct link + move to f2
+    const patchRes = await worker.fetch(
+      new Request(`https://drive.test/api/files/${up.file.id}`, {
+        method: 'PATCH',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folder_id: f2.id, direct_enabled: true }),
+      }),
+      env
+    );
+    const patched = await patchRes.json();
+    assert.equal(patchRes.status, 200);
+    assert.equal(patched.file.folder_id, f2.id);
+    assert.equal(patched.file.direct_enabled, true);
+
+    // Verify file now lives in f2 and direct link /file/<id>/1.key works
+    const listF2 = await (await worker.fetch(new Request(`https://drive.test/api/files?folder_id=${f2.id}`, { headers: auth }), env)).json();
+    assert.equal(listF2.files.length, 1);
+    assert.equal(listF2.files[0].id, up.file.id);
+
+    directRes = await worker.fetch(new Request(`https://drive.test/file/${up.file.id}/1.key`), env);
+    assert.equal(directRes.status, 200);
+    assert.equal(await directRes.text(), 'SECRET-KEY-CONTENT');
+
+    // Disable direct link again -> 403
+    await worker.fetch(
+      new Request(`https://drive.test/api/files/${up.file.id}`, {
+        method: 'PATCH',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ direct_enabled: false }),
+      }),
+      env
+    );
+    directRes = await worker.fetch(new Request(`https://drive.test/file/${up.file.id}/1.key`), env);
+    assert.equal(directRes.status, 403);
+
+    // Test Hugging Face full URL normalization in test endpoint
+    const hfChan = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: 'HF Full URL',
+            type: 'huggingface',
+            config: { token: 'Bearer hf_abc123', repo: 'https://huggingface.co/datasets/alice/my-bucket' },
+          }),
+        }),
+        env
+      )
+    ).json();
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init = {}) => {
+      const u = typeof input === 'string' ? input : input.url;
+      assert.equal(u, 'https://huggingface.co/api/datasets/alice/my-bucket');
+      assert.equal(init.headers.Authorization, 'Bearer hf_abc123');
+      return new Response(JSON.stringify({ id: 'alice/my-bucket' }), { status: 200 });
+    };
+    try {
+      const testRes = await worker.fetch(
+        new Request(`https://drive.test/api/admin/channels/${hfChan.id}/test`, { method: 'POST', headers: auth }),
+        env
+      );
+      assert.equal(testRes.status, 200);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

@@ -1,17 +1,33 @@
 import { toHex } from '../utils.js';
 
+function cleanToken(cfg) {
+  return String(cfg.token || '').trim().replace(/^Bearer\s+/i, '').trim();
+}
+
+function normalizeRepo(cfg) {
+  let raw = String(cfg.repo || '').trim();
+  let repoType = String(cfg.repoType || 'dataset').toLowerCase();
+  if (repoType !== 'model' && repoType !== 'space' && repoType !== 'dataset') {
+    repoType = 'dataset';
+  }
+  // Allow users to paste full URLs like https://huggingface.co/datasets/user/repo
+  raw = raw.replace(/^https?:\/\/[^/]+\//i, '').replace(/^\/+|\/+$/g, '');
+  if (raw.startsWith('datasets/')) {
+    repoType = 'dataset';
+    raw = raw.slice('datasets/'.length);
+  } else if (raw.startsWith('spaces/')) {
+    repoType = 'space';
+    raw = raw.slice('spaces/'.length);
+  } else if (raw.startsWith('models/')) {
+    repoType = 'model';
+    raw = raw.slice('models/'.length);
+  }
+  raw = raw.replace(/\/tree\/.*$/i, '').replace(/\/blob\/.*$/i, '').replace(/\.git$/i, '');
+  return { repo: raw, repoType, plural: `${repoType}s` };
+}
+
 function getBase(cfg) {
-  return String(cfg.apiBase || 'https://huggingface.co').replace(/\/+$/, '');
-}
-
-function getRepoType(cfg) {
-  const t = String(cfg.repoType || 'dataset').toLowerCase();
-  if (t === 'model' || t === 'space' || t === 'dataset') return t;
-  return 'dataset';
-}
-
-function getPlural(repoType) {
-  return `${repoType}s`;
+  return String(cfg.apiBase || 'https://huggingface.co').trim().replace(/\/+$/, '') || 'https://huggingface.co';
 }
 
 function encodePath(p) {
@@ -33,24 +49,23 @@ async function sha256Hex(bytes) {
 
 function resolveFileUrl(cfg, storageKey) {
   const base = getBase(cfg);
-  const repoType = getRepoType(cfg);
-  const repo = String(cfg.repo || '').trim().replace(/^\/+|\/+$/g, '');
+  const { repo, repoType, plural } = normalizeRepo(cfg);
   const branch = encodeURIComponent(String(cfg.branch || 'main').trim() || 'main');
-  const repoPrefix = repoType === 'model' ? repo : `${getPlural(repoType)}/${repo}`;
+  const repoPrefix = repoType === 'model' ? repo : `${plural}/${repo}`;
   return `${base}/${repoPrefix}/resolve/${branch}/${encodePath(storageKey)}`;
 }
 
 async function uploadLfsObject(cfg, oid, bytes) {
   const base = getBase(cfg);
-  const repoType = getRepoType(cfg);
-  const repo = String(cfg.repo || '').trim().replace(/^\/+|\/+$/g, '');
-  const repoPrefix = repoType === 'model' ? repo : `${getPlural(repoType)}/${repo}`;
+  const token = cleanToken(cfg);
+  const { repo, repoType, plural } = normalizeRepo(cfg);
+  const repoPrefix = repoType === 'model' ? repo : `${plural}/${repo}`;
   const batchUrl = `${base}/${repoPrefix}.git/info/lfs/objects/batch`;
 
   const batchRes = await fetch(batchUrl, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${cfg.token}`,
+      Authorization: `Bearer ${token}`,
       Accept: 'application/vnd.git-lfs+json',
       'Content-Type': 'application/vnd.git-lfs+json',
     },
@@ -93,17 +108,16 @@ async function uploadLfsObject(cfg, oid, bytes) {
 
 export async function upload({ channel, key, bytes }) {
   const cfg = channel.config;
-  if (!cfg.token || !cfg.repo) {
-    throw new Error('Hugging Face channel requires token and repo (e.g. username/my-dataset).');
+  const token = cleanToken(cfg);
+  const { repo, plural } = normalizeRepo(cfg);
+  if (!token || !repo || !repo.includes('/')) {
+    throw new Error('Hugging Face channel requires token and repo (format: username/repo).');
   }
   const base = getBase(cfg);
-  const repoType = getRepoType(cfg);
-  const plural = getPlural(repoType);
-  const repo = String(cfg.repo).trim().replace(/^\/+|\/+$/g, '');
   const branch = String(cfg.branch || 'main').trim() || 'main';
   const prefix = String(cfg.prefix || '').replace(/^\/+|\/+$/g, '');
   const storageKey = prefix ? `${prefix}/${key}` : key;
-  const auth = { Authorization: `Bearer ${cfg.token}` };
+  const auth = { Authorization: `Bearer ${token}` };
 
   // 1. Preupload check to determine regular vs LFS mode
   const preRes = await fetch(`${base}/api/${plural}/${repo}/preupload/${encodeURIComponent(branch)}`, {
@@ -154,8 +168,9 @@ export async function upload({ channel, key, bytes }) {
 
 export async function download({ channel, storageKey, request }) {
   const cfg = channel.config;
+  const token = cleanToken(cfg);
   const headers = {};
-  if (cfg.token) headers.Authorization = `Bearer ${cfg.token}`;
+  if (token) headers.Authorization = `Bearer ${token}`;
   const range = request?.headers?.get('Range');
   if (range) headers.Range = range;
 
@@ -184,10 +199,10 @@ export async function download({ channel, storageKey, request }) {
 
 export async function remove({ channel, storageKey }) {
   const cfg = channel.config;
-  if (!cfg.token || !cfg.repo) return;
+  const token = cleanToken(cfg);
+  const { repo, plural } = normalizeRepo(cfg);
+  if (!token || !repo) return;
   const base = getBase(cfg);
-  const plural = getPlural(getRepoType(cfg));
-  const repo = String(cfg.repo).trim().replace(/^\/+|\/+$/g, '');
   const branch = String(cfg.branch || 'main').trim() || 'main';
   const body =
     JSON.stringify({ key: 'header', value: { summary: `Delete ${storageKey}`, description: '' } }) +
@@ -198,7 +213,7 @@ export async function remove({ channel, storageKey }) {
   await fetch(`${base}/api/${plural}/${repo}/commit/${encodeURIComponent(branch)}`, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${cfg.token}`,
+      Authorization: `Bearer ${token}`,
       'Content-Type': 'application/x-ndjson',
     },
     body,
@@ -207,18 +222,19 @@ export async function remove({ channel, storageKey }) {
 
 export async function test({ channel }) {
   const cfg = channel.config;
-  if (!cfg.token || !cfg.repo) {
-    return { ok: false, message: '请填写 Access Token 和仓库名（如 username/my-dataset）' };
+  const token = cleanToken(cfg);
+  const { repo, repoType, plural } = normalizeRepo(cfg);
+  if (!token || !repo || !repo.includes('/')) {
+    return { ok: false, message: '请填写有效的 Access Token 和仓库名（格式：用户名/仓库名，如 alice/my-drive）' };
   }
   const base = getBase(cfg);
-  const repoType = getRepoType(cfg);
-  const plural = getPlural(repoType);
-  const repo = String(cfg.repo).trim().replace(/^\/+|\/+$/g, '');
   const res = await fetch(`${base}/api/${plural}/${repo}`, {
-    headers: { Authorization: `Bearer ${cfg.token}` },
+    headers: { Authorization: `Bearer ${token}` },
   });
   if (!res.ok) {
-    return { ok: false, message: `Hugging Face 连接失败 (${res.status})，请检查 Token 权限与仓库名` };
+    const errJson = await res.json().catch(() => null);
+    const detail = errJson?.error || errJson?.message || `HTTP ${res.status}`;
+    return { ok: false, message: `Hugging Face 连接失败 (${res.status}): ${detail}（请检查仓库类型 ${repoType}、仓库名 ${repo} 及 Token 权限）` };
   }
   return { ok: true, message: `Hugging Face ${repoType} 仓库 ${repo} 连接正常` };
 }

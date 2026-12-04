@@ -301,6 +301,20 @@ export async function handleApiRoute(request, env, url) {
   }
 
   // Folders
+  if (path === '/api/folders/all' && method === 'GET') {
+    const { results } = await db
+      .prepare('SELECT id, name, parent_id FROM folders ORDER BY name ASC')
+      .all();
+    return jsonResponse({
+      ok: true,
+      folders: (results || []).map((f) => ({
+        id: Number(f.id),
+        name: f.name,
+        parent_id: f.parent_id ? Number(f.parent_id) : null,
+      })),
+    });
+  }
+
   if (path === '/api/folders' && method === 'POST') {
     const body = await readJson(request);
     const name = String(body?.name || '').trim().slice(0, 120);
@@ -345,7 +359,7 @@ export async function handleApiRoute(request, env, url) {
       filesRes = await db
         .prepare(
           `SELECT f.id, f.original_name, f.saved_name, f.size, f.mime_type, f.folder_id, f.owner_id,
-                  f.channel_id, f.channel_type, f.created_at, c.name AS channel_name
+                  f.channel_id, f.channel_type, f.direct_enabled, f.created_at, c.name AS channel_name
            FROM files f LEFT JOIN channels c ON c.id = f.channel_id
            WHERE f.original_name LIKE ? ORDER BY f.id DESC LIMIT 200`
         )
@@ -359,7 +373,7 @@ export async function handleApiRoute(request, env, url) {
       filesRes = await db
         .prepare(
           `SELECT f.id, f.original_name, f.saved_name, f.size, f.mime_type, f.folder_id, f.owner_id,
-                  f.channel_id, f.channel_type, f.created_at, c.name AS channel_name
+                  f.channel_id, f.channel_type, f.direct_enabled, f.created_at, c.name AS channel_name
            FROM files f LEFT JOIN channels c ON c.id = f.channel_id
            WHERE f.folder_id = ? ORDER BY f.id DESC LIMIT 200`
         )
@@ -372,10 +386,11 @@ export async function handleApiRoute(request, env, url) {
       filesRes = await db
         .prepare(
           `SELECT f.id, f.original_name, f.saved_name, f.size, f.mime_type, f.folder_id, f.owner_id,
-                  f.channel_id, f.channel_type, f.created_at, c.name AS channel_name
+                  f.channel_id, f.channel_type, f.direct_enabled, f.created_at, c.name AS channel_name
            FROM files f LEFT JOIN channels c ON c.id = f.channel_id
            WHERE f.folder_id IS NULL ORDER BY f.id DESC LIMIT 200`
         )
+        .bind()
         .all();
     }
 
@@ -389,7 +404,8 @@ export async function handleApiRoute(request, env, url) {
         ...f,
         id: Number(f.id),
         size: Number(f.size),
-        url: `file/${f.saved_name}`,
+        direct_enabled: Number(f.direct_enabled) === 1,
+        url: `file/${f.id}/${encodeURIComponent(f.original_name)}`,
         download_url: `/api/files/${f.id}/download`,
       })),
     });
@@ -468,7 +484,8 @@ export async function handleApiRoute(request, env, url) {
         channel_id: channel.id,
         channel_type: channel.type,
         channel_name: channel.name,
-        url: `file/${savedName}`,
+        direct_enabled: false,
+        url: `file/${id}/${encodeURIComponent(origName)}`,
         created_at: now,
       },
     });
@@ -497,6 +514,40 @@ export async function handleApiRoute(request, env, url) {
       } catch (err) {
         return jsonResponse({ ok: false, error: err.message || '下载失败' }, 502);
       }
+    }
+
+    if (!sub && method === 'PATCH') {
+      if (user.role !== 'admin' && row.owner_id && Number(row.owner_id) !== user.id) {
+        return jsonResponse({ ok: false, error: '无权修改此文件' }, 403);
+      }
+      const body = await readJson(request);
+      let nextFolderId = row.folder_id;
+      if (body && Object.prototype.hasOwnProperty.call(body, 'folder_id')) {
+        if (body.folder_id === null || body.folder_id === '' || Number(body.folder_id) === 0) {
+          nextFolderId = null;
+        } else {
+          const targetFolder = await db.prepare('SELECT id FROM folders WHERE id = ?').bind(Number(body.folder_id)).first();
+          if (!targetFolder) return jsonResponse({ ok: false, error: '目标文件夹不存在' }, 404);
+          nextFolderId = Number(targetFolder.id);
+        }
+      }
+      let nextDirect = Number(row.direct_enabled) === 1 ? 1 : 0;
+      if (body && typeof body.direct_enabled === 'boolean') {
+        nextDirect = body.direct_enabled ? 1 : 0;
+      }
+      await db
+        .prepare('UPDATE files SET folder_id = ?, direct_enabled = ? WHERE id = ?')
+        .bind(nextFolderId, nextDirect, id)
+        .run();
+      return jsonResponse({
+        ok: true,
+        file: {
+          id,
+          folder_id: nextFolderId,
+          direct_enabled: nextDirect === 1,
+          url: `file/${id}/${encodeURIComponent(row.original_name)}`,
+        },
+      });
     }
 
     if (!sub && method === 'DELETE') {
@@ -708,7 +759,10 @@ export async function handleApiRoute(request, env, url) {
       const row = await db.prepare('SELECT * FROM channels WHERE id = ?').bind(Number(chanTestMatch[1])).first();
       if (!row) return jsonResponse({ ok: false, error: '渠道不存在' }, 404);
       const result = await testChannel({ env, channel: parseChannelRow(row) });
-      return jsonResponse(result, result.ok ? 200 : 400);
+      return jsonResponse(
+        result.ok ? result : { ...result, error: result.message || '连接测试失败' },
+        result.ok ? 200 : 400
+      );
     }
 
     const chanMatch = path.match(/^\/api\/admin\/channels\/(\d+)$/);

@@ -44,6 +44,7 @@ const SCHEMA_STATEMENTS = [
     channel_type TEXT NOT NULL DEFAULT 'r2',
     storage_key TEXT NOT NULL,
     storage_meta TEXT NOT NULL DEFAULT '{}',
+    direct_enabled INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS shares (
@@ -72,11 +73,16 @@ export async function ensureInitialized(env) {
     await db.prepare(sql).run();
   }
 
-  // Idempotent migration for existing deployments without nickname column
-  try {
-    await db.prepare("ALTER TABLE users ADD COLUMN nickname TEXT NOT NULL DEFAULT ''").run();
-  } catch {
-    // Column already exists
+  // Idempotent migrations for existing deployments
+  for (const alterSql of [
+    "ALTER TABLE users ADD COLUMN nickname TEXT NOT NULL DEFAULT ''",
+    'ALTER TABLE files ADD COLUMN direct_enabled INTEGER NOT NULL DEFAULT 0',
+  ]) {
+    try {
+      await db.prepare(alterSql).run();
+    } catch {
+      // Column already exists
+    }
   }
 
   // Bootstrap default admin user if none exists

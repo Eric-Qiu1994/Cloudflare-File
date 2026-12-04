@@ -40,6 +40,9 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .badge-s3{background:#fef3c7;color:#b45309}
   .badge-webdav{background:#dcfce7;color:#15803d}
   .badge-hf{background:#fef9c3;color:#a16207}
+  .badge-on{background:#dcfce7;color:#15803d;margin-left:6px}
+  .file-row[draggable="true"]{cursor:grab}
+  .drop-target.drag-over,.drop-target.drag-over td{background:#e0e7ff !important;outline:2px dashed var(--primary)}
   .crumbs{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:13px;margin-bottom:12px}
   .crumbs a{color:var(--primary);text-decoration:none;cursor:pointer;font-weight:600}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
@@ -109,7 +112,7 @@ $('#modalBg').addEventListener('click', (e) => { if (e.target.id === 'modalBg') 
 async function api(url, opts = {}) {
   const res = await fetch(url, { credentials: 'same-origin', ...opts });
   const data = await res.json().catch(() => ({ ok: false, error: 'HTTP ' + res.status }));
-  if (!res.ok || data.ok === false) throw new Error(data.error || ('请求失败 ' + res.status));
+  if (!res.ok || data.ok === false) throw new Error(data.error || data.message || ('请求失败 ' + res.status));
   return data;
 }
 
@@ -263,20 +266,20 @@ async function loadDrive() {
 
 function renderDrive() {
   const chanOptions = S.channels.map((c) => \`<option value="\${c.id}" \${String(S.selectedChannelId)===String(c.id)?'selected':''}>\${esc(c.name)} [\${c.type.toUpperCase()}]\${c.is_default?' (默认)':''}</option>\`).join('');
-  const crumbs = ['<a onclick="goFolder(null)">根目录</a>'].concat(
-    S.breadcrumbs.map((b) => \` / <a onclick="goFolder(\${b.id})">\${esc(b.name)}</a>\`)
+  const crumbs = [\`<a class="drop-target" style="padding:2px 6px;border-radius:6px" onclick="goFolder(null)" ondragover="dragOverTarget(event)" ondragleave="dragLeaveTarget(event)" ondrop="dropToFolder(event, null)">根目录</a>\`].concat(
+    S.breadcrumbs.map((b) => \` / <a class="drop-target" style="padding:2px 6px;border-radius:6px" onclick="goFolder(\${b.id})" ondragover="dragOverTarget(event)" ondragleave="dragLeaveTarget(event)" ondrop="dropToFolder(event, \${b.id})">\${esc(b.name)}</a>\`)
   ).join('');
 
   const rows = [
-    ...S.folders.map((f) => \`<tr>
+    ...S.folders.map((f) => \`<tr class="drop-target" ondragover="dragOverTarget(event)" ondragleave="dragLeaveTarget(event)" ondrop="dropToFolder(event, \${f.id})">
       <td><a style="cursor:pointer;font-weight:600;color:var(--primary)" onclick="goFolder(\${f.id})">📁 \${esc(f.name)}</a></td>
       <td class="hide-sm">-</td>
       <td class="hide-sm">-</td>
       <td class="hide-sm muted">\${esc(f.created_at)}</td>
       <td><button class="btn btn-sm btn-danger" onclick="delFolder(\${f.id})">删除</button></td>
     </tr>\`),
-    ...S.files.map((f) => \`<tr>
-      <td><strong>\${esc(f.original_name)}</strong><div class="muted" style="font-size:11px">\${esc(f.saved_name)}</div></td>
+    ...S.files.map((f) => \`<tr class="file-row" draggable="true" ondragstart="dragFileStart(event, \${f.id})">
+      <td><span class="muted" style="margin-right:6px" title="拖动可移动到其他文件夹">⋮⋮</span><strong>\${esc(f.original_name)}</strong>\${f.direct_enabled ? '<span class="badge badge-on">直链已开</span>' : ''}</td>
       <td class="hide-sm"><span class="\${badgeClass(f.channel_type)}">\${esc(f.channel_type)}</span></td>
       <td class="hide-sm">\${fmtSize(f.size)}</td>
       <td class="hide-sm muted">\${esc(f.created_at)}</td>
@@ -284,7 +287,11 @@ function renderDrive() {
         <div class="row" style="gap:5px">
           <button class="btn btn-sm btn-ghost" onclick="previewRemote('\${esc(f.original_name)}','\${esc(f.mime_type)}','/api/files/\${f.id}/download?inline=1')">预览</button>
           <a class="btn btn-sm btn-ghost" href="/api/files/\${f.id}/download" style="text-decoration:none">下载</a>
-          <button class="btn btn-sm btn-ghost" onclick="copyText(location.origin + '/file/' + '\${esc(f.saved_name)}')">直链</button>
+          <button class="btn btn-sm btn-ghost" onclick="openMoveModal(\${f.id}, '\${esc(f.original_name)}', \${f.folder_id || 'null'})">移动</button>
+          \${f.direct_enabled
+            ? \`<button class="btn btn-sm btn-ghost" onclick="copyText(location.origin + '/' + '\${esc(f.url)}')">复制直链</button><button class="btn btn-sm btn-ghost" onclick="toggleDirect(\${f.id}, false)">关闭直链</button>\`
+            : \`<button class="btn btn-sm btn-ghost" onclick="toggleDirect(\${f.id}, true)">开启直链</button>\`
+          }
           <button class="btn btn-sm btn-ghost" onclick="openShareModal(\${f.id}, '\${esc(f.original_name)}')">分享</button>
           <button class="btn btn-sm btn-danger" onclick="delFile(\${f.id})">删除</button>
         </div>
@@ -367,6 +374,87 @@ window.delFolder = async (id) => {
 window.delFile = async (id) => {
   if (!confirm('确认永久删除该文件？')) return;
   try { await api('/api/files/' + id, { method: 'DELETE' }); toast('文件已删除'); loadDrive(); } catch (e) { toast(e.message); }
+};
+
+window.toggleDirect = async (id, enabled) => {
+  try {
+    const r = await api('/api/files/' + id, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ direct_enabled: enabled })
+    });
+    if (enabled && r.file?.url) {
+      navigator.clipboard?.writeText(location.origin + '/' + r.file.url);
+      toast('已开启直链并复制到剪贴板');
+    } else {
+      toast('已关闭直链');
+    }
+    loadDrive();
+  } catch (e) { toast(e.message); }
+};
+
+window.moveFileTo = async (fileId, targetFolderId) => {
+  try {
+    await api('/api/files/' + fileId, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folder_id: targetFolderId })
+    });
+    toast('文件已移动');
+    loadDrive();
+  } catch (e) { toast(e.message); }
+};
+
+window.dragFileStart = (e, fileId) => {
+  e.dataTransfer.setData('text/plain', String(fileId));
+  e.dataTransfer.effectAllowed = 'move';
+};
+window.dragOverTarget = (e) => {
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  e.currentTarget.classList.add('drag-over');
+};
+window.dragLeaveTarget = (e) => {
+  e.currentTarget.classList.remove('drag-over');
+};
+window.dropToFolder = (e, folderId) => {
+  e.preventDefault();
+  e.currentTarget.classList.remove('drag-over');
+  const fileId = Number(e.dataTransfer.getData('text/plain') || 0);
+  if (fileId > 0) moveFileTo(fileId, folderId);
+};
+
+window.openMoveModal = async (fileId, name, currentFolderId) => {
+  try {
+    const data = await api('/api/folders/all');
+    const all = data.folders || [];
+    const byId = new Map(all.map((f) => [f.id, f]));
+    const fullPath = (f) => {
+      const parts = [f.name];
+      let p = f.parent_id, g = 0;
+      while (p && byId.has(p) && g++ < 20) {
+        const pf = byId.get(p);
+        parts.unshift(pf.name);
+        p = pf.parent_id;
+      }
+      return parts.join(' / ');
+    };
+    const opts = ['<option value="">/ 根目录</option>'].concat(
+      all.map((f) => \`<option value="\${f.id}" \${currentFolderId===f.id?'selected':''}>📁 \${esc(fullPath(f))}</option>\`)
+    ).join('');
+    openModal(\`
+      <h3 style="margin:0 0 10px">移动文件：\${esc(name)}</h3>
+      <label>选择目标文件夹（也可以在列表直接把文件拖到文件夹或面包屑上）</label>
+      <select id="moveTarget">\${opts}</select>
+      <div class="row" style="margin-top:16px;justify-content:flex-end">
+        <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+        <button class="btn" id="moveSaveBtn">确认移动</button>
+      </div>
+    \`);
+    $('#moveSaveBtn').onclick = async () => {
+      const v = $('#moveTarget').value;
+      closeModal();
+      await moveFileTo(fileId, v ? Number(v) : null);
+    };
+  } catch (e) { toast(e.message); }
 };
 
 window.openShareModal = (fileId, name) => {
