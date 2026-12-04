@@ -25,16 +25,21 @@ function encodeS3Path(path) {
     .join('/');
 }
 
-function buildS3Url(config, key) {
-  const endpoint = String(config.endpoint || '').replace(/\/+$/, '');
+const VIRTUAL_HOSTED_TYPES = new Set(['oss', 'cos', 'obs']);
+
+function buildS3Url(config, key, channelType = 's3') {
+  const endpoint = String(config.endpoint || '').trim().replace(/\/+$/, '');
   const bucket = String(config.bucket || '').trim();
-  const pathStyle = config.pathStyle !== false;
+  const defaultPathStyle = !VIRTUAL_HOSTED_TYPES.has(channelType);
+  const pathStyle = typeof config.pathStyle === 'boolean' ? config.pathStyle : defaultPathStyle;
   const cleanKey = key.replace(/^\/+/, '');
   if (pathStyle) {
     return new URL(`${endpoint}/${bucket}${cleanKey ? '/' + encodeS3Path(cleanKey) : ''}`);
   }
   const u = new URL(endpoint);
-  u.hostname = `${bucket}.${u.hostname}`;
+  if (!u.hostname.startsWith(`${bucket}.`)) {
+    u.hostname = `${bucket}.${u.hostname}`;
+  }
   u.pathname = cleanKey ? `/${encodeS3Path(cleanKey)}` : '/';
   return u;
 }
@@ -104,7 +109,7 @@ export async function upload({ channel, key, bytes, mimeType }) {
   }
   const prefix = (cfg.prefix || '').replace(/^\/+|\/+$/g, '');
   const storageKey = prefix ? `${prefix}/${key}` : key;
-  const url = buildS3Url(cfg, storageKey);
+  const url = buildS3Url(cfg, storageKey, channel.type);
   const payloadHash = await sha256Hex(bytes);
   const headers = await signS3Request({
     method: 'PUT',
@@ -125,7 +130,7 @@ export async function upload({ channel, key, bytes, mimeType }) {
 
 export async function download({ channel, storageKey, request }) {
   const cfg = channel.config;
-  const url = buildS3Url(cfg, storageKey);
+  const url = buildS3Url(cfg, storageKey, channel.type);
   const emptyHash = await sha256Hex('');
   const extra = {};
   const range = request?.headers?.get('Range');
@@ -163,7 +168,7 @@ export async function download({ channel, storageKey, request }) {
 export async function remove({ channel, storageKey }) {
   const cfg = channel.config;
   if (!cfg.endpoint || !cfg.bucket) return;
-  const url = buildS3Url(cfg, storageKey);
+  const url = buildS3Url(cfg, storageKey, channel.type);
   const emptyHash = await sha256Hex('');
   const headers = await signS3Request({
     method: 'DELETE',
@@ -181,7 +186,7 @@ export async function test({ channel }) {
   if (!cfg.endpoint || !cfg.bucket || !cfg.accessKeyId || !cfg.secretAccessKey) {
     return { ok: false, message: '请填写完整的 S3 endpoint、bucket、accessKeyId 和 secretAccessKey' };
   }
-  const url = buildS3Url(cfg, '');
+  const url = buildS3Url(cfg, '', channel.type);
   url.searchParams.set('list-type', '2');
   url.searchParams.set('max-keys', '1');
   const emptyHash = await sha256Hex('');
@@ -194,6 +199,7 @@ export async function test({ channel }) {
     payloadHash: emptyHash,
   });
   const res = await fetch(url.toString(), { method: 'GET', headers });
-  if (!res.ok) return { ok: false, message: `S3 连接失败 (${res.status})` };
-  return { ok: true, message: `S3 存储桶 ${cfg.bucket} 连接正常` };
+  const label = (channel.type || 's3').toUpperCase();
+  if (!res.ok) return { ok: false, message: `${label} 连接失败 (${res.status})` };
+  return { ok: true, message: `${label} 存储桶 ${cfg.bucket} 连接正常` };
 }

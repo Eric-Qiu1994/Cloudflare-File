@@ -103,13 +103,22 @@ npm run deploy
 ## 部署后首次配置
 
 1. 打开你的访问地址，使用默认用户名 `admin` 和你设置的 `ADMIN_PASSWORD` 登录。
-2. **配置多渠道存储**：进入 **管理后台 → 存储渠道 → 新增存储渠道**：
-   - **Cloudflare R2**：直接使用 `wrangler.toml` 中绑定的 `R2_BUCKET`，可配置对象键前缀（如 `uploads`）。
-   - **Telegram Bot**：填写 `Bot Token`、`Chat ID`（频道或群组 ID，如 `-1001234567890`），可选自定义 API 反代地址。
-   - **S3 兼容存储**：填写 `Endpoint`、`Bucket`、`Region`、`Access Key ID`、`Secret Access Key` 与对象前缀。
-   - **WebDAV**：填写 `WebDAV URL`、`用户名`、`密码` 与基础目录。
-   - **Hugging Face**：填写具有 `Write` 权限的 `Access Token`（`hf_...`）、仓库名（如 `username/my-drive`，推荐新建私有 `Dataset` 仓库）、分支（默认 `main`），自动支持普通提交与 Git LFS 大文件上传。
-   - 添加后可点击 **测试** 验证连通性，并点击 **设为默认** 指定默认上传渠道。
+2. **配置多渠道存储（共支持 15 种存储渠道）**：进入 **个人中心 → ☁️ 存储渠道 → 新增存储渠道**：
+   - **对象存储（OSSshelf 全系）**：
+     - **Cloudflare R2**：直接使用绑定的 `R2`，支持 >100 MB 大文件自动分片上传。
+     - **阿里云 OSS / 腾讯云 COS / 华为云 OBS**：内置 Virtual-Hosted 风格 S3 SigV4 签名。
+     - **Backblaze B2 / MinIO / Amazon S3 及自定义 S3**：支持 Path-Style 与 Virtual-Hosted 自由切换。
+   - **主流网盘（OpenList 生态）**：
+     - **Microsoft OneDrive**：支持国际版与世纪互联（Graph API v1.0，>4 MB 自动走 Upload Session）。
+     - **Google Drive**：Drive API v3，支持指定父目录 ID。
+     - **阿里云盘 Open**：兼容 OpenList Refresh Token 刷新，支持资源库 / 备份盘。
+     - **OpenList / AList 网关**：连接你部署的 OpenList / OpenList-Worker，一键接入百度网盘、夸克网盘、115、123、天翼云盘、PikPak 等 40+ 网盘。
+   - **社区与协议存储**：
+     - **Hugging Face**：默认私有库 + 404 自动创建仓库 + >20 MB 自动走 LFS 分片流式上传（支持 >100 MB 大文件）。
+     - **GitHub 仓库存储**：Contents API，适合轻量文件免费托管。
+     - **Telegram Bot**：填写 `Bot Token` 与 `Chat ID`。
+     - **WebDAV**：支持坚果云、Nextcloud、AList WebDAV 等。
+   - 添加后可点击 **测试** 验证连通性、点击 **编辑** 修改参数与容量上限，并点击 **设为默认** 指定默认上传渠道。
 3. **管理用户与分享**：可在后台新增普通用户、禁用账号，或在「分享管理」中查看浏览/下载次数与撤销分享链接。
 
 ---

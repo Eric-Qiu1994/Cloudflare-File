@@ -3,8 +3,32 @@ import * as telegram from './telegram.js';
 import * as s3 from './s3.js';
 import * as webdav from './webdav.js';
 import * as huggingface from './huggingface.js';
+import * as github from './github.js';
+import * as onedrive from './onedrive.js';
+import * as gdrive from './gdrive.js';
+import * as aliyundrive from './aliyundrive.js';
+import * as openlist from './openlist.js';
 
-export const ADAPTERS = { r2, telegram, s3, webdav, huggingface };
+export const ADAPTERS = {
+  // Object Storage (OSSshelf ecosystem)
+  r2,
+  oss: s3,
+  cos: s3,
+  obs: s3,
+  b2: s3,
+  minio: s3,
+  s3,
+  // Cloud Drives (OpenList ecosystem)
+  onedrive,
+  gdrive,
+  aliyundrive,
+  openlist,
+  // Community & Protocol Storage
+  huggingface,
+  github,
+  telegram,
+  webdav,
+};
 export const SUPPORTED_CHANNEL_TYPES = Object.keys(ADAPTERS);
 
 export function parseChannelRow(row) {

@@ -1365,7 +1365,7 @@ export async function handleApiRoute(request, env, url) {
       const enabled = body?.enabled === false ? 0 : 1;
 
       if (!name || !SUPPORTED_CHANNEL_TYPES.includes(type)) {
-        return jsonResponse({ ok: false, error: '请填写渠道名称和有效类型 (r2/telegram/s3/webdav/huggingface)' }, 400);
+        return jsonResponse({ ok: false, error: `请填写渠道名称和有效类型 (${SUPPORTED_CHANNEL_TYPES.join('/')})` }, 400);
       }
       if (isDefault) await db.prepare('UPDATE channels SET is_default = 0').run();
       const res = await db
@@ -1401,7 +1401,7 @@ export async function handleApiRoute(request, env, url) {
         let nextConfig = parsed.config;
         if (body?.config && typeof body.config === 'object') {
           nextConfig = { ...parsed.config };
-          const secretKeys = new Set(['botToken', 'secretAccessKey', 'password', 'token']);
+          const secretKeys = new Set(['botToken', 'secretAccessKey', 'password', 'token', 'clientSecret', 'refreshToken', 'dirPassword']);
           for (const [k, v] of Object.entries(body.config)) {
             if (typeof v === 'string' && (v.includes('****') || (secretKeys.has(k) && v.trim() === ''))) continue;
             nextConfig[k] = v;

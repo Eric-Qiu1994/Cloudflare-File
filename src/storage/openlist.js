@@ -1,0 +1,117 @@
+// OpenList / OpenList-Worker / AList Gateway Adapter
+// Connects to any deployed OpenList instance to access 40+ cloud drives (Baidu, Quark, 115, 123, Tianyi, PikPak, etc.)
+
+function getBase(cfg) {
+  return String(cfg.url || '').trim().replace(/\/+$/, '');
+}
+
+async function getToken(cfg) {
+  if (cfg.token && String(cfg.token).trim()) return String(cfg.token).trim();
+  const base = getBase(cfg);
+  if (!base || !cfg.username || !cfg.password) {
+    throw new Error('OpenList channel requires url and token (or username + password).');
+  }
+  const res = await fetch(`${base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: String(cfg.username).trim(), password: String(cfg.password) }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.code !== 200 || !data.data?.token) {
+    throw new Error(`OpenList 登录失败: ${data.message || res.status}`);
+  }
+  return data.data.token;
+}
+
+function buildRemotePath(cfg, key) {
+  const mount = '/' + String(cfg.mountPath || '').replace(/^\/+|\/+$/g, '');
+  const cleanKey = String(key || '').replace(/^\/+/, '');
+  return mount === '/' ? `/${cleanKey}` : `${mount}/${cleanKey}`;
+}
+
+export async function upload({ channel, key, bytes, mimeType }) {
+  const cfg = channel.config;
+  const base = getBase(cfg);
+  const token = await getToken(cfg);
+  const remotePath = buildRemotePath(cfg, key);
+
+  const res = await fetch(`${base}/api/fs/put`, {
+    method: 'PUT',
+    headers: {
+      Authorization: token,
+      'File-Path': encodeURIComponent(remotePath),
+      'Content-Type': mimeType || 'application/octet-stream',
+      'Content-Length': String(bytes.byteLength),
+    },
+    body: bytes,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.code !== 200) {
+    throw new Error(`OpenList 上传失败 (${res.status}): ${data.message || ''}`);
+  }
+  return { storageKey: remotePath, meta: {} };
+}
+
+export async function download({ channel, storageKey, request }) {
+  const cfg = channel.config;
+  const base = getBase(cfg);
+  const token = await getToken(cfg);
+
+  const infoRes = await fetch(`${base}/api/fs/get`, {
+    method: 'POST',
+    headers: { Authorization: token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: storageKey, password: cfg.dirPassword || '' }),
+  });
+  const info = await infoRes.json().catch(() => ({}));
+  if (info.code !== 200 || !info.data?.raw_url) return null;
+
+  const headers = {};
+  const range = request?.headers?.get('Range');
+  if (range) headers.Range = range;
+  const fileRes = await fetch(info.data.raw_url, { method: 'GET', headers, redirect: 'follow' });
+  if (!fileRes.ok && fileRes.status !== 206) throw new Error(`OpenList 下载失败 (${fileRes.status})`);
+  const outHeaders = {};
+  if (fileRes.headers.get('Content-Range')) outHeaders['Content-Range'] = fileRes.headers.get('Content-Range');
+  return {
+    body: fileRes.body,
+    size: Number(fileRes.headers.get('Content-Length') || info.data.size || 0) || undefined,
+    mimeType: fileRes.headers.get('Content-Type') || 'application/octet-stream',
+    status: fileRes.status,
+    headers: outHeaders,
+  };
+}
+
+export async function remove({ channel, storageKey }) {
+  const cfg = channel.config;
+  const base = getBase(cfg);
+  if (!base || !storageKey) return;
+  try {
+    const token = await getToken(cfg);
+    const idx = storageKey.lastIndexOf('/');
+    const dir = idx > 0 ? storageKey.slice(0, idx) : '/';
+    const name = storageKey.slice(idx + 1);
+    await fetch(`${base}/api/fs/remove`, {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir, names: [name] }),
+    });
+  } catch {}
+}
+
+export async function test({ channel }) {
+  const cfg = channel.config;
+  const base = getBase(cfg);
+  if (!base) return { ok: false, message: '请填写 OpenList / AList 服务地址' };
+  const token = await getToken(cfg);
+  const mount = '/' + String(cfg.mountPath || '').replace(/^\/+|\/+$/g, '');
+  const res = await fetch(`${base}/api/fs/list`, {
+    method: 'POST',
+    headers: { Authorization: token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: mount, page: 1, per_page: 1, password: cfg.dirPassword || '' }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.code !== 200) {
+    return { ok: false, message: `OpenList 连接失败: ${data.message || res.status}` };
+  }
+  return { ok: true, message: `OpenList 路径 ${mount} 连接正常` };
+}

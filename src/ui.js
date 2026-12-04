@@ -53,6 +53,8 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .badge-s3{background:#fef3c7;color:#b45309}
   .badge-webdav{background:#dcfce7;color:#15803d}
   .badge-hf{background:#fef9c3;color:#a16207}
+  .badge-drive{background:#ede9fe;color:#6d28d9}
+  .badge-gh{background:#e2e8f0;color:#0f172a}
   .badge-on{background:#dcfce7;color:#15803d;margin-left:6px}
   .file-row[draggable="true"]{cursor:grab}
   .drop-target.drag-over,.drop-target.drag-over td{background:#e0e7ff !important;outline:2px dashed var(--primary)}
@@ -163,9 +165,11 @@ async function api(url, opts = {}) {
 
 function badgeClass(type) {
   if (type === 'telegram') return 'badge badge-tg';
-  if (type === 's3') return 'badge badge-s3';
+  if (['s3', 'oss', 'cos', 'obs', 'b2', 'minio'].includes(type)) return 'badge badge-s3';
   if (type === 'webdav') return 'badge badge-webdav';
   if (type === 'huggingface') return 'badge badge-hf';
+  if (type === 'github') return 'badge badge-gh';
+  if (['onedrive', 'gdrive', 'aliyundrive', 'openlist'].includes(type)) return 'badge badge-drive';
   return 'badge';
 }
 function isEditableFile(name) {
@@ -1549,15 +1553,66 @@ function openChannelModal(existing) {
   const isEdit = Boolean(existing);
   const cfg = existing?.config || {};
   const secretHint = isEdit ? '留空则保持原密钥不变' : '';
+  const S3_PRESETS = {
+    oss: { ep: 'https://oss-cn-hangzhou.aliyuncs.com', reg: 'oss-cn-hangzhou', pathStyle: false, quota: '0' },
+    cos: { ep: 'https://cos.ap-guangzhou.myqcloud.com', reg: 'ap-guangzhou', pathStyle: false, quota: '50' },
+    obs: { ep: 'https://obs.cn-north-4.myhuaweicloud.com', reg: 'cn-north-4', pathStyle: false, quota: '0' },
+    b2: { ep: 'https://s3.us-west-004.backblazeb2.com', reg: 'us-west-004', pathStyle: true, quota: '10' },
+    minio: { ep: 'https://minio.example.com', reg: 'us-east-1', pathStyle: true, quota: '0' },
+    s3: { ep: 'https://s3.amazonaws.com', reg: 'auto', pathStyle: true, quota: '0' },
+  };
   const buildFields = (type) => {
     if (type === 'r2') {
       return \`<label>对象键前缀（可选）</label><input id="cfPrefix" value="\${esc(cfg.prefix ?? (isEdit ? '' : 'uploads'))}">\`;
     }
+    if (S3_PRESETS[type]) {
+      const p = S3_PRESETS[type];
+      const usePathStyle = typeof cfg.pathStyle === 'boolean' ? cfg.pathStyle : p.pathStyle;
+      return \`<label>Endpoint</label><input id="cfEndpoint" value="\${esc(cfg.endpoint || '')}" placeholder="\${p.ep}">
+        <label>Bucket 名称</label><input id="cfBucket" value="\${esc(cfg.bucket || '')}" placeholder="my-bucket">
+        <label>Region</label><input id="cfRegion" value="\${esc(cfg.region || p.reg)}" placeholder="\${p.reg}">
+        <label>Access Key ID</label><input id="cfAk" value="\${esc(cfg.accessKeyId || '')}">
+        <label>Secret Access Key</label><input id="cfSk" type="password" placeholder="\${secretHint}">
+        <label>对象前缀（可选）</label><input id="cfPrefix" value="\${esc(cfg.prefix ?? (isEdit ? '' : 'uploads'))}">
+        <label style="display:flex;align-items:center;gap:8px;margin-top:8px"><input id="cfPathStyle" type="checkbox" style="width:auto" \${usePathStyle?'checked':''}> 使用 Path-Style 路径风格（OSS/COS/OBS 通常不勾选，MinIO/自建 S3 建议勾选）</label>\`;
+    }
+    if (type === 'onedrive') {
+      return \`<label>区域</label><select id="cfOdRegion"><option value="global" \${cfg.region!=='cn'?'selected':''}>国际版 (Global)</option><option value="cn" \${cfg.region==='cn'?'selected':''}>世纪互联 (China 21Vianet)</option></select>
+        <label>Client ID</label><input id="cfClientId" value="\${esc(cfg.clientId || '')}">
+        <label>Client Secret</label><input id="cfClientSecret" type="password" placeholder="\${secretHint}">
+        <label>Refresh Token</label><input id="cfRefreshToken" type="password" placeholder="\${secretHint}">
+        <label>根目录路径（可选）</label><input id="cfRootPath" value="\${esc(cfg.rootPath ?? 'CloudflareFile')}" placeholder="CloudflareFile">\`;
+    }
+    if (type === 'gdrive') {
+      return \`<label>Client ID</label><input id="cfClientId" value="\${esc(cfg.clientId || '')}">
+        <label>Client Secret</label><input id="cfClientSecret" type="password" placeholder="\${secretHint}">
+        <label>Refresh Token</label><input id="cfRefreshToken" type="password" placeholder="\${secretHint}">
+        <label>父文件夹 ID（可选，留空存根目录）</label><input id="cfFolderId" value="\${esc(cfg.folderId || '')}" placeholder="Google Drive Folder ID">\`;
+    }
+    if (type === 'aliyundrive') {
+      return \`<label>Refresh Token（可用 OpenList 授权工具获取）</label><input id="cfRefreshToken" type="password" placeholder="\${secretHint || '从 api.oplist.org 获取'}">
+        <label>网盘类型</label><select id="cfAliDrive"><option value="resource" \${cfg.driveType!=='backup'?'selected':''}>资源库 (resource，推荐)</option><option value="backup" \${cfg.driveType==='backup'?'selected':''}>备份盘 (backup)</option></select>
+        <label>根目录 File ID（默认 root）</label><input id="cfAliRoot" value="\${esc(cfg.rootFolderId || 'root')}">
+        <label>OAuth 令牌接口（默认 OpenList 公共接口）</label><input id="cfOauthUrl" value="\${esc(cfg.oauthTokenUrl || 'https://api.oplist.org/alist/ali_open/token')}">
+        <label>自定义 Client ID / Secret（使用自建应用时可选填）</label>
+        <div class="row"><input id="cfClientId" value="\${esc(cfg.clientId || '')}" placeholder="Client ID (可选)" style="flex:1"><input id="cfClientSecret" type="password" placeholder="\${secretHint || 'Client Secret (可选)'}" style="flex:1"></div>\`;
+    }
+    if (type === 'openlist') {
+      return \`<div class="muted" style="margin-bottom:6px">连接你部署的 OpenList / OpenList-Worker / AList，一键接入百度网盘、夸克、115、123、天翼、PikPak 等 40+ 网盘。</div>
+        <label>OpenList / AList 服务地址</label><input id="cfOlUrl" value="\${esc(cfg.url || '')}" placeholder="https://your-openlist.workers.dev">
+        <label>挂载路径（对应 OpenList 中的网盘目录）</label><input id="cfOlMount" value="\${esc(cfg.mountPath || '/')}" placeholder="/夸克 或 /百度网盘">
+        <label>永久令牌 Token（优先使用，或填下方账密）</label><input id="cfOlToken" type="password" placeholder="\${secretHint || 'OpenList 后台设置中的令牌'}">
+        <div class="row"><div style="flex:1"><label>用户名（无 Token 时填）</label><input id="cfUser" value="\${esc(cfg.username || '')}"></div><div style="flex:1"><label>密码</label><input id="cfPass" type="password" placeholder="\${secretHint}"></div></div>
+        <label>目录访问密码（可选）</label><input id="cfDirPass" type="password" placeholder="\${secretHint}">\`;
+    }
+    if (type === 'github') {
+      return \`<label>GitHub Token（Contents 读写权限）</label><input id="cfGhToken" type="password" placeholder="\${secretHint || 'github_pat_...'}">
+        <label>仓库名（owner/repo）</label><input id="cfGhRepo" value="\${esc(cfg.repo || '')}" placeholder="username/my-storage">
+        <label>分支</label><input id="cfGhBranch" value="\${esc(cfg.branch || 'main')}">
+        <label>目录前缀（可选）</label><input id="cfPrefix" value="\${esc(cfg.prefix ?? (isEdit ? '' : 'uploads'))}">\`;
+    }
     if (type === 'telegram') {
       return \`<label>Bot Token</label><input id="cfBotToken" type="password" placeholder="\${secretHint || '123456:ABC...'}"><label>Chat ID / 频道 ID</label><input id="cfChatId" value="\${esc(cfg.chatId || '')}" placeholder="-1001234567890"><label>自定义 API 反代（可选）</label><input id="cfApiBase" value="\${esc(cfg.apiBase || '')}" placeholder="https://api.telegram.org">\`;
-    }
-    if (type === 's3') {
-      return \`<label>Endpoint</label><input id="cfEndpoint" value="\${esc(cfg.endpoint || '')}" placeholder="https://s3.amazonaws.com"><label>Bucket</label><input id="cfBucket" value="\${esc(cfg.bucket || '')}"><label>Region</label><input id="cfRegion" value="\${esc(cfg.region || 'auto')}"><label>Access Key ID</label><input id="cfAk" value="\${esc(cfg.accessKeyId || '')}"><label>Secret Access Key</label><input id="cfSk" type="password" placeholder="\${secretHint}"><label>对象前缀（可选）</label><input id="cfPrefix" value="\${esc(cfg.prefix ?? (isEdit ? '' : 'uploads'))}">\`;
     }
     if (type === 'webdav') {
       return \`<label>WebDAV URL</label><input id="cfUrl" value="\${esc(cfg.url || '')}" placeholder="https://dav.example.com/dav"><label>用户名</label><input id="cfUser" value="\${esc(cfg.username || '')}"><label>密码</label><input id="cfPass" type="password" placeholder="\${secretHint}"><label>基础目录（可选）</label><input id="cfBasePath" value="\${esc(cfg.basePath ?? (isEdit ? '' : 'uploads'))}">\`;
@@ -1568,14 +1623,30 @@ function openChannelModal(existing) {
   const initQuota = isEdit ? String(existing.quota_gb || 0) : '10';
   openModal(\`
     <h3 style="margin:0 0 10px">\${isEdit ? '编辑存储渠道' : '新增存储渠道'}</h3>
-    <label>渠道名称</label><input id="chName" value="\${esc(existing?.name || '')}" placeholder="例如：Telegram 图床 / Hugging Face">
+    <label>渠道名称</label><input id="chName" value="\${esc(existing?.name || '')}" placeholder="例如：阿里云 OSS / OneDrive / 夸克(OpenList)">
     <label>渠道类型</label>
     <select id="chType" \${isEdit ? 'disabled style="background:#f8fafc;color:var(--muted)"' : ''}>
-      <option value="r2" \${initType==='r2'?'selected':''}>Cloudflare R2</option>
-      <option value="telegram" \${initType==='telegram'?'selected':''}>Telegram Bot</option>
-      <option value="s3" \${initType==='s3'?'selected':''}>S3 兼容存储</option>
-      <option value="webdav" \${initType==='webdav'?'selected':''}>WebDAV</option>
-      <option value="huggingface" \${initType==='huggingface'?'selected':''}>Hugging Face</option>
+      <optgroup label="对象存储（OSSshelf 全系）">
+        <option value="r2" \${initType==='r2'?'selected':''}>Cloudflare R2</option>
+        <option value="oss" \${initType==='oss'?'selected':''}>阿里云 OSS</option>
+        <option value="cos" \${initType==='cos'?'selected':''}>腾讯云 COS</option>
+        <option value="obs" \${initType==='obs'?'selected':''}>华为云 OBS</option>
+        <option value="b2" \${initType==='b2'?'selected':''}>Backblaze B2</option>
+        <option value="minio" \${initType==='minio'?'selected':''}>MinIO 自建存储</option>
+        <option value="s3" \${initType==='s3'?'selected':''}>Amazon S3 / 自定义 S3</option>
+      </optgroup>
+      <optgroup label="主流网盘（OpenList 生态）">
+        <option value="onedrive" \${initType==='onedrive'?'selected':''}>Microsoft OneDrive</option>
+        <option value="gdrive" \${initType==='gdrive'?'selected':''}>Google Drive</option>
+        <option value="aliyundrive" \${initType==='aliyundrive'?'selected':''}>阿里云盘 Open</option>
+        <option value="openlist" \${initType==='openlist'?'selected':''}>OpenList / AList（百度/夸克/115/123/天翼等）</option>
+      </optgroup>
+      <optgroup label="社区与协议存储">
+        <option value="huggingface" \${initType==='huggingface'?'selected':''}>Hugging Face（私有库自动建库）</option>
+        <option value="github" \${initType==='github'?'selected':''}>GitHub 仓库存储</option>
+        <option value="telegram" \${initType==='telegram'?'selected':''}>Telegram Bot</option>
+        <option value="webdav" \${initType==='webdav'?'selected':''}>WebDAV（坚果云/Nextcloud 等）</option>
+      </optgroup>
     </select>
     <div id="chFields">\${buildFields(initType)}</div>
     <label>容量上限（GB，留空或填 0 表示不限）</label><input id="chQuota" type="number" min="0" step="0.1" value="\${esc(initQuota)}" placeholder="例如 R2 免费版 10，HF 100，0 为不限">
@@ -1585,7 +1656,7 @@ function openChannelModal(existing) {
       <button class="btn" id="chSave">保存</button>
     </div>
   \`);
-  const defaultQuotas = { r2: '10', telegram: '0', s3: '0', webdav: '0', huggingface: '100' };
+  const defaultQuotas = { r2: '10', oss: '0', cos: '50', obs: '0', b2: '10', minio: '0', s3: '0', onedrive: '1024', gdrive: '15', aliyundrive: '0', openlist: '0', huggingface: '100', github: '1', telegram: '0', webdav: '0' };
   if (!isEdit) {
     $('#chType').onchange = (e) => {
       $('#chFields').innerHTML = buildFields(e.target.value);
@@ -1596,10 +1667,15 @@ function openChannelModal(existing) {
     const type = $('#chType').value;
     let config = {};
     if (type === 'r2') config = { prefix: $('#cfPrefix').value.trim() };
-    if (type === 'telegram') config = { botToken: $('#cfBotToken').value.trim(), chatId: $('#cfChatId').value.trim(), apiBase: $('#cfApiBase').value.trim() };
-    if (type === 's3') config = { endpoint: $('#cfEndpoint').value.trim(), bucket: $('#cfBucket').value.trim(), region: $('#cfRegion').value.trim() || 'auto', accessKeyId: $('#cfAk').value.trim(), secretAccessKey: $('#cfSk').value.trim(), prefix: $('#cfPrefix').value.trim() };
-    if (type === 'webdav') config = { url: $('#cfUrl').value.trim(), username: $('#cfUser').value.trim(), password: $('#cfPass').value, basePath: $('#cfBasePath').value.trim() };
-    if (type === 'huggingface') config = { token: $('#cfHfToken').value.trim(), repo: $('#cfHfRepo').value.trim(), repoType: $('#cfHfType').value, isPrivate: $('#cfHfPrivate').checked, branch: $('#cfHfBranch').value.trim() || 'main', prefix: $('#cfPrefix').value.trim(), apiBase: $('#cfApiBase').value.trim() };
+    else if (S3_PRESETS[type]) config = { endpoint: $('#cfEndpoint').value.trim(), bucket: $('#cfBucket').value.trim(), region: $('#cfRegion').value.trim() || S3_PRESETS[type].reg, accessKeyId: $('#cfAk').value.trim(), secretAccessKey: $('#cfSk').value.trim(), prefix: $('#cfPrefix').value.trim(), pathStyle: $('#cfPathStyle').checked };
+    else if (type === 'onedrive') config = { region: $('#cfOdRegion').value, clientId: $('#cfClientId').value.trim(), clientSecret: $('#cfClientSecret').value.trim(), refreshToken: $('#cfRefreshToken').value.trim(), rootPath: $('#cfRootPath').value.trim() };
+    else if (type === 'gdrive') config = { clientId: $('#cfClientId').value.trim(), clientSecret: $('#cfClientSecret').value.trim(), refreshToken: $('#cfRefreshToken').value.trim(), folderId: $('#cfFolderId').value.trim() };
+    else if (type === 'aliyundrive') config = { refreshToken: $('#cfRefreshToken').value.trim(), driveType: $('#cfAliDrive').value, rootFolderId: $('#cfAliRoot').value.trim() || 'root', oauthTokenUrl: $('#cfOauthUrl').value.trim(), clientId: $('#cfClientId').value.trim(), clientSecret: $('#cfClientSecret').value.trim() };
+    else if (type === 'openlist') config = { url: $('#cfOlUrl').value.trim(), mountPath: $('#cfOlMount').value.trim() || '/', token: $('#cfOlToken').value.trim(), username: $('#cfUser').value.trim(), password: $('#cfPass').value, dirPassword: $('#cfDirPass').value };
+    else if (type === 'github') config = { token: $('#cfGhToken').value.trim(), repo: $('#cfGhRepo').value.trim(), branch: $('#cfGhBranch').value.trim() || 'main', prefix: $('#cfPrefix').value.trim() };
+    else if (type === 'telegram') config = { botToken: $('#cfBotToken').value.trim(), chatId: $('#cfChatId').value.trim(), apiBase: $('#cfApiBase').value.trim() };
+    else if (type === 'webdav') config = { url: $('#cfUrl').value.trim(), username: $('#cfUser').value.trim(), password: $('#cfPass').value, basePath: $('#cfBasePath').value.trim() };
+    else if (type === 'huggingface') config = { token: $('#cfHfToken').value.trim(), repo: $('#cfHfRepo').value.trim(), repoType: $('#cfHfType').value, isPrivate: $('#cfHfPrivate').checked, branch: $('#cfHfBranch').value.trim() || 'main', prefix: $('#cfPrefix').value.trim(), apiBase: $('#cfApiBase').value.trim() };
     config.quotaGb = Math.max(0, Number($('#chQuota').value) || 0);
     try {
       const payload = { name: $('#chName').value.trim(), config, is_default: $('#chDef').checked };

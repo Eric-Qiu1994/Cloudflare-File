@@ -1105,4 +1105,124 @@ describe('Cloudflare-File Worker', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('supports OSSshelf (OSS virtual-hosted, GitHub) and OpenList ecosystem (OneDrive, GDrive, AliyunDrive, OpenList) channels', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    const add = async (name, type, config) => {
+      const r = await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name, type, config }),
+        }),
+        env
+      );
+      const d = await r.json();
+      assert.equal(r.status, 201, JSON.stringify(d));
+      return d.id;
+    };
+
+    const ossId = await add('Aliyun OSS', 'oss', { endpoint: 'https://oss-cn-hangzhou.aliyuncs.com', bucket: 'myoss', region: 'oss-cn-hangzhou', accessKeyId: 'AK', secretAccessKey: 'SK' });
+    const ghId = await add('GitHub Repo', 'github', { token: 'ghp_test', repo: 'alice/store' });
+    const odId = await add('OneDrive', 'onedrive', { clientId: 'cid', clientSecret: 'csec', refreshToken: 'rt' });
+    const gdId = await add('Google Drive', 'gdrive', { clientId: 'cid', clientSecret: 'csec', refreshToken: 'rt' });
+    const aliId = await add('AliyunDrive', 'aliyundrive', { refreshToken: 'rt' });
+    const olId = await add('OpenList Quark', 'openlist', { url: 'https://ol.mock.local', mountPath: '/quark', token: 'oltok' });
+
+    const store = new Map();
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (input, init = {}) => {
+      const u = typeof input === 'string' ? input : input.url;
+      const m = (init.method || 'GET').toUpperCase();
+
+      // Aliyun OSS (must use virtual-hosted style myoss.oss-cn-hangzhou.aliyuncs.com)
+      if (u.startsWith('https://myoss.oss-cn-hangzhou.aliyuncs.com/')) {
+        if (m === 'PUT') { store.set(u, new Uint8Array(init.body)); return new Response('', { status: 200 }); }
+        if (m === 'GET') return new Response(store.get(u), { status: 200 });
+        if (m === 'DELETE') { store.delete(u); return new Response('', { status: 204 }); }
+      }
+      // GitHub
+      if (u.startsWith('https://api.github.com/repos/alice/store/contents/')) {
+        if (m === 'PUT') {
+          const b = JSON.parse(init.body);
+          store.set('gh', Buffer.from(b.content, 'base64'));
+          return new Response(JSON.stringify({ content: { sha: 'sha1' } }), { status: 201 });
+        }
+        if (m === 'GET') return new Response(store.get('gh'), { status: 200 });
+        if (m === 'DELETE') return new Response('{}', { status: 200 });
+      }
+      // OneDrive
+      if (u.includes('login.microsoftonline.com')) return new Response(JSON.stringify({ access_token: 'od_tok' }));
+      if (u.startsWith('https://graph.microsoft.com/v1.0/')) {
+        if (m === 'PUT') { store.set('od', new Uint8Array(init.body)); return new Response(JSON.stringify({ id: 'od_item_1' })); }
+        if (m === 'GET') return new Response(store.get('od'), { status: 200 });
+        if (m === 'DELETE') return new Response('', { status: 204 });
+      }
+      // Google Drive
+      if (u === 'https://oauth2.googleapis.com/token') return new Response(JSON.stringify({ access_token: 'gd_tok' }));
+      if (u.startsWith('https://www.googleapis.com/upload/drive/v3/files')) {
+        store.set('gd', 'gd-payload');
+        return new Response(JSON.stringify({ id: 'gd_file_1', name: 'x.txt' }));
+      }
+      if (u.startsWith('https://www.googleapis.com/drive/v3/files/gd_file_1')) {
+        if (m === 'GET') return new Response(store.get('gd'), { status: 200 });
+        if (m === 'DELETE') return new Response('', { status: 204 });
+      }
+      // AliyunDrive Open
+      if (u.includes('ali_open/token')) return new Response(JSON.stringify({ access_token: 'ali_tok' }));
+      if (u.endsWith('/getDriveInfo')) return new Response(JSON.stringify({ resource_drive_id: 'drv1' }));
+      if (u.endsWith('/openFile/create')) return new Response(JSON.stringify({ file_id: 'af1', upload_id: 'up1', part_info_list: [{ upload_url: 'https://ali-up.mock/1' }] }));
+      if (u === 'https://ali-up.mock/1') { store.set('ali', new Uint8Array(init.body)); return new Response('', { status: 200 }); }
+      if (u.endsWith('/openFile/complete')) return new Response('{}', { status: 200 });
+      if (u.endsWith('/openFile/getDownloadUrl')) return new Response(JSON.stringify({ url: 'https://ali-dl.mock/1' }));
+      if (u === 'https://ali-dl.mock/1') return new Response(store.get('ali'), { status: 200 });
+      if (u.endsWith('/recyclebin/trash')) return new Response('{}', { status: 200 });
+      // OpenList Gateway
+      if (u === 'https://ol.mock.local/api/fs/put') { store.set('ol', new Uint8Array(init.body)); return new Response(JSON.stringify({ code: 200 })); }
+      if (u === 'https://ol.mock.local/api/fs/get') return new Response(JSON.stringify({ code: 200, data: { raw_url: 'https://ol-dl.mock/1', size: 10 } }));
+      if (u === 'https://ol-dl.mock/1') return new Response(store.get('ol'), { status: 200 });
+      if (u === 'https://ol.mock.local/api/fs/remove') return new Response(JSON.stringify({ code: 200 }));
+
+      throw new Error(`Unexpected fetch: ${m} ${u}`);
+    };
+
+    try {
+      for (const [cid, type, payload] of [
+        [ossId, 'oss', 'oss-payload'],
+        [ghId, 'github', 'gh-payload'],
+        [odId, 'onedrive', 'od-payload'],
+        [gdId, 'gdrive', 'gd-payload'],
+        [aliId, 'aliyundrive', 'ali-payload'],
+        [olId, 'openlist', 'ol-payload'],
+      ]) {
+        const fd = new FormData();
+        fd.append('file', new File([payload], `${type}.txt`, { type: 'text/plain' }));
+        fd.append('channel_id', String(cid));
+        const upRes = await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd }), env);
+        const up = await upRes.json();
+        assert.equal(upRes.status, 200, `${type}: ${JSON.stringify(up)}`);
+        assert.equal(up.file.channel_type, type);
+
+        const dlRes = await worker.fetch(new Request(`https://drive.test/api/files/${up.file.id}/download`, { headers: auth }), env);
+        assert.equal(dlRes.status, 200, type);
+        assert.equal(await dlRes.text(), payload);
+
+        const delRes = await worker.fetch(new Request(`https://drive.test/api/files/${up.file.id}`, { method: 'DELETE', headers: auth }), env);
+        assert.equal(delRes.status, 200, type);
+      }
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
