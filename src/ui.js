@@ -85,6 +85,8 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .tool-menu{position:relative;display:inline-block}
   .tool-dd{position:absolute;left:0;top:calc(100% + 6px);min-width:168px;background:#fff;color:var(--text);border-radius:10px;box-shadow:0 10px 28px rgba(15,23,42,.16);border:1px solid var(--border);padding:6px;display:none;z-index:55}
   .tool-dd.open{display:block}
+  .ctx-menu{position:fixed;min-width:168px;background:#fff;color:var(--text);border-radius:10px;box-shadow:0 12px 32px rgba(15,23,42,.2);border:1px solid var(--border);padding:6px;display:none;z-index:75}
+  .ctx-menu.open{display:block}
   .crumbs{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:13px;margin-bottom:12px}
   .crumbs a{color:var(--primary);text-decoration:none;cursor:pointer;font-weight:600}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
@@ -106,6 +108,7 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
 <body>
 <div id="app"></div>
 <div id="modalBg" class="modal-bg"><div id="modalBox" class="modal"></div></div>
+<div id="ctxMenu" class="ctx-menu"></div>
 <div id="toast" class="toast"></div>
 
 <script>
@@ -186,30 +189,57 @@ async function renderPublicShare(code) {
   $('#app').innerHTML = '<header class="grad"><div class="brand">☁️ ' + esc(S.siteTitle) + '</div></header><div class="wrap"><div class="card">加载分享信息中...</div></div>';
   try {
     const data = await api('/api/share/' + encodeURIComponent(code));
-    const sh = data.share;
+    let sh = data.share;
     let shareToken = '';
     const draw = () => {
       const unlocked = !sh.requires_password || Boolean(shareToken);
-      const dlUrl = '/api/share/' + encodeURIComponent(code) + '/download' + (shareToken ? '?st=' + encodeURIComponent(shareToken) : '');
-      const previewUrl = dlUrl + (dlUrl.includes('?') ? '&inline=1' : '?inline=1');
+      const isFolder = sh.type === 'folder';
+      const baseDl = '/api/share/' + encodeURIComponent(code) + '/download';
+      const qsTok = shareToken ? 'st=' + encodeURIComponent(shareToken) : '';
+      let contentHtml = '';
+      if (!unlocked) {
+        contentHtml = \`
+          <label>此分享受密码保护，请输入提取码</label>
+          <div class="row">
+            <input id="sharePwd" type="password" placeholder="输入提取密码" style="flex:1">
+            <button class="btn" id="verifyBtn">验证提取</button>
+          </div>\`;
+      } else if (isFolder) {
+        const fileRows = (sh.files || []).map((f) => {
+          const fDl = baseDl + '?file_id=' + f.id + (qsTok ? '&' + qsTok : '');
+          const fPre = fDl + '&inline=1';
+          return \`<tr>
+            <td><strong>\${esc(f.original_name)}</strong></td>
+            <td class="hide-sm">\${fmtSize(f.size)}</td>
+            <td>
+              <div class="row" style="gap:6px">
+                <button class="btn btn-sm btn-ghost" onclick="previewRemote('\${esc(f.original_name)}','\${esc(f.mime_type)}','\${fPre}')">预览</button>
+                <a class="btn btn-sm" href="\${fDl}" style="text-decoration:none">下载</a>
+              </div>
+            </td>
+          </tr>\`;
+        }).join('') || '<tr><td colspan="3" class="muted" style="text-align:center;padding:18px">该文件夹暂无可下载文件</td></tr>';
+        contentHtml = \`<table><thead><tr><th>文件名</th><th class="hide-sm">大小</th><th>操作</th></tr></thead><tbody>\${fileRows}</tbody></table>\`;
+      } else {
+        const dlUrl = baseDl + (qsTok ? '?' + qsTok : '');
+        const previewUrl = dlUrl + (dlUrl.includes('?') ? '&inline=1' : '?inline=1');
+        contentHtml = \`
+          <div class="row">
+            <a class="btn" href="\${dlUrl}" style="text-decoration:none">⬇️ 下载文件</a>
+            <button class="btn btn-ghost" onclick="previewRemote('\${esc(sh.file.original_name)}','\${esc(sh.file.mime_type)}','\${previewUrl}')">👁️ 在线预览</button>
+          </div>\`;
+      }
+      const title = isFolder ? ('📁 ' + esc(sh.folder.name)) : ('📄 ' + esc(sh.file.original_name));
+      const metaLine = isFolder
+        ? \`共 \${(sh.files || []).length} 个文件 · 浏览：\${sh.views} · 下载：\${sh.downloads} · 过期：\${sh.expires_at ? esc(sh.expires_at) : '永久有效'}\`
+        : \`大小：\${fmtSize(sh.file.size)} · 浏览：\${sh.views} · 下载：\${sh.downloads} · 过期：\${sh.expires_at ? esc(sh.expires_at) : '永久有效'}\`;
       $('#app').innerHTML = \`
         <header class="grad"><div class="brand" onclick="location.href='/'">☁️ \${esc(S.siteTitle)}</div><a class="nav-btn" href="/" style="text-decoration:none">进入云盘</a></header>
-        <div class="wrap" style="max-width:620px">
+        <div class="wrap" style="max-width:\${isFolder ? '760px' : '620px'}">
           <div class="card">
-            <h2 style="margin:0 0 8px">📄 \${esc(sh.file.original_name)}</h2>
-            <div class="muted" style="margin-bottom:16px">大小：\${fmtSize(sh.file.size)} · 浏览：\${sh.views} · 下载：\${sh.downloads} · 过期：\${sh.expires_at ? esc(sh.expires_at) : '永久有效'}</div>
-            \${unlocked ? \`
-              <div class="row">
-                <a class="btn" href="\${dlUrl}" style="text-decoration:none">⬇️ 下载文件</a>
-                <button class="btn btn-ghost" onclick="previewRemote('\${esc(sh.file.original_name)}','\${esc(sh.file.mime_type)}','\${previewUrl}')">👁️ 在线预览</button>
-              </div>
-            \` : \`
-              <label>此分享受密码保护，请输入提取码</label>
-              <div class="row">
-                <input id="sharePwd" type="password" placeholder="输入提取密码" style="flex:1">
-                <button class="btn" id="verifyBtn">验证提取</button>
-              </div>
-            \`}
+            <h2 style="margin:0 0 8px">\${title}</h2>
+            <div class="muted" style="margin-bottom:16px">\${metaLine}</div>
+            \${contentHtml}
           </div>
         </div>\`;
       if (!unlocked) {
@@ -220,6 +250,10 @@ async function renderPublicShare(code) {
               body: JSON.stringify({ password: $('#sharePwd').value })
             });
             shareToken = r.share_token;
+            if (isFolder) {
+              const refreshed = await api('/api/share/' + encodeURIComponent(code) + '?st=' + encodeURIComponent(shareToken));
+              sh = refreshed.share;
+            }
             toast('验证成功');
             draw();
           } catch (e) { toast(e.message); }
@@ -360,37 +394,23 @@ function renderDrive() {
   ).join('');
 
   const rows = [
-    ...S.folders.map((f) => \`<tr class="drop-target" ondragover="dragOverTarget(event)" ondragleave="dragLeaveTarget(event)" ondrop="dropToFolder(event, \${f.id})">
+    ...S.folders.map((f) => \`<tr class="drop-target" oncontextmenu="openCtxMenu(event, 'folder', \${f.id})" ondragover="dragOverTarget(event)" ondragleave="dragLeaveTarget(event)" ondrop="dropToFolder(event, \${f.id})">
       <td><a style="cursor:pointer;font-weight:600;color:var(--primary)" onclick="goFolder(\${f.id})">📁 \${esc(f.name)}</a></td>
       <td class="hide-sm">-</td>
       <td class="hide-sm">-</td>
       <td class="hide-sm muted">\${esc(f.created_at)}</td>
-      <td>
-        <div class="row" style="gap:5px">
-          <button class="btn btn-sm btn-ghost" onclick="openCopyModal('folder', \${f.id}, '\${esc(f.name)}', \${f.parent_id || 'null'}, null)">复制</button>
-          <button class="btn btn-sm btn-danger" onclick="delFolder(\${f.id})">删除</button>
-        </div>
-      </td>
+      <td class="muted">-</td>
     </tr>\`),
-    ...S.files.map((f) => \`<tr class="file-row" draggable="true" ondragstart="dragFileStart(event, \${f.id})">
-      <td><span class="muted" style="margin-right:6px" title="拖动可移动到其他文件夹">⋮⋮</span><strong>\${esc(f.original_name)}</strong>\${f.direct_enabled ? '<span class="badge badge-on">直链已开</span>' : ''}</td>
+    ...S.files.map((f) => \`<tr class="file-row" draggable="true" oncontextmenu="openCtxMenu(event, 'file', \${f.id})" ondragstart="dragFileStart(event, \${f.id})">
+      <td><span class="muted" style="margin-right:6px" title="拖动可移动到其他文件夹">⋮⋮</span><strong>\${esc(f.original_name)}</strong></td>
       <td class="hide-sm"><span class="\${badgeClass(f.channel_type)}" title="\${esc(f.channel_type)}" style="text-transform:none">\${esc(f.channel_name || f.channel_type)}</span></td>
       <td class="hide-sm">\${fmtSize(f.size)}</td>
       <td class="hide-sm muted">\${esc(f.created_at)}</td>
       <td>
-        <div class="row" style="gap:5px">
-          <button class="btn btn-sm btn-ghost" onclick="previewRemote('\${esc(f.original_name)}','\${esc(f.mime_type)}','/api/files/\${f.id}/download?inline=1')">预览</button>
-          \${isEditableFile(f.original_name) ? \`<button class="btn btn-sm btn-ghost" onclick="openEditFileModal(\${f.id}, '\${esc(f.original_name)}')">编辑</button>\` : ''}
-          <a class="btn btn-sm btn-ghost" href="/api/files/\${f.id}/download" style="text-decoration:none">下载</a>
-          <button class="btn btn-sm btn-ghost" onclick="openCopyModal('file', \${f.id}, '\${esc(f.original_name)}', \${f.folder_id || 'null'}, \${f.channel_id || 'null'}, \${f.size || 0}, '\${esc(f.mime_type || '')}')">复制</button>
-          <button class="btn btn-sm btn-ghost" onclick="openMoveModal(\${f.id}, '\${esc(f.original_name)}', \${f.folder_id || 'null'})">移动</button>
-          \${f.direct_enabled
-            ? \`<button class="btn btn-sm btn-ghost" onclick="copyText(location.origin + '/' + '\${esc(f.url)}')">复制直链</button><button class="btn btn-sm btn-ghost" onclick="toggleDirect(\${f.id}, false)">关闭直链</button>\`
-            : \`<button class="btn btn-sm btn-ghost" onclick="toggleDirect(\${f.id}, true)">开启直链</button>\`
-          }
-          <button class="btn btn-sm btn-ghost" onclick="openShareModal(\${f.id}, '\${esc(f.original_name)}')">分享</button>
-          <button class="btn btn-sm btn-danger" onclick="delFile(\${f.id})">删除</button>
-        </div>
+        \${f.direct_enabled
+          ? \`<button class="btn btn-sm" style="background:#dcfce7;color:#15803d;font-weight:600" onclick="copyText(location.origin + '/' + '\${esc(f.url)}')" title="点击复制直链">🔗 已开启 · 复制直链</button>\`
+          : \`<span class="muted">未开启</span>\`
+        }
       </td>
     </tr>\`)
   ].join('') || '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px">当前目录暂无文件</td></tr>';
@@ -428,9 +448,9 @@ function renderDrive() {
       <input id="folderInput" type="file" webkitdirectory directory multiple style="display:none">
     </div>
     <div class="card">
-      <div class="crumbs">\${crumbs}</div>
+      <div class="crumbs">\${crumbs}<span class="spacer"></span><span class="muted" style="font-size:12px">右键点击文件或文件夹打开操作菜单</span></div>
       <table>
-        <thead><tr><th>名称</th><th class="hide-sm">存储渠道</th><th class="hide-sm">大小</th><th class="hide-sm">上传时间</th><th>操作</th></tr></thead>
+        <thead><tr><th>名称</th><th class="hide-sm">存储渠道</th><th class="hide-sm">大小</th><th class="hide-sm">上传时间</th><th>是否开启直链</th></tr></thead>
         <tbody>\${rows}</tbody>
       </table>
     </div>
@@ -1702,6 +1722,164 @@ window.openMoveModal = async (fileId, name, currentFolderId) => {
   } catch (e) { toast(e.message); }
 };
 
+window.renameFilePrompt = async (fileId, currentName) => {
+  const next = prompt('请输入新的文件名：', currentName || '');
+  if (next === null) return;
+  const trimmed = next.trim();
+  if (!trimmed || trimmed === currentName) return;
+  try {
+    await api('/api/files/' + fileId, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ original_name: trimmed })
+    });
+    toast('文件名已更新');
+    loadDrive();
+  } catch (e) { toast(e.message); }
+};
+
+window.renameFolderPrompt = async (folderId, currentName) => {
+  const next = prompt('请输入新的文件夹名称：', currentName || '');
+  if (next === null) return;
+  const trimmed = next.trim();
+  if (!trimmed || trimmed === currentName) return;
+  try {
+    await api('/api/folders/' + folderId, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: trimmed })
+    });
+    toast('文件夹已重命名');
+    loadDrive();
+  } catch (e) { toast(e.message); }
+};
+
+window.openMoveFolderModal = async (folderId, name, currentParentId) => {
+  try {
+    const data = await api('/api/folders/all');
+    const all = data.folders || [];
+    const byId = new Map(all.map((f) => [f.id, f]));
+    const isDescendant = (candId) => {
+      let cur = candId, g = 0;
+      while (cur && g++ < 30) {
+        if (cur === folderId) return true;
+        cur = byId.get(cur)?.parent_id || null;
+      }
+      return false;
+    };
+    const fullPath = (f) => {
+      const parts = [f.name];
+      let p = f.parent_id, g = 0;
+      while (p && byId.has(p) && g++ < 20) {
+        const pf = byId.get(p);
+        parts.unshift(pf.name);
+        p = pf.parent_id;
+      }
+      return parts.join(' / ');
+    };
+    const opts = ['<option value="">/ 根目录</option>'].concat(
+      all
+        .filter((f) => !isDescendant(f.id))
+        .map((f) => \`<option value="\${f.id}" \${currentParentId===f.id?'selected':''}>📁 \${esc(fullPath(f))}</option>\`)
+    ).join('');
+    openModal(\`
+      <h3 style="margin:0 0 10px">移动文件夹：\${esc(name)}</h3>
+      <label>选择目标上级目录</label>
+      <select id="moveFolderTarget">\${opts}</select>
+      <div class="row" style="margin-top:16px;justify-content:flex-end">
+        <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+        <button class="btn" id="moveFolderSaveBtn">确认移动</button>
+      </div>
+    \`);
+    $('#moveFolderSaveBtn').onclick = async () => {
+      const v = $('#moveFolderTarget').value;
+      closeModal();
+      try {
+        await api('/api/folders/' + folderId, {
+          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ parent_id: v ? Number(v) : null })
+        });
+        toast('文件夹已移动');
+        loadDrive();
+      } catch (e) { toast(e.message); }
+    };
+  } catch (e) { toast(e.message); }
+};
+
+function closeCtxMenu() {
+  const m = $('#ctxMenu');
+  if (m) m.classList.remove('open');
+}
+document.addEventListener('click', closeCtxMenu);
+document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeCtxMenu(); });
+window.addEventListener('scroll', closeCtxMenu, true);
+window.addEventListener('resize', closeCtxMenu);
+
+window.openCtxMenu = (e, kind, id) => {
+  e.preventDefault();
+  e.stopPropagation();
+  const menu = $('#ctxMenu');
+  if (!menu) return;
+  let items = [];
+  if (kind === 'folder') {
+    const f = (S.folders || []).find((x) => x.id === id);
+    if (!f) return;
+    items = [
+      { label: '📂 打开', run: () => goFolder(f.id) },
+      { label: '📋 复制', run: () => openCopyModal('folder', f.id, f.name, f.parent_id || null, null) },
+      { label: '📦 移动', run: () => openMoveFolderModal(f.id, f.name, f.parent_id || null) },
+      { label: '🔗 分享', run: () => openShareModal(f.id, f.name, 'folder') },
+      { label: '✏️ 重命名', run: () => renameFolderPrompt(f.id, f.name) },
+      { sep: true },
+      { label: '🗑️ 删除', danger: true, run: () => delFolder(f.id) },
+    ];
+  } else {
+    const f = (S.files || []).find((x) => x.id === id);
+    if (!f) return;
+    items.push({ label: '👁️ 预览', run: () => previewRemote(f.original_name, f.mime_type, '/api/files/' + f.id + '/download?inline=1') });
+    if (isEditableFile(f.original_name)) {
+      items.push({ label: '✏️ 编辑', run: () => openEditFileModal(f.id, f.original_name) });
+    }
+    items.push({ label: '⬇️ 下载', run: () => { location.href = '/api/files/' + f.id + '/download'; } });
+    items.push({ sep: true });
+    if (f.direct_enabled) {
+      items.push({ label: '📋 复制直链', run: () => copyText(location.origin + '/' + f.url) });
+      items.push({ label: '🚫 关闭直链', run: () => toggleDirect(f.id, false) });
+    } else {
+      items.push({ label: '🌐 开启直链', run: () => toggleDirect(f.id, true) });
+    }
+    items.push({ label: '🔗 分享', run: () => openShareModal(f.id, f.original_name, 'file') });
+    items.push({ label: '📋 复制', run: () => openCopyModal('file', f.id, f.original_name, f.folder_id || null, f.channel_id || null, f.size || 0, f.mime_type || '') });
+    items.push({ label: '📦 移动', run: () => openMoveModal(f.id, f.original_name, f.folder_id || null) });
+    items.push({ label: '🏷️ 重命名', run: () => renameFilePrompt(f.id, f.original_name) });
+    items.push({ sep: true });
+    items.push({ label: '🗑️ 删除', danger: true, run: () => delFile(f.id) });
+  }
+  menu.innerHTML = '';
+  for (const it of items) {
+    if (it.sep) {
+      const d = document.createElement('div');
+      d.className = 'dd-sep';
+      menu.appendChild(d);
+    } else {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'dd-item' + (it.danger ? ' danger' : '');
+      btn.textContent = it.label;
+      btn.onclick = () => { closeCtxMenu(); it.run(); };
+      menu.appendChild(btn);
+    }
+  }
+  menu.style.left = e.clientX + 'px';
+  menu.style.top = e.clientY + 'px';
+  menu.classList.add('open');
+  const rect = menu.getBoundingClientRect();
+  let x = e.clientX;
+  let y = e.clientY;
+  if (x + rect.width > window.innerWidth - 8) x = Math.max(8, window.innerWidth - rect.width - 8);
+  if (y + rect.height > window.innerHeight - 8) y = Math.max(8, window.innerHeight - rect.height - 8);
+  menu.style.left = x + 'px';
+  menu.style.top = y + 'px';
+};
+
 function enqueueCopyTasks(items, targetChannel) {
   if (!items || !items.length) return;
   for (const it of items) {
@@ -1813,9 +1991,10 @@ window.openCopyModal = async (kind, id, name, currentParentId, currentChannelId,
   } catch (e) { toast(e.message); }
 };
 
-window.openShareModal = (fileId, name) => {
+window.openShareModal = (targetId, name, kind = 'file') => {
+  const isFolder = kind === 'folder';
   openModal(\`
-    <h3 style="margin:0 0 10px">分享文件：\${esc(name)}</h3>
+    <h3 style="margin:0 0 10px">分享\${isFolder ? '文件夹' : '文件'}：\${esc(name)}</h3>
     <label>提取密码（留空为公开分享）</label>
     <input id="shPwd" placeholder="可选">
     <label>有效期</label>
@@ -1834,9 +2013,12 @@ window.openShareModal = (fileId, name) => {
   \`);
   $('#shCreateBtn').onclick = async () => {
     try {
+      const body = isFolder
+        ? { folder_id: targetId, password: $('#shPwd').value, expires_in: $('#shExp').value }
+        : { file_id: targetId, password: $('#shPwd').value, expires_in: $('#shExp').value };
       const r = await api('/api/shares', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ file_id: fileId, password: $('#shPwd').value, expires_in: $('#shExp').value })
+        body: JSON.stringify(body)
       });
       const full = location.origin + r.share.share_url;
       $('#shRes').innerHTML = \`<div class="stat"><div class="k">分享链接已生成</div><div style="margin-top:6px;word-break:break-all"><a href="\${full}" target="_blank">\${full}</a></div><button class="btn btn-sm" style="margin-top:8px" onclick="copyText('\${full}')">复制链接</button></div>\`;
@@ -1850,7 +2032,7 @@ async function loadShares() {
   const data = await api('/api/shares');
   S.shares = data.shares || [];
   const rows = S.shares.map((s) => \`<tr>
-    <td><strong>\${esc(s.original_name)}</strong><div class="muted">\${fmtSize(s.size)}</div></td>
+    <td><strong>\${s.type === 'folder' ? '📁 ' : ''}\${esc(s.original_name)}</strong><div class="muted">\${s.type === 'folder' ? '文件夹' : fmtSize(s.size)}</div></td>
     <td><a href="/s/\${esc(s.code)}" target="_blank">/s/\${esc(s.code)}</a> \${s.has_password?'🔒':''}</td>
     <td>\${s.views} / \${s.downloads}</td>
     <td class="hide-sm muted">\${s.expires_at ? esc(s.expires_at) : '永久'}</td>
@@ -1860,7 +2042,7 @@ async function loadShares() {
     </td>
   </tr>\`).join('') || '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px">暂无分享记录</td></tr>';
   renderShell(\`<div class="card"><h2 style="margin:0 0 12px">分享链接管理</h2>
-    <table><thead><tr><th>文件</th><th>链接</th><th>浏览 / 下载</th><th class="hide-sm">过期时间</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table></div>\`);
+    <table><thead><tr><th>文件 / 文件夹</th><th>链接</th><th>浏览 / 下载</th><th class="hide-sm">过期时间</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table></div>\`);
 }
 window.delShare = async (id) => {
   if (!confirm('确认撤销此分享？')) return;
@@ -1976,7 +2158,7 @@ function renderProfile() {
         capHtml = \`<div><strong>\${fmtSize(used)}</strong> <span class="muted">/ \${quotaGb} GB (\${pct.toFixed(1)}%)</span></div><div class="bar"><span class="\${cls}" style="width:\${Math.max(pct > 0 ? 2 : 0, pct)}%"></span></div><div class="muted" style="font-size:11.5px">\${filesCnt} 个文件</div>\`;
       }
       return \`<tr>
-      <td><strong>\${esc(c.name)}</strong> \${c.is_default?'<span class="badge">默认</span>':''}</td>
+      <td><strong>\${esc(c.name)}</strong> \${c.is_default?'<span class="badge">默认</span>':''} \${c.config?.keepOriginalName?'<span class="badge" style="background:#e0f2fe;color:#0369a1">存原名</span>':''} \${c.config?.hideFiles?'<span class="badge" style="background:#fee2e2;color:#b91c1c">已隐藏</span>':''}</td>
       <td><span class="\${badgeClass(c.type)}">\${esc(c.type)}</span></td>
       <td>\${capHtml}</td>
       <td>\${c.enabled ? '✅ 启用' : '⛔ 禁用'}</td>
@@ -2329,7 +2511,9 @@ function openChannelModal(existing) {
     </select>
     <div id="chFields">\${buildFields(initType)}</div>
     <label>容量上限（GB，留空或填 0 表示不限）</label><input id="chQuota" type="number" min="0" step="0.1" value="\${esc(initQuota)}" placeholder="例如 R2 免费版 10，HF 100，0 为不限">
-    <label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input id="chDef" type="checkbox" style="width:auto" \${existing?.is_default?'checked':''}> 设为默认上传渠道</label>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input id="chKeepOrigName" type="checkbox" style="width:auto" \${cfg.keepOriginalName?'checked':''}> 存储文件原名（远端存储直接使用原文件名，而非时间戳随机名）</label>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:8px"><input id="chHideFiles" type="checkbox" style="width:auto" \${cfg.hideFiles?'checked':''}> 隐藏所有文件（勾选后该存储渠道的文件不在「我的文件」列表中显示）</label>
+    <label style="display:flex;align-items:center;gap:8px;margin-top:8px"><input id="chDef" type="checkbox" style="width:auto" \${existing?.is_default?'checked':''}> 设为默认上传渠道</label>
     <div class="row" style="margin-top:16px;justify-content:flex-end">
       <button class="btn btn-ghost" onclick="closeModal()">取消</button>
       <button class="btn" id="chSave">保存</button>
@@ -2360,6 +2544,8 @@ function openChannelModal(existing) {
     else if (type === 'webdav') config = { url: $('#cfUrl').value.trim(), username: $('#cfUser').value.trim(), password: $('#cfPass').value, basePath: $('#cfBasePath').value.trim() };
     else if (type === 'huggingface') config = { token: $('#cfHfToken').value.trim(), repo: $('#cfHfRepo').value.trim(), repoType: $('#cfHfType').value, isPrivate: $('#cfHfPrivate').checked, branch: $('#cfHfBranch').value.trim() || 'main', prefix: $('#cfPrefix').value.trim(), apiBase: $('#cfApiBase').value.trim() };
     config.quotaGb = Math.max(0, Number($('#chQuota').value) || 0);
+    config.keepOriginalName = $('#chKeepOrigName').checked;
+    config.hideFiles = $('#chHideFiles').checked;
     try {
       const payload = { name: $('#chName').value.trim(), config, is_default: $('#chDef').checked };
       if (isEdit) {

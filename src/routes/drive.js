@@ -29,6 +29,7 @@ import {
 import {
   BLOCKED_EXTENSIONS,
   buildContentDisposition,
+  chooseObjectName,
   generateSavedName,
   getCookie,
   getExtension,
@@ -131,11 +132,12 @@ async function copySingleFileToChannel({ db, env, user, fileRow, targetChannel, 
   }
 
   const savedName = generateSavedName(fileRow.original_name);
+  const objectName = chooseObjectName(targetChannel, fileRow.original_name, savedName);
   const mime = fileRow.mime_type || downloaded.mimeType || 'application/octet-stream';
   const stored = await uploadToChannel({
     env,
     channel: targetChannel,
-    key: savedName,
+    key: objectName,
     bytes,
     filename: fileRow.original_name,
     mimeType: mime,
@@ -261,6 +263,17 @@ export async function handleApiRoute(request, env, url) {
     });
   }
 
+  async function getHiddenChannelIds() {
+    const { results: chanRows } = await db.prepare('SELECT id, config_json FROM channels').all();
+    const hidden = new Set();
+    for (const c of chanRows || []) {
+      try {
+        if (JSON.parse(c.config_json || '{}')?.hideFiles) hidden.add(Number(c.id));
+      } catch {}
+    }
+    return hidden;
+  }
+
   // --- Public Share Routes (/api/share/:code...) ---
   const pubShareMatch = path.match(/^\/api\/share\/([A-Za-z0-9_-]+)(?:\/(verify|download))?$/);
   if (pubShareMatch) {
@@ -268,26 +281,71 @@ export async function handleApiRoute(request, env, url) {
     const sub = pubShareMatch[2] || '';
     const share = await db
       .prepare(
-        `SELECT s.*, f.original_name, f.saved_name, f.size, f.mime_type, f.channel_id, f.channel_type, f.storage_key, f.storage_meta
-         FROM shares s JOIN files f ON f.id = s.file_id WHERE s.code = ?`
+        `SELECT s.*, f.original_name, f.saved_name, f.size, f.mime_type, f.channel_id, f.channel_type, f.storage_key, f.storage_meta,
+                fo.name AS folder_name
+         FROM shares s
+         LEFT JOIN files f ON f.id = s.file_id
+         LEFT JOIN folders fo ON fo.id = s.folder_id
+         WHERE s.code = ?`
       )
       .bind(code)
       .first();
 
-    if (!share) return jsonResponse({ ok: false, error: '分享链接不存在或已失效' }, 404);
+    const isFolderShare = Boolean(share && Number(share.folder_id || 0) > 0);
+    if (!share || (isFolderShare ? !share.folder_name : !share.original_name)) {
+      return jsonResponse({ ok: false, error: '分享链接不存在或已失效' }, 404);
+    }
     if (isExpired(share.expires_at)) return jsonResponse({ ok: false, error: '分享链接已过期' }, 410);
 
     const requiresPassword = Boolean(share.password_hash);
 
     if (!sub && method === 'GET') {
-      await db.prepare('UPDATE shares SET views = views + 1 WHERE id = ?').bind(share.id).run();
+      const st = url.searchParams.get('st') || '';
+      const verified = st ? await verifyToken(st, sessionSecret(env)) : null;
+      const unlocked = !requiresPassword || verified?.shareCode === code;
+      if (!st) {
+        await db.prepare('UPDATE shares SET views = views + 1 WHERE id = ?').bind(share.id).run();
+      }
+      if (isFolderShare) {
+        let folderFiles = [];
+        if (unlocked) {
+          const hiddenIds = await getHiddenChannelIds();
+          const hideSql = hiddenIds.size ? ` AND (channel_id IS NULL OR channel_id NOT IN (${[...hiddenIds].join(',')}))` : '';
+          const { results } = await db
+            .prepare(`SELECT id, original_name, size, mime_type, created_at FROM files WHERE folder_id = ?${hideSql} ORDER BY id DESC LIMIT 200`)
+            .bind(Number(share.folder_id))
+            .all();
+          folderFiles = (results || []).map((f) => ({
+            id: Number(f.id),
+            original_name: f.original_name,
+            size: Number(f.size),
+            mime_type: f.mime_type,
+            created_at: f.created_at,
+          }));
+        }
+        return jsonResponse({
+          ok: true,
+          share: {
+            code: share.code,
+            type: 'folder',
+            requires_password: requiresPassword,
+            expires_at: share.expires_at,
+            views: Number(share.views) + (st ? 0 : 1),
+            downloads: Number(share.downloads),
+            created_at: share.created_at,
+            folder: { id: Number(share.folder_id), name: share.folder_name },
+            files: folderFiles,
+          },
+        });
+      }
       return jsonResponse({
         ok: true,
         share: {
           code: share.code,
+          type: 'file',
           requires_password: requiresPassword,
           expires_at: share.expires_at,
-          views: Number(share.views) + 1,
+          views: Number(share.views) + (st ? 0 : 1),
           downloads: Number(share.downloads),
           created_at: share.created_at,
           file: {
@@ -321,19 +379,32 @@ export async function handleApiRoute(request, env, url) {
         }
       }
 
+      let targetRow = share;
+      if (isFolderShare) {
+        const fid = Number(url.searchParams.get('file_id') || 0);
+        if (fid <= 0) return jsonResponse({ ok: false, error: '缺少要下载的文件 ID' }, 400);
+        const fRow = await db.prepare('SELECT * FROM files WHERE id = ? AND folder_id = ?').bind(fid, Number(share.folder_id)).first();
+        if (!fRow) return jsonResponse({ ok: false, error: '该文件不在分享文件夹中' }, 404);
+        const hiddenIds = await getHiddenChannelIds();
+        if (fRow.channel_id && hiddenIds.has(Number(fRow.channel_id))) {
+          return jsonResponse({ ok: false, error: '文件不可访问' }, 404);
+        }
+        targetRow = fRow;
+      }
+
       const inline = url.searchParams.get('inline') === '1';
       if (!inline) {
         await db.prepare('UPDATE shares SET downloads = downloads + 1 WHERE id = ?').bind(share.id).run();
       }
       try {
-        const channel = await resolveFileChannel(db, env, share);
-        const data = await downloadFromChannel({ env, channel, fileRow: share, request });
+        const channel = await resolveFileChannel(db, env, targetRow);
+        const data = await downloadFromChannel({ env, channel, fileRow: targetRow, request });
         if (!data) return jsonResponse({ ok: false, error: '文件在存储渠道中不存在' }, 404);
         const headers = new Headers(data.headers || {});
-        headers.set('Content-Type', share.mime_type || data.mimeType || 'application/octet-stream');
-        if (data.size || share.size) headers.set('Content-Length', String(data.size || share.size));
+        headers.set('Content-Type', targetRow.mime_type || data.mimeType || 'application/octet-stream');
+        if (data.size || targetRow.size) headers.set('Content-Length', String(data.size || targetRow.size));
         headers.set('X-Content-Type-Options', 'nosniff');
-        headers.set('Content-Disposition', buildContentDisposition(share.original_name, share.saved_name, inline));
+        headers.set('Content-Disposition', buildContentDisposition(targetRow.original_name, targetRow.saved_name, inline));
         return new Response(data.body, { status: data.status || 200, headers });
       } catch (err) {
         return jsonResponse({ ok: false, error: err.message || '下载失败' }, 502);
@@ -506,15 +577,53 @@ export async function handleApiRoute(request, env, url) {
     });
   }
 
-  const folderDelMatch = path.match(/^\/api\/folders\/(\d+)$/);
-  if (folderDelMatch && method === 'DELETE') {
-    const id = Number(folderDelMatch[1]);
+  const folderItemMatch = path.match(/^\/api\/folders\/(\d+)$/);
+  if (folderItemMatch && method === 'PATCH') {
+    const id = Number(folderItemMatch[1]);
+    const folder = await db.prepare('SELECT * FROM folders WHERE id = ?').bind(id).first();
+    if (!folder) return jsonResponse({ ok: false, error: '文件夹不存在' }, 404);
+    if (user.role !== 'admin' && folder.owner_id && Number(folder.owner_id) !== user.id) {
+      return jsonResponse({ ok: false, error: '无权修改此文件夹' }, 403);
+    }
+    const body = await readJson(request);
+    let nextName = folder.name;
+    if (body && typeof body.name === 'string') {
+      const candidate = body.name.trim().slice(0, 120);
+      if (!candidate || candidate.includes('/') || candidate.includes('\\')) {
+        return jsonResponse({ ok: false, error: '文件夹名称不合法' }, 400);
+      }
+      nextName = candidate;
+    }
+    let nextParentId = folder.parent_id ? Number(folder.parent_id) : null;
+    if (body && Object.prototype.hasOwnProperty.call(body, 'parent_id')) {
+      nextParentId = body.parent_id ? Number(body.parent_id) || null : null;
+      if (nextParentId) {
+        const target = await db.prepare('SELECT id FROM folders WHERE id = ?').bind(nextParentId).first();
+        if (!target) return jsonResponse({ ok: false, error: '目标文件夹不存在' }, 404);
+        let cur = nextParentId;
+        let guard = 0;
+        while (cur && guard++ < 30) {
+          if (cur === id) {
+            return jsonResponse({ ok: false, error: '不能将文件夹移动到自身或其子目录中' }, 400);
+          }
+          const pRow = await db.prepare('SELECT parent_id FROM folders WHERE id = ?').bind(cur).first();
+          cur = pRow?.parent_id ? Number(pRow.parent_id) : null;
+        }
+      }
+    }
+    await db.prepare('UPDATE folders SET name = ?, parent_id = ? WHERE id = ?').bind(nextName, nextParentId, id).run();
+    return jsonResponse({ ok: true, folder: { id, name: nextName, parent_id: nextParentId } });
+  }
+
+  if (folderItemMatch && method === 'DELETE') {
+    const id = Number(folderItemMatch[1]);
     const folder = await db.prepare('SELECT * FROM folders WHERE id = ?').bind(id).first();
     if (!folder) return jsonResponse({ ok: false, error: '文件夹不存在' }, 404);
     if (user.role !== 'admin' && Number(folder.owner_id) !== user.id) {
       return jsonResponse({ ok: false, error: '无权删除此文件夹' }, 403);
     }
     await db.prepare('UPDATE files SET folder_id = ? WHERE folder_id = ?').bind(folder.parent_id, id).run();
+    await db.prepare('DELETE FROM shares WHERE folder_id = ?').bind(id).run();
     await db.prepare('DELETE FROM folders WHERE id = ?').bind(id).run();
     return jsonResponse({ ok: true });
   }
@@ -524,6 +633,8 @@ export async function handleApiRoute(request, env, url) {
     const folderIdRaw = url.searchParams.get('folder_id');
     const folderId = folderIdRaw ? Number(folderIdRaw) || null : null;
     const q = String(url.searchParams.get('q') || '').trim();
+    const hiddenIds = await getHiddenChannelIds();
+    const hideSql = hiddenIds.size ? ` AND (f.channel_id IS NULL OR f.channel_id NOT IN (${[...hiddenIds].join(',')}))` : '';
 
     let foldersRes;
     let filesRes;
@@ -538,7 +649,7 @@ export async function handleApiRoute(request, env, url) {
           `SELECT f.id, f.original_name, f.saved_name, f.size, f.mime_type, f.folder_id, f.owner_id,
                   f.channel_id, f.channel_type, f.direct_enabled, f.created_at, c.name AS channel_name
            FROM files f LEFT JOIN channels c ON c.id = f.channel_id
-           WHERE f.original_name LIKE ? ORDER BY f.id DESC LIMIT 200`
+           WHERE f.original_name LIKE ?${hideSql} ORDER BY f.id DESC LIMIT 200`
         )
         .bind(like)
         .all();
@@ -552,7 +663,7 @@ export async function handleApiRoute(request, env, url) {
           `SELECT f.id, f.original_name, f.saved_name, f.size, f.mime_type, f.folder_id, f.owner_id,
                   f.channel_id, f.channel_type, f.direct_enabled, f.created_at, c.name AS channel_name
            FROM files f LEFT JOIN channels c ON c.id = f.channel_id
-           WHERE f.folder_id = ? ORDER BY f.id DESC LIMIT 200`
+           WHERE f.folder_id = ?${hideSql} ORDER BY f.id DESC LIMIT 200`
         )
         .bind(folderId)
         .all();
@@ -565,7 +676,7 @@ export async function handleApiRoute(request, env, url) {
           `SELECT f.id, f.original_name, f.saved_name, f.size, f.mime_type, f.folder_id, f.owner_id,
                   f.channel_id, f.channel_type, f.direct_enabled, f.created_at, c.name AS channel_name
            FROM files f LEFT JOIN channels c ON c.id = f.channel_id
-           WHERE f.folder_id IS NULL ORDER BY f.id DESC LIMIT 200`
+           WHERE f.folder_id IS NULL${hideSql} ORDER BY f.id DESC LIMIT 200`
         )
         .bind()
         .all();
@@ -614,10 +725,11 @@ export async function handleApiRoute(request, env, url) {
       return jsonResponse({ ok: false, error: err.message }, 400);
     }
     const savedName = generateSavedName(origName);
+    const objectName = chooseObjectName(channel, origName, savedName);
     const mime = guessMimeType(origName, 'text/plain; charset=utf-8');
     let stored;
     try {
-      stored = await uploadToChannel({ env, channel, key: savedName, bytes, filename: origName, mimeType: mime });
+      stored = await uploadToChannel({ env, channel, key: objectName, bytes, filename: origName, mimeType: mime });
     } catch (err) {
       return jsonResponse({ ok: false, error: err.message || '写入存储渠道失败' }, 502);
     }
@@ -724,8 +836,9 @@ export async function handleApiRoute(request, env, url) {
       if (vErr) throw new Error(vErr.error);
 
       const savedName = generateSavedName(origName);
+      const objectName = chooseObjectName(channel, origName, savedName);
       const mime = guessMimeType(origName, remoteRes.headers.get('Content-Type') || '');
-      const stored = await uploadToChannel({ env, channel, key: savedName, bytes, filename: origName, mimeType: mime });
+      const stored = await uploadToChannel({ env, channel, key: objectName, bytes, filename: origName, mimeType: mime });
 
       const fRes = await db
         .prepare(
@@ -942,27 +1055,28 @@ export async function handleApiRoute(request, env, url) {
     }
 
     const savedName = generateSavedName(origName);
+    const objectName = chooseObjectName(channel, origName, savedName);
     const mime = guessMimeType(origName, String(body?.mime_type || ''));
     let uploadId;
     let storageKey;
     try {
       if (isR2) {
         const prefix = (channel.config?.prefix || '').replace(/^\/+|\/+$/g, '');
-        storageKey = prefix ? `${prefix}/${savedName}` : savedName;
+        storageKey = prefix ? `${prefix}/${objectName}` : objectName;
         const mp = await env.R2_BUCKET.createMultipartUpload(storageKey, {
           httpMetadata: { contentType: mime },
         });
         uploadId = mp.uploadId;
       } else if (isOneDrive) {
-        const mp = await initOneDriveSession({ channel, key: savedName });
+        const mp = await initOneDriveSession({ channel, key: objectName });
         uploadId = mp.uploadId;
         storageKey = mp.storageKey;
       } else if (isGDrive) {
-        const mp = await initGDriveSession({ channel, key: savedName, size, mimeType: mime });
+        const mp = await initGDriveSession({ channel, key: objectName, size, mimeType: mime });
         uploadId = mp.uploadId;
         storageKey = mp.storageKey;
       } else {
-        const mp = await initS3Multipart({ channel, key: savedName, mimeType: mime });
+        const mp = await initS3Multipart({ channel, key: objectName, mimeType: mime });
         uploadId = mp.uploadId;
         storageKey = mp.storageKey;
       }
@@ -1252,9 +1366,10 @@ export async function handleApiRoute(request, env, url) {
       return jsonResponse({ ok: false, error: '所选渠道不是 Hugging Face' }, 400);
     }
     const savedName = generateSavedName(origName);
+    const objectName = chooseObjectName(channel, origName, savedName);
     const mime = guessMimeType(origName, String(body?.mime_type || ''));
     try {
-      const init = await initLfsUpload({ channel, key: savedName, size, oid });
+      const init = await initLfsUpload({ channel, key: objectName, size, oid });
       const secret = sessionSecret(env);
       if (init.mode === 'multipart') {
         const signedParts = await Promise.all(
@@ -1453,10 +1568,11 @@ export async function handleApiRoute(request, env, url) {
     }
 
     const savedName = generateSavedName(origName);
+    const objectName = chooseObjectName(channel, origName, savedName);
     const mime = guessMimeType(origName, uploaded.type);
     let stored;
     try {
-      stored = await uploadToChannel({ env, channel, key: savedName, bytes, filename: origName, mimeType: mime });
+      stored = await uploadToChannel({ env, channel, key: objectName, bytes, filename: origName, mimeType: mime });
     } catch (err) {
       return jsonResponse({ ok: false, error: err.message || '上传到存储渠道失败' }, 502);
     }
@@ -1675,7 +1791,7 @@ export async function handleApiRoute(request, env, url) {
         const stored = await uploadToChannel({
           env,
           channel,
-          key: row.saved_name,
+          key: chooseObjectName(channel, row.original_name, row.saved_name),
           bytes,
           filename: row.original_name,
           mimeType: row.mime_type || 'text/plain; charset=utf-8',
@@ -1730,17 +1846,30 @@ export async function handleApiRoute(request, env, url) {
       if (body && typeof body.direct_enabled === 'boolean') {
         nextDirect = body.direct_enabled ? 1 : 0;
       }
+      let nextOrigName = row.original_name;
+      if (body && typeof body.original_name === 'string') {
+        const candidate = safeBaseName(body.original_name.trim());
+        if (!candidate || candidate === '.' || candidate === '..') {
+          return jsonResponse({ ok: false, error: '请输入有效的文件名' }, 400);
+        }
+        const ext = getExtension(candidate);
+        if (ext && BLOCKED_EXTENSIONS.has(ext)) {
+          return jsonResponse({ ok: false, error: '不允许修改为该后缀的危险文件' }, 400);
+        }
+        nextOrigName = candidate;
+      }
       await db
-        .prepare('UPDATE files SET folder_id = ?, direct_enabled = ? WHERE id = ?')
-        .bind(nextFolderId, nextDirect, id)
+        .prepare('UPDATE files SET original_name = ?, folder_id = ?, direct_enabled = ? WHERE id = ?')
+        .bind(nextOrigName, nextFolderId, nextDirect, id)
         .run();
       return jsonResponse({
         ok: true,
         file: {
           id,
+          original_name: nextOrigName,
           folder_id: nextFolderId,
           direct_enabled: nextDirect === 1,
-          url: `file/${id}/${encodeURIComponent(row.original_name)}`,
+          url: `file/${id}/${encodeURIComponent(nextOrigName)}`,
         },
       });
     }
@@ -1765,34 +1894,54 @@ export async function handleApiRoute(request, env, url) {
   if (path === '/api/shares' && method === 'GET') {
     const query =
       user.role === 'admin'
-        ? `SELECT s.id, s.code, s.file_id, s.expires_at, s.views, s.downloads, s.created_at,
-                  (s.password_hash != '') AS has_password, f.original_name, f.size
-           FROM shares s JOIN files f ON f.id = s.file_id ORDER BY s.id DESC LIMIT 200`
-        : `SELECT s.id, s.code, s.file_id, s.expires_at, s.views, s.downloads, s.created_at,
-                  (s.password_hash != '') AS has_password, f.original_name, f.size
-           FROM shares s JOIN files f ON f.id = s.file_id WHERE s.owner_id = ? ORDER BY s.id DESC LIMIT 200`;
+        ? `SELECT s.id, s.code, s.file_id, s.folder_id, s.expires_at, s.views, s.downloads, s.created_at,
+                  (s.password_hash != '') AS has_password, f.original_name, f.size, fo.name AS folder_name
+           FROM shares s
+           LEFT JOIN files f ON f.id = s.file_id
+           LEFT JOIN folders fo ON fo.id = s.folder_id
+           WHERE (s.folder_id IS NOT NULL AND fo.id IS NOT NULL) OR (s.file_id > 0 AND f.id IS NOT NULL)
+           ORDER BY s.id DESC LIMIT 200`
+        : `SELECT s.id, s.code, s.file_id, s.folder_id, s.expires_at, s.views, s.downloads, s.created_at,
+                  (s.password_hash != '') AS has_password, f.original_name, f.size, fo.name AS folder_name
+           FROM shares s
+           LEFT JOIN files f ON f.id = s.file_id
+           LEFT JOIN folders fo ON fo.id = s.folder_id
+           WHERE s.owner_id = ? AND ((s.folder_id IS NOT NULL AND fo.id IS NOT NULL) OR (s.file_id > 0 AND f.id IS NOT NULL))
+           ORDER BY s.id DESC LIMIT 200`;
     const stmt = user.role === 'admin' ? db.prepare(query) : db.prepare(query).bind(user.id);
     const { results } = await stmt.all();
     return jsonResponse({
       ok: true,
-      shares: (results || []).map((s) => ({
-        ...s,
-        id: Number(s.id),
-        file_id: Number(s.file_id),
-        size: Number(s.size),
-        views: Number(s.views),
-        downloads: Number(s.downloads),
-        has_password: Boolean(s.has_password),
-        share_url: `/s/${s.code}`,
-      })),
+      shares: (results || []).map((s) => {
+        const isFolder = Number(s.folder_id || 0) > 0;
+        return {
+          ...s,
+          id: Number(s.id),
+          type: isFolder ? 'folder' : 'file',
+          file_id: Number(s.file_id || 0),
+          folder_id: isFolder ? Number(s.folder_id) : null,
+          original_name: isFolder ? s.folder_name : s.original_name,
+          size: isFolder ? 0 : Number(s.size || 0),
+          views: Number(s.views),
+          downloads: Number(s.downloads),
+          has_password: Boolean(s.has_password),
+          share_url: `/s/${s.code}`,
+        };
+      }),
     });
   }
 
   if (path === '/api/shares' && method === 'POST') {
     const body = await readJson(request);
-    const fileId = Number(body?.file_id || 0);
-    const file = await db.prepare('SELECT id, original_name FROM files WHERE id = ?').bind(fileId).first();
-    if (!file) return jsonResponse({ ok: false, error: '文件不存在' }, 404);
+    const folderId = Number(body?.folder_id || 0);
+    const fileId = folderId > 0 ? 0 : Number(body?.file_id || 0);
+    if (folderId > 0) {
+      const folder = await db.prepare('SELECT id, name FROM folders WHERE id = ?').bind(folderId).first();
+      if (!folder) return jsonResponse({ ok: false, error: '文件夹不存在' }, 404);
+    } else {
+      const file = await db.prepare('SELECT id, original_name FROM files WHERE id = ?').bind(fileId).first();
+      if (!file) return jsonResponse({ ok: false, error: '文件不存在' }, 404);
+    }
 
     const password = String(body?.password || '').trim();
     const passwordHash = password ? await hashPassword(password) : '';
@@ -1802,9 +1951,9 @@ export async function handleApiRoute(request, env, url) {
 
     const res = await db
       .prepare(
-        'INSERT INTO shares (code, file_id, owner_id, password_hash, expires_at, views, downloads, created_at) VALUES (?, ?, ?, ?, ?, 0, 0, ?)'
+        'INSERT INTO shares (code, file_id, folder_id, owner_id, password_hash, expires_at, views, downloads, created_at) VALUES (?, ?, ?, ?, ?, ?, 0, 0, ?)'
       )
-      .bind(code, fileId, user.id, passwordHash, expiresAt, now)
+      .bind(code, fileId, folderId > 0 ? folderId : null, user.id, passwordHash, expiresAt, now)
       .run();
 
     return jsonResponse({
@@ -1812,7 +1961,9 @@ export async function handleApiRoute(request, env, url) {
       share: {
         id: Number(res.meta?.last_row_id || 0),
         code,
+        type: folderId > 0 ? 'folder' : 'file',
         file_id: fileId,
+        folder_id: folderId > 0 ? folderId : null,
         has_password: Boolean(password),
         expires_at: expiresAt,
         share_url: `/s/${code}`,
@@ -2174,15 +2325,16 @@ export async function handleApiRoute(request, env, url) {
           .run();
       }
       for (const sh of data.shares || []) {
-        if (!sh?.code || !sh?.file_id) continue;
+        if (!sh?.code || (!sh?.file_id && !sh?.folder_id)) continue;
         await db
           .prepare(
-            'INSERT OR REPLACE INTO shares (id, code, file_id, owner_id, password_hash, expires_at, views, downloads, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+            'INSERT OR REPLACE INTO shares (id, code, file_id, folder_id, owner_id, password_hash, expires_at, views, downloads, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
           )
           .bind(
             Number(sh.id),
             String(sh.code),
-            Number(sh.file_id),
+            Number(sh.file_id || 0),
+            sh.folder_id ? Number(sh.folder_id) : null,
             sh.owner_id ? Number(sh.owner_id) : null,
             String(sh.password_hash || ''),
             sh.expires_at ? String(sh.expires_at) : null,

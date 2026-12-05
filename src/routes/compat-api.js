@@ -8,6 +8,7 @@ import {
 } from '../storage/index.js';
 import {
   buildContentDisposition,
+  chooseObjectName,
   generateSavedName,
   guessMimeType,
   jsonResponse,
@@ -186,7 +187,7 @@ export async function handleCompatApi(request, env, url) {
     stored = await uploadToChannel({
       env,
       channel,
-      key: savedName,
+      key: chooseObjectName(channel, origName, savedName),
       bytes,
       filename: origName,
       mimeType: mime,

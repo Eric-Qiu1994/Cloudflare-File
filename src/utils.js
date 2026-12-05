@@ -200,6 +200,10 @@ export function generateSavedName(origName) {
   return `${stamp}_${randomHex(4)}${ext ? '.' + ext : ''}`;
 }
 
+export function chooseObjectName(channel, origName, savedName) {
+  return channel?.config?.keepOriginalName ? safeBaseName(origName) : savedName;
+}
+
 export function buildContentDisposition(origName, savedName, inline = false) {
   const mode = inline ? 'inline' : 'attachment';
   const ascii = origName.replace(/["\\]/g, '_').replace(/[^\x20-\x7E]/g, '_') || savedName;

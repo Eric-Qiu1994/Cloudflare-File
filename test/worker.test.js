@@ -1654,4 +1654,164 @@ describe('Cloudflare-File Worker', () => {
       globalThis.fetch = origFetch2;
     }
   });
+
+  it('supports channel keepOriginalName, hideFiles, file/folder rename & move, and folder sharing', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    // 1. Create a channel with keepOriginalName=true and hideFiles=true
+    const chRes = await worker.fetch(
+      new Request('https://drive.test/api/admin/channels', {
+        method: 'POST',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name: 'OrigHidden R2',
+          type: 'r2',
+          config: { prefix: 'raw', keepOriginalName: true, hideFiles: true },
+        }),
+      }),
+      env
+    );
+    assert.equal(chRes.status, 201);
+    const chId = (await chRes.json()).id;
+
+    // Upload a file to this channel -> R2 key must be exact original name under prefix
+    const fd = new FormData();
+    fd.append('file', new File(['SECRET-KEY-DATA'], '1.key', { type: 'text/plain' }));
+    fd.append('channel_id', String(chId));
+    const up = await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd }), env)).json();
+    assert.equal(up.ok, true);
+    assert.equal(up.file.original_name, '1.key');
+    const storedObj = await env.R2_BUCKET.get('raw/1.key');
+    assert.ok(storedObj, 'R2 should store the file using original filename raw/1.key');
+    assert.equal(await new Response(storedObj.body).text(), 'SECRET-KEY-DATA');
+
+    // 2. While hideFiles=true, file is hidden from listing and search
+    const listHidden = await (await worker.fetch(new Request('https://drive.test/api/files', { headers: auth }), env)).json();
+    assert.equal(listHidden.files.some((f) => f.id === up.file.id), false);
+    const searchHidden = await (await worker.fetch(new Request('https://drive.test/api/files?q=1.key', { headers: auth }), env)).json();
+    assert.equal(searchHidden.files.some((f) => f.id === up.file.id), false);
+
+    // Disable hideFiles -> file reappears
+    await worker.fetch(
+      new Request(`https://drive.test/api/admin/channels/${chId}`, {
+        method: 'PATCH',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ config: { hideFiles: false } }),
+      }),
+      env
+    );
+    const listShown = await (await worker.fetch(new Request('https://drive.test/api/files', { headers: auth }), env)).json();
+    assert.equal(listShown.files.some((f) => f.id === up.file.id), true);
+
+    // 3. Rename file via PATCH /api/files/:id
+    const renFile = await (
+      await worker.fetch(
+        new Request(`https://drive.test/api/files/${up.file.id}`, {
+          method: 'PATCH',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ original_name: 'renamed.key', direct_enabled: true }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(renFile.ok, true);
+    assert.equal(renFile.file.original_name, 'renamed.key');
+    assert.equal(renFile.file.url, `file/${up.file.id}/renamed.key`);
+
+    // 4. Create folders, rename & move folder, block moving into own child
+    const f1 = await (await worker.fetch(new Request('https://drive.test/api/folders', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Alpha' }) }), env)).json();
+    const f2 = await (await worker.fetch(new Request('https://drive.test/api/folders', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Beta', parent_id: f1.id }) }), env)).json();
+    const f3 = await (await worker.fetch(new Request('https://drive.test/api/folders', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Gamma' }) }), env)).json();
+
+    // Reject moving Alpha into its own child Beta
+    const badMove = await worker.fetch(
+      new Request(`https://drive.test/api/folders/${f1.id}`, {
+        method: 'PATCH',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parent_id: f2.id }),
+      }),
+      env
+    );
+    assert.equal(badMove.status, 400);
+
+    // Rename & move Alpha under Gamma
+    const okMove = await (
+      await worker.fetch(
+        new Request(`https://drive.test/api/folders/${f1.id}`, {
+          method: 'PATCH',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'AlphaRenamed', parent_id: f3.id }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(okMove.ok, true);
+    assert.equal(okMove.folder.name, 'AlphaRenamed');
+    assert.equal(okMove.folder.parent_id, f3.id);
+
+    // Move renamed.key into AlphaRenamed
+    await worker.fetch(
+      new Request(`https://drive.test/api/files/${up.file.id}`, {
+        method: 'PATCH',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folder_id: f1.id }),
+      }),
+      env
+    );
+
+    // 5. Folder share with password -> verify -> list files -> download file
+    const shRes = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/shares', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ folder_id: f1.id, password: 'pass', expires_in: '1d' }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(shRes.ok, true);
+    assert.equal(shRes.share.type, 'folder');
+
+    const sharesList = await (await worker.fetch(new Request('https://drive.test/api/shares', { headers: auth }), env)).json();
+    assert.equal(sharesList.shares.some((s) => s.code === shRes.share.code && s.type === 'folder' && s.original_name === 'AlphaRenamed'), true);
+
+    // Before password verify, folder files are not leaked
+    const pubBefore = await (await worker.fetch(new Request(`https://drive.test/api/share/${shRes.share.code}`), env)).json();
+    assert.equal(pubBefore.share.type, 'folder');
+    assert.equal(pubBefore.share.files.length, 0);
+
+    const ver = await (
+      await worker.fetch(
+        new Request(`https://drive.test/api/share/${shRes.share.code}/verify`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: 'pass' }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(ver.ok, true);
+
+    const pubAfter = await (await worker.fetch(new Request(`https://drive.test/api/share/${shRes.share.code}?st=${encodeURIComponent(ver.share_token)}`), env)).json();
+    assert.equal(pubAfter.share.files.length, 1);
+    assert.equal(pubAfter.share.files[0].original_name, 'renamed.key');
+
+    const dlShared = await worker.fetch(
+      new Request(`https://drive.test/api/share/${shRes.share.code}/download?file_id=${up.file.id}&st=${encodeURIComponent(ver.share_token)}`),
+      env
+    );
+    assert.equal(dlShared.status, 200);
+    assert.equal(await dlShared.text(), 'SECRET-KEY-DATA');
+  });
 });

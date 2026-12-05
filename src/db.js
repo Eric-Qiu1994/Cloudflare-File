@@ -50,7 +50,8 @@ const SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS shares (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     code TEXT NOT NULL UNIQUE,
-    file_id INTEGER NOT NULL,
+    file_id INTEGER NOT NULL DEFAULT 0,
+    folder_id INTEGER,
     owner_id INTEGER,
     password_hash TEXT NOT NULL DEFAULT '',
     expires_at TEXT,
@@ -118,6 +119,7 @@ export async function ensureInitialized(env) {
   for (const alterSql of [
     "ALTER TABLE users ADD COLUMN nickname TEXT NOT NULL DEFAULT ''",
     'ALTER TABLE files ADD COLUMN direct_enabled INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE shares ADD COLUMN folder_id INTEGER',
   ]) {
     try {
       await db.prepare(alterSql).run();
