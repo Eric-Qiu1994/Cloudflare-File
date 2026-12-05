@@ -1249,11 +1249,21 @@ async function runSingleTransfer(tx, batchPolicy, folderCtx) {
   if (tx.taskKind === 'copy') return runChunkedCopyTransfer(tx);
 
   const CHUNK_THRESHOLD = 10 * 1024 * 1024;
-  // OneDrive & GDrive require sequential parts; R2 & S3 support 4-thread parallel uploads
+  // R2 keeps 5MB (4 threads); all other multipart channels share the configured chunk size (OneDrive/GDrive aligned to spec)
+  const chunkMb = Math.max(5, Math.min(60, Number(S.onedriveChunkMb || 30) || 30));
   const odUnit = 327680;
-  const odBytes = Math.min(60 * 1024 * 1024, Math.max(odUnit, Math.round(((S.onedriveChunkMb || 30) * 1024 * 1024) / odUnit) * odUnit));
-  const DEFAULT_CHUNK_SIZE = tx.channelType === 'onedrive' ? odBytes : ((tx.channelType === 'gdrive' || tx.channelType === 'gdrive_shared') ? 10 * 1024 * 1024 : 5 * 1024 * 1024);
-  const CHUNK_CONCURRENCY = ['onedrive', 'gdrive', 'gdrive_shared'].includes(tx.channelType) ? 1 : 4;
+  const gdUnit = 262144;
+  let DEFAULT_CHUNK_SIZE = 5 * 1024 * 1024;
+  if (tx.channelType === 'onedrive') {
+    DEFAULT_CHUNK_SIZE = Math.min(60 * 1024 * 1024, Math.max(odUnit, Math.round((chunkMb * 1024 * 1024) / odUnit) * odUnit));
+  } else if (tx.channelType === 'gdrive' || tx.channelType === 'gdrive_shared') {
+    DEFAULT_CHUNK_SIZE = Math.min(64 * 1024 * 1024, Math.max(gdUnit, Math.round((chunkMb * 1024 * 1024) / gdUnit) * gdUnit));
+  } else if (tx.channelType !== 'r2') {
+    DEFAULT_CHUNK_SIZE = chunkMb * 1024 * 1024;
+  }
+  const CHUNK_CONCURRENCY = ['onedrive', 'gdrive', 'gdrive_shared'].includes(tx.channelType)
+    ? 1
+    : (tx.channelType === 'r2' ? 4 : (chunkMb > 30 ? 1 : (chunkMb > 15 ? 2 : 4)));
 
   let targetFolderId = tx.baseFolderId;
   if (tx.dirParts && tx.dirParts.length) {
@@ -2833,7 +2843,7 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
           <label>站点名称</label><input id="cTitle" value="\${esc(cfg.site_title||'')}">
           <label>允许在线编辑的文件后缀（英文逗号分隔，如 txt,md,json,key,conf；留空则关闭在线编辑）</label>
           <input id="cEditExt" value="\${esc(cfg.editable_ext||'')}" placeholder="txt,md,json,yml,yaml,key,conf,log">
-          <label>OneDrive 单分片大小 (MB，5–60，默认 30，自动按 320 KiB 对齐)</label>
+          <label>单分片上传大小（除 R2 外，MB，5–60，默认 30；R2 固定 5 MB，OneDrive/GDrive 自动对齐基数）</label>
           <input id="cOdChunk" type="number" min="5" max="60" value="\${esc(cfg.onedrive_chunk_mb ?? '30')}" style="max-width:220px">
           <label>云端分片复制大小 (MB，5–50，默认 10；OneDrive/GDrive 自动对齐分片基数)</label>
           <input id="cCopyChunk" type="number" min="5" max="50" value="\${esc(cfg.copy_chunk_mb ?? '10')}" style="max-width:220px">
