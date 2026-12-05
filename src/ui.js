@@ -215,6 +215,17 @@ async function renderPublicShare(code) {
     const data = await api('/api/share/' + encodeURIComponent(code));
     let sh = data.share;
     let shareToken = '';
+    const loadSubfolder = async (fid) => {
+      try {
+        const qs = new URLSearchParams();
+        if (fid) qs.set('folder_id', String(fid));
+        if (shareToken) qs.set('st', shareToken);
+        const refreshed = await api('/api/share/' + encodeURIComponent(code) + (qs.toString() ? '?' + qs.toString() : ''));
+        sh = refreshed.share;
+        draw();
+      } catch (e) { toast(e.message); }
+    };
+    window._openShareFolder = loadSubfolder;
     const draw = () => {
       const unlocked = !sh.requires_password || Boolean(shareToken);
       const isFolder = sh.type === 'folder';
@@ -229,11 +240,19 @@ async function renderPublicShare(code) {
             <button class="btn" id="verifyBtn">验证提取</button>
           </div>\`;
       } else if (isFolder) {
+        const crumbsHtml = (sh.breadcrumbs || []).map((b, i) =>
+          (i > 0 ? ' / ' : '') + \`<a style="padding:2px 6px;border-radius:6px" onclick="_openShareFolder(\${b.id})">\${i === 0 ? '📁 ' : ''}\${esc(b.name)}</a>\`
+        ).join('');
+        const folderRows = (sh.folders || []).map((fo) => \`<tr>
+          <td><a style="cursor:pointer;font-weight:600;color:var(--primary)" onclick="_openShareFolder(\${fo.id})">📁 \${esc(fo.name)}</a></td>
+          <td class="hide-sm muted">文件夹</td>
+          <td><button class="btn btn-sm btn-ghost" onclick="_openShareFolder(\${fo.id})">打开</button></td>
+        </tr>\`);
         const fileRows = (sh.files || []).map((f) => {
           const fDl = baseDl + '?file_id=' + f.id + (qsTok ? '&' + qsTok : '');
           const fPre = fDl + '&inline=1';
           return \`<tr>
-            <td><strong>\${esc(f.original_name)}</strong></td>
+            <td><strong>📄 \${esc(f.original_name)}</strong></td>
             <td class="hide-sm">\${fmtSize(f.size)}</td>
             <td>
               <div class="row" style="gap:6px">
@@ -242,8 +261,11 @@ async function renderPublicShare(code) {
               </div>
             </td>
           </tr>\`;
-        }).join('') || '<tr><td colspan="3" class="muted" style="text-align:center;padding:18px">该文件夹暂无可下载文件</td></tr>';
-        contentHtml = \`<table><thead><tr><th>文件名</th><th class="hide-sm">大小</th><th>操作</th></tr></thead><tbody>\${fileRows}</tbody></table>\`;
+        });
+        const allRows = [...folderRows, ...fileRows].join('') || '<tr><td colspan="3" class="muted" style="text-align:center;padding:18px">当前文件夹暂无内容</td></tr>';
+        contentHtml = \`
+          \${crumbsHtml ? \`<div class="crumbs">\${crumbsHtml}</div>\` : ''}
+          <table><thead><tr><th>名称</th><th class="hide-sm">大小</th><th>操作</th></tr></thead><tbody>\${allRows}</tbody></table>\`;
       } else {
         const dlUrl = baseDl + (qsTok ? '?' + qsTok : '');
         const previewUrl = dlUrl + (dlUrl.includes('?') ? '&inline=1' : '?inline=1');
@@ -255,7 +277,7 @@ async function renderPublicShare(code) {
       }
       const title = isFolder ? ('📁 ' + esc(sh.folder.name)) : ('📄 ' + esc(sh.file.original_name));
       const metaLine = isFolder
-        ? \`共 \${(sh.files || []).length} 个文件 · 浏览：\${sh.views} · 下载：\${sh.downloads} · 过期：\${sh.expires_at ? esc(sh.expires_at) : '永久有效'}\`
+        ? \`\${(sh.folders || []).length} 个文件夹 · \${(sh.files || []).length} 个文件 · 浏览：\${sh.views} · 下载：\${sh.downloads} · 过期：\${sh.expires_at ? esc(sh.expires_at) : '永久有效'}\`
         : \`大小：\${fmtSize(sh.file.size)} · 浏览：\${sh.views} · 下载：\${sh.downloads} · 过期：\${sh.expires_at ? esc(sh.expires_at) : '永久有效'}\`;
       $('#app').innerHTML = \`
         <header class="grad"><div class="brand" onclick="location.href='/'">☁️ \${esc(S.siteTitle)}</div><a class="nav-btn" href="/" style="text-decoration:none">进入云盘</a></header>
@@ -275,8 +297,9 @@ async function renderPublicShare(code) {
             });
             shareToken = r.share_token;
             if (isFolder) {
-              const refreshed = await api('/api/share/' + encodeURIComponent(code) + '?st=' + encodeURIComponent(shareToken));
-              sh = refreshed.share;
+              await loadSubfolder(sh.folder.id);
+              toast('验证成功');
+              return;
             }
             toast('验证成功');
             draw();

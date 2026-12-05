@@ -345,21 +345,52 @@ export async function handleApiRoute(request, env, url) {
 
     const requiresPassword = Boolean(share.password_hash);
 
+    const resolveShareSubtreePath = async (targetFolderId, rootFolderId) => {
+      const chain = [];
+      let cur = Number(targetFolderId || 0);
+      let guard = 0;
+      while (cur > 0 && guard++ < 30) {
+        const fo = await db.prepare('SELECT id, name, parent_id FROM folders WHERE id = ?').bind(cur).first();
+        if (!fo) return null;
+        chain.unshift({ id: Number(fo.id), name: fo.name });
+        if (Number(fo.id) === Number(rootFolderId)) return chain;
+        cur = fo.parent_id ? Number(fo.parent_id) : 0;
+      }
+      return null;
+    };
+
     if (!sub && method === 'GET') {
       const st = url.searchParams.get('st') || '';
+      const reqFolderIdRaw = url.searchParams.get('folder_id');
       const verified = st ? await verifyToken(st, sessionSecret(env)) : null;
       const unlocked = !requiresPassword || verified?.shareCode === code;
-      if (!st) {
+      const countView = !st && !reqFolderIdRaw;
+      if (countView) {
         await db.prepare('UPDATE shares SET views = views + 1 WHERE id = ?').bind(share.id).run();
       }
       if (isFolderShare) {
+        const rootFolderId = Number(share.folder_id);
+        const currentFolderId = reqFolderIdRaw ? Number(reqFolderIdRaw) || rootFolderId : rootFolderId;
+        const breadcrumbs = await resolveShareSubtreePath(currentFolderId, rootFolderId);
+        if (!breadcrumbs) {
+          return jsonResponse({ ok: false, error: '无权访问分享范围外的目录' }, 403);
+        }
+        let childFolders = [];
         let folderFiles = [];
         if (unlocked) {
-          const hiddenIds = await getHiddenChannelIds();
-          const hideSql = hiddenIds.size ? ` AND (channel_id IS NULL OR channel_id NOT IN (${[...hiddenIds].join(',')}))` : '';
+          const { results: subFolders } = await db
+            .prepare('SELECT id, name, parent_id, created_at FROM folders WHERE parent_id = ? ORDER BY name ASC')
+            .bind(currentFolderId)
+            .all();
+          childFolders = (subFolders || []).map((fo) => ({
+            id: Number(fo.id),
+            name: fo.name,
+            parent_id: fo.parent_id ? Number(fo.parent_id) : null,
+            created_at: fo.created_at,
+          }));
           const { results } = await db
-            .prepare(`SELECT id, original_name, size, mime_type, created_at FROM files WHERE folder_id = ?${hideSql} ORDER BY id DESC LIMIT 200`)
-            .bind(Number(share.folder_id))
+            .prepare('SELECT id, original_name, size, mime_type, created_at FROM files WHERE folder_id = ? ORDER BY id DESC LIMIT 200')
+            .bind(currentFolderId)
             .all();
           folderFiles = (results || []).map((f) => ({
             id: Number(f.id),
@@ -376,10 +407,13 @@ export async function handleApiRoute(request, env, url) {
             type: 'folder',
             requires_password: requiresPassword,
             expires_at: share.expires_at,
-            views: Number(share.views) + (st ? 0 : 1),
+            views: Number(share.views) + (countView ? 1 : 0),
             downloads: Number(share.downloads),
             created_at: share.created_at,
-            folder: { id: Number(share.folder_id), name: share.folder_name },
+            folder: { id: rootFolderId, name: share.folder_name },
+            current_folder_id: currentFolderId,
+            breadcrumbs,
+            folders: childFolders,
             files: folderFiles,
           },
         });
@@ -391,7 +425,7 @@ export async function handleApiRoute(request, env, url) {
           type: 'file',
           requires_password: requiresPassword,
           expires_at: share.expires_at,
-          views: Number(share.views) + (st ? 0 : 1),
+          views: Number(share.views) + (countView ? 1 : 0),
           downloads: Number(share.downloads),
           created_at: share.created_at,
           file: {
@@ -429,12 +463,10 @@ export async function handleApiRoute(request, env, url) {
       if (isFolderShare) {
         const fid = Number(url.searchParams.get('file_id') || 0);
         if (fid <= 0) return jsonResponse({ ok: false, error: '缺少要下载的文件 ID' }, 400);
-        const fRow = await db.prepare('SELECT * FROM files WHERE id = ? AND folder_id = ?').bind(fid, Number(share.folder_id)).first();
-        if (!fRow) return jsonResponse({ ok: false, error: '该文件不在分享文件夹中' }, 404);
-        const hiddenIds = await getHiddenChannelIds();
-        if (fRow.channel_id && hiddenIds.has(Number(fRow.channel_id))) {
-          return jsonResponse({ ok: false, error: '文件不可访问' }, 404);
-        }
+        const fRow = await db.prepare('SELECT * FROM files WHERE id = ?').bind(fid).first();
+        if (!fRow || !fRow.folder_id) return jsonResponse({ ok: false, error: '该文件不在分享文件夹中' }, 404);
+        const inShare = await resolveShareSubtreePath(Number(fRow.folder_id), Number(share.folder_id));
+        if (!inShare) return jsonResponse({ ok: false, error: '该文件不在分享文件夹中' }, 404);
         targetRow = fRow;
       }
 

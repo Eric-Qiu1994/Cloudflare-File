@@ -1802,7 +1802,13 @@ describe('Cloudflare-File Worker', () => {
       env
     );
 
-    // 5. Folder share with password -> verify -> list files -> download file
+    // Upload a nested file inside Beta (child of AlphaRenamed)
+    const fdNested = new FormData();
+    fdNested.append('file', new File(['NESTED-CONTENT'], 'nested.txt', { type: 'text/plain' }));
+    fdNested.append('folder_id', String(f2.id));
+    const nestedFile = (await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fdNested }), env)).json()).file;
+
+    // 5. Folder share with password -> verify -> list subfolders & files -> browse subfolder -> download nested file
     const shRes = await (
       await worker.fetch(
         new Request('https://drive.test/api/shares', {
@@ -1819,10 +1825,11 @@ describe('Cloudflare-File Worker', () => {
     const sharesList = await (await worker.fetch(new Request('https://drive.test/api/shares', { headers: auth }), env)).json();
     assert.equal(sharesList.shares.some((s) => s.code === shRes.share.code && s.type === 'folder' && s.original_name === 'AlphaRenamed'), true);
 
-    // Before password verify, folder files are not leaked
+    // Before password verify, folder files and subfolders are not leaked
     const pubBefore = await (await worker.fetch(new Request(`https://drive.test/api/share/${shRes.share.code}`), env)).json();
     assert.equal(pubBefore.share.type, 'folder');
     assert.equal(pubBefore.share.files.length, 0);
+    assert.equal(pubBefore.share.folders.length, 0);
 
     const ver = await (
       await worker.fetch(
@@ -1839,12 +1846,32 @@ describe('Cloudflare-File Worker', () => {
     const pubAfter = await (await worker.fetch(new Request(`https://drive.test/api/share/${shRes.share.code}?st=${encodeURIComponent(ver.share_token)}`), env)).json();
     assert.equal(pubAfter.share.files.length, 1);
     assert.equal(pubAfter.share.files[0].original_name, 'renamed.key');
+    assert.equal(pubAfter.share.folders.length, 1);
+    assert.equal(pubAfter.share.folders[0].name, 'Beta');
 
+    // Browse into subfolder Beta
+    const pubSub = await (await worker.fetch(new Request(`https://drive.test/api/share/${shRes.share.code}?folder_id=${f2.id}&st=${encodeURIComponent(ver.share_token)}`), env)).json();
+    assert.equal(pubSub.share.breadcrumbs.map((b) => b.name).join('/'), 'AlphaRenamed/Beta');
+    assert.equal(pubSub.share.files.length, 1);
+    assert.equal(pubSub.share.files[0].original_name, 'nested.txt');
+
+    // Reject escaping to parent folder Gamma outside the share
+    const pubEscape = await worker.fetch(new Request(`https://drive.test/api/share/${shRes.share.code}?folder_id=${f3.id}&st=${encodeURIComponent(ver.share_token)}`), env);
+    assert.equal(pubEscape.status, 403);
+
+    // Download root file and nested file inside subfolder
     const dlShared = await worker.fetch(
       new Request(`https://drive.test/api/share/${shRes.share.code}/download?file_id=${up.file.id}&st=${encodeURIComponent(ver.share_token)}`),
       env
     );
     assert.equal(dlShared.status, 200);
     assert.equal(await dlShared.text(), 'SECRET-KEY-DATA');
+
+    const dlNested = await worker.fetch(
+      new Request(`https://drive.test/api/share/${shRes.share.code}/download?file_id=${nestedFile.id}&st=${encodeURIComponent(ver.share_token)}`),
+      env
+    );
+    assert.equal(dlNested.status, 200);
+    assert.equal(await dlNested.text(), 'NESTED-CONTENT');
   });
 });
