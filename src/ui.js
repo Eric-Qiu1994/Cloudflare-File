@@ -75,8 +75,6 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .file-row[draggable="true"]{cursor:grab;user-select:none}
   .file-row.selected td{background:#eef2ff !important}
   .file-row.selected td:first-child{box-shadow:inset 3px 0 0 var(--primary)}
-  .batch-bar{display:none;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 12px;margin-bottom:12px;border-radius:10px;background:#eef2ff;border:1px solid #c7d2fe;animation:cardIn .16s var(--ease) both}
-  .batch-bar.open{display:flex}
   .drop-target.drag-over,.drop-target.drag-over td{background:#e0e7ff !important;outline:2px dashed var(--primary)}
   .user-menu{position:relative}
   .user-trigger{background:rgba(255,255,255,.18);color:#fff;border:0;padding:5px 12px 5px 6px;border-radius:999px;cursor:pointer;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:8px;transition:background .18s var(--ease),transform .14s var(--ease)}
@@ -705,16 +703,6 @@ function renderDrive() {
     </div>
     <div class="card">
       <div class="crumbs">\${crumbs}<span class="spacer"></span><span class="muted" style="font-size:12px">按住 Ctrl 点击可多选文件（支持批量拖动）· 右键打开操作菜单</span></div>
-      <div id="batchBar" class="batch-bar \${selSet.size > 0 ? 'open' : ''}">
-        <strong id="batchCount" style="color:var(--primary);font-size:13px">已选中 \${selSet.size} 个文件</strong>
-        <button class="btn btn-sm" onclick="batchDownloadSelected()">⬇️ 下载</button>
-        <button class="btn btn-sm btn-ghost" onclick="openBatchCopyModal()">📋 复制</button>
-        <button class="btn btn-sm btn-ghost" onclick="openBatchMoveModal()">📦 移动</button>
-        <button class="btn btn-sm btn-danger" onclick="batchDeleteSelected()">🗑️ 删除</button>
-        <span class="spacer"></span>
-        <button class="btn btn-sm btn-ghost" onclick="selectAllFiles()">全选本页</button>
-        <button class="btn btn-sm btn-ghost" onclick="clearFileSelection()">取消选择</button>
-      </div>
       <table>
         <thead><tr><th>名称</th><th class="hide-sm">存储渠道</th><th class="hide-sm">大小</th><th class="hide-sm">上传时间</th><th>是否开启直链</th></tr></thead>
         <tbody>\${rows}</tbody>
@@ -1961,10 +1949,6 @@ function syncSelectionUi() {
     const id = Number(tr.getAttribute('data-fid'));
     tr.classList.toggle('selected', selSet.has(id));
   });
-  const bar = $('#batchBar');
-  const cnt = $('#batchCount');
-  if (bar) bar.classList.toggle('open', selSet.size > 0);
-  if (cnt) cnt.textContent = '已选中 ' + selSet.size + ' 个文件';
 }
 
 window.clearFileSelection = () => {
