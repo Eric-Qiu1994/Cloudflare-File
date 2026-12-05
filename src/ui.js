@@ -483,12 +483,11 @@ function renderDrive() {
             <button class="dd-item" onclick="openOfflineTasksModal()">📋 查看离线下载任务</button>
           </div>
         </div>
-        <select id="chanSel" style="width:auto;min-width:170px" onchange="S.selectedChannelId=this.value">
+        <select id="chanSel" style="width:155px;max-width:165px;font-size:12px;padding:7px 8px;height:34px;flex-shrink:0" onchange="S.selectedChannelId=this.value">
           <option value="">自动使用默认渠道</option>\${chanOptions}
         </select>
-        <div class="spacer"></div>
-        <input id="searchBox" placeholder="搜索文件名..." value="\${esc(S.search)}" style="max-width:200px">
-        <button class="btn btn-ghost" onclick="doSearch()">搜索</button>
+        <input id="searchBox" placeholder="搜索文件名..." value="\${esc(S.search)}" style="flex:1;min-width:120px;max-width:220px;font-size:13px;padding:7px 10px;height:34px">
+        <button class="btn btn-ghost" style="flex-shrink:0" onclick="doSearch()">搜索</button>
       </div>
       <div id="upStatus" class="muted" style="margin-top:8px;display:none"></div>
       <input id="fileInput" type="file" multiple style="display:none">
