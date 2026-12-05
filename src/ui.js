@@ -351,6 +351,9 @@ function renderLogin() {
           <label>密码</label><input id="lp" type="password" required autocomplete="current-password">
           <div style="margin-top:16px"><button id="loginBtn" class="btn" style="width:100%;justify-content:center" type="submit">登录</button></div>
         </form>
+        <div style="text-align:center;margin-top:12px">
+          <button type="button" class="btn btn-sm btn-ghost" style="background:transparent;color:var(--primary)" onclick="renderForgotPassword()">忘记密码？通过绑定邮箱找回</button>
+        </div>
       </div>
     </div>\`;
   $('#loginForm').onsubmit = async (e) => {
@@ -373,6 +376,144 @@ function renderLogin() {
       btn.textContent = '登录';
     }
   };
+}
+
+function startCountdown(btn, seconds = 60, idleText = '发送验证码') {
+  let left = seconds;
+  btn.disabled = true;
+  btn.textContent = left + 's 后重发';
+  const timer = setInterval(() => {
+    left--;
+    if (left <= 0 || !document.body.contains(btn)) {
+      clearInterval(timer);
+      if (document.body.contains(btn)) {
+        btn.disabled = false;
+        btn.textContent = idleText;
+      }
+    } else {
+      btn.textContent = left + 's 后重发';
+    }
+  }, 1000);
+}
+
+window.renderForgotPassword = function() {
+  $('#app').innerHTML = \`
+    <header class="grad"><div class="brand" onclick="renderLogin()">☁️ \${esc(S.siteTitle)}</div></header>
+    <div class="wrap login-box" style="max-width:420px">
+      <div class="card">
+        <h2 style="margin:0 0 6px">找回登录密码</h2>
+        <p class="muted" style="margin:0 0 14px">通过账号已绑定的邮箱接收验证码重置密码；若未绑定邮箱，请联系管理员重置。</p>
+        <form id="fpForm">
+          <div id="fpMsg" style="display:none;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px"></div>
+          <label>用户名或已绑定邮箱</label>
+          <div class="row" style="gap:8px">
+            <input id="fpAcc" required placeholder="输入用户名或邮箱" style="flex:1">
+            <button type="button" class="btn btn-ghost" id="fpSendBtn" style="flex-shrink:0">发送验证码</button>
+          </div>
+          <label>邮箱验证码（6 位数字）</label>
+          <input id="fpCode" required maxlength="6" placeholder="输入收到的 6 位验证码">
+          <label>新密码（至少 6 位）</label>
+          <input id="fpPwd" type="password" required minlength="6" autocomplete="new-password">
+          <label>确认新密码</label>
+          <input id="fpPwd2" type="password" required minlength="6" autocomplete="new-password">
+          <div style="margin-top:16px"><button id="fpSubmit" class="btn" style="width:100%;justify-content:center" type="submit">验证并重置密码</button></div>
+        </form>
+        <div style="text-align:center;margin-top:12px">
+          <button type="button" class="btn btn-sm btn-ghost" onclick="renderLogin()">返回登录</button>
+        </div>
+      </div>
+    </div>\`;
+  const showMsg = (text, ok) => {
+    const el = $('#fpMsg');
+    el.style.cssText = ok
+      ? 'display:block;background:#dcfce7;color:#15803d;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px'
+      : 'display:block;background:#fee2e2;color:#b91c1c;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px';
+    el.textContent = text;
+  };
+  $('#fpSendBtn').onclick = async () => {
+    const acc = $('#fpAcc').value.trim();
+    if (!acc) return showMsg('请先输入用户名或已绑定的邮箱', false);
+    const btn = $('#fpSendBtn');
+    btn.disabled = true; btn.textContent = '发送中...';
+    try {
+      const r = await api('/api/auth/forgot-password/send', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account: acc })
+      });
+      showMsg('验证码已发送至 ' + r.masked_email + '，15 分钟内有效', true);
+      toast('验证码已发送');
+      startCountdown(btn, 60, '发送验证码');
+    } catch (err) {
+      showMsg(err.message, false);
+      btn.disabled = false; btn.textContent = '发送验证码';
+    }
+  };
+  $('#fpForm').onsubmit = async (e) => {
+    e.preventDefault();
+    const p1 = $('#fpPwd').value, p2 = $('#fpPwd2').value;
+    if (p1 !== p2) return showMsg('两次输入的新密码不一致', false);
+    const btn = $('#fpSubmit');
+    btn.disabled = true; btn.textContent = '提交中...';
+    try {
+      await api('/api/auth/forgot-password/reset', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account: $('#fpAcc').value.trim(), code: $('#fpCode').value.trim(), new_password: p1 })
+      });
+      toast('密码已重置，请使用新密码登录');
+      renderLogin();
+    } catch (err) {
+      showMsg(err.message, false);
+      btn.disabled = false; btn.textContent = '验证并重置密码';
+    }
+  };
+};
+
+async function renderResetEmailPage(token) {
+  $('#app').innerHTML = '<header class="grad"><div class="brand">☁️ ' + esc(S.siteTitle) + '</div></header><div class="wrap login-box"><div class="card">正在验证重置邮箱链接...</div></div>';
+  try {
+    const info = await api('/api/auth/email-reset/' + encodeURIComponent(token));
+    $('#app').innerHTML = \`
+      <header class="grad"><div class="brand" onclick="location.href='/'">☁️ \${esc(S.siteTitle)}</div><a class="nav-btn" href="/" style="text-decoration:none">进入云盘</a></header>
+      <div class="wrap login-box" style="max-width:440px">
+        <div class="card" id="reCard">
+          <h2 style="margin:0 0 6px">📧 重置绑定邮箱</h2>
+          <p class="muted" style="margin:0 0 14px">账号：<strong>\${esc(info.username)}</strong> · 原邮箱：\${esc(info.masked_email)}<br>链接有效期至：\${esc(info.expires_at)} (UTC)</p>
+          <form id="reForm">
+            <div id="reMsg" style="display:none;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px"></div>
+            <label>当前登录密码（验证本人身份）</label>
+            <input id="rePwd" type="password" required autocomplete="current-password" placeholder="请输入您的当前登录密码">
+            <label>新邮箱地址</label>
+            <input id="reEmail" type="email" required placeholder="例如：new@example.com">
+            <div style="margin-top:16px"><button id="reSubmit" class="btn" style="width:100%;justify-content:center" type="submit">验证密码并更换邮箱</button></div>
+          </form>
+        </div>
+      </div>\`;
+    $('#reForm').onsubmit = async (e) => {
+      e.preventDefault();
+      const btn = $('#reSubmit'), msg = $('#reMsg');
+      msg.style.display = 'none';
+      btn.disabled = true; btn.textContent = '验证并保存中...';
+      try {
+        const r = await api('/api/auth/email-reset/' + encodeURIComponent(token), {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ current_password: $('#rePwd').value, new_email: $('#reEmail').value.trim() })
+        });
+        $('#reCard').innerHTML = \`
+          <h2 style="margin:0 0 8px;color:var(--ok)">✅ 邮箱已更换成功</h2>
+          <p class="muted" style="margin:0 0 16px">账号 <strong>\${esc(info.username)}</strong> 的绑定邮箱已更新为：<strong>\${esc(r.email)}</strong></p>
+          <a class="btn" href="/" style="text-decoration:none">前往云盘登录</a>\`;
+        toast('邮箱更换成功');
+      } catch (err) {
+        msg.style.cssText = 'display:block;background:#fee2e2;color:#b91c1c;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px';
+        msg.textContent = err.message;
+        btn.disabled = false; btn.textContent = '验证密码并更换邮箱';
+      }
+    };
+  } catch (err) {
+    $('#app').innerHTML = \`
+      <header class="grad"><div class="brand" onclick="location.href='/'">☁️ \${esc(S.siteTitle)}</div><a class="nav-btn" href="/" style="text-decoration:none">返回首页</a></header>
+      <div class="wrap login-box"><div class="card"><h3 style="margin:0 0 8px">无法使用重置链接</h3><p class="muted">\${esc(err.message)}</p><a class="btn" href="/" style="text-decoration:none;margin-top:8px">返回登录</a></div></div>\`;
+  }
 }
 
 function renderShell(innerHtml) {
@@ -2165,8 +2306,9 @@ function renderProfile() {
 
   let tabContent = '';
   if (S.profileTab === 'info') {
+    const hasEmail = Boolean(S.user.email);
     tabContent = \`
-      <div style="max-width:520px">
+      <div style="max-width:540px">
         <h3 style="margin:0 0 12px">基本资料</h3>
         <form id="nickForm">
           <label>登录用户名（不可修改）</label>
@@ -2177,6 +2319,34 @@ function renderProfile() {
           <input id="pNick" maxlength="40" value="\${esc(S.user.nickname || '')}" placeholder="输入你的显示昵称">
           <div style="margin-top:16px"><button class="btn" type="submit">保存资料</button></div>
         </form>
+
+        <div style="border-top:1px solid var(--border);margin:22px 0 14px;padding-top:18px">
+          <h3 style="margin:0 0 8px">📧 邮箱绑定</h3>
+          \${hasEmail ? \`
+            <div style="margin-bottom:10px">当前已绑定邮箱：<strong>\${esc(S.user.email)}</strong> <span class="badge badge-on">已绑定</span></div>
+            <p class="muted" style="margin:0 0 12px">如需更换邮箱，请先向旧邮箱发送验证码；若旧邮箱已无法使用，请联系管理员在用户管理中为您生成重置邮箱链接。</p>
+            <form id="changeEmailForm">
+              <div id="emailMsg" style="display:none;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px"></div>
+              <label>旧邮箱验证码</label>
+              <div class="row" style="gap:8px">
+                <input id="chgEmailCode" required maxlength="6" placeholder="输入旧邮箱收到的 6 位验证码" style="flex:1">
+                <button type="button" class="btn btn-ghost" id="sendOldCodeBtn" style="flex-shrink:0">发送旧邮箱验证码</button>
+              </div>
+              <label>新邮箱地址</label>
+              <input id="chgEmailNew" type="email" required placeholder="输入新的邮箱地址">
+              <div style="margin-top:14px"><button class="btn" type="submit">验证并更改邮箱</button></div>
+            </form>
+          \` : \`
+            <div style="margin-bottom:10px">当前状态：<span class="muted">未绑定邮箱</span></div>
+            <p class="muted" style="margin:0 0 12px">首次绑定邮箱无需验证码，绑定后可用于登录页自助找回密码。</p>
+            <form id="bindEmailForm">
+              <div id="emailMsg" style="display:none;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px"></div>
+              <label>绑定邮箱地址</label>
+              <input id="bindEmailInput" type="email" required placeholder="例如：you@example.com">
+              <div style="margin-top:14px"><button class="btn" type="submit">立即绑定邮箱</button></div>
+            </form>
+          \`}
+        </div>
       </div>\`;
   } else if (S.profileTab === 'password') {
     tabContent = \`
@@ -2238,16 +2408,22 @@ function renderProfile() {
   } else if (S.profileTab === 'users' && isAdmin) {
     const rows = (S.adminUsers || []).map((u) => \`<tr>
       <td><strong>\${esc(u.username)}</strong>\${u.nickname ? ' <span class="muted">(' + esc(u.nickname) + ')</span>' : ''}</td>
+      <td class="hide-sm">\${u.email ? \`<span>\${esc(u.email)}</span>\` : '<span class="muted">未绑定</span>'}</td>
       <td><span class="badge">\${esc(u.role)}</span></td>
       <td>\${u.enabled ? '正常' : '已禁用'}</td>
       <td class="hide-sm muted">\${esc(u.created_at)}</td>
       <td>
-        <button class="btn btn-sm btn-ghost" onclick="toggleUser(\${u.id}, \${!u.enabled})">\${u.enabled?'禁用':'启用'}</button>
-        \${u.id !== S.user.id ? \`<button class="btn btn-sm btn-danger" onclick="delUser(\${u.id})">删除</button>\` : ''}
+        <div class="row" style="gap:6px">
+          \${!u.email && u.id !== S.user.id ? \`<button class="btn btn-sm btn-ghost" onclick="openAdminResetPwdModal(\${u.id}, '\${esc(u.username)}')">重置密码</button>\` : ''}
+          \${u.email ? \`<button class="btn btn-sm btn-ghost" onclick="genUserEmailResetLink(\${u.id}, '\${esc(u.username)}', '\${esc(u.email)}')">重置邮箱链接</button>\` : ''}
+          <button class="btn btn-sm btn-ghost" onclick="toggleUser(\${u.id}, \${!u.enabled})">\${u.enabled?'禁用':'启用'}</button>
+          \${u.id !== S.user.id ? \`<button class="btn btn-sm btn-danger" onclick="delUser(\${u.id})">删除</button>\` : ''}
+        </div>
       </td>
     </tr>\`).join('');
     tabContent = \`<div class="row" style="margin-bottom:12px"><h3 style="margin:0">用户管理</h3><span class="spacer"></span><button class="btn" onclick="openAddUserModal()">+ 新增用户</button></div>
-      <table><thead><tr><th>用户名 / 昵称</th><th>角色</th><th>状态</th><th class="hide-sm">创建时间</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table>\`;
+      <p class="muted" style="margin:0 0 12px">未绑定邮箱的用户可由管理员直接重置密码；已绑定邮箱但旧邮箱失效的用户，可生成「重置邮箱链接」交由用户验证当前密码后自行更换邮箱。</p>
+      <table><thead><tr><th>用户名 / 昵称</th><th class="hide-sm">绑定邮箱</th><th>角色</th><th>状态</th><th class="hide-sm">创建时间</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table>\`;
   } else if (S.profileTab === 'api' && isAdmin) {
     const cfg = S.adminSettings || {};
     const apiUrl = location.origin + '/api.php';
@@ -2277,6 +2453,8 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
   } else if (S.profileTab === 'settings' && isAdmin) {
     const cfg = S.adminSettings || {};
     const backupOn = cfg.backup_enabled !== '0';
+    const smtpOn = cfg.smtp_enabled === '1';
+    const smtpSec = cfg.smtp_secure || 'ssl';
     tabContent = \`<h3 style="margin:0 0 12px">系统基础设置</h3>
       <form id="sysCfgForm" style="max-width:640px">
         <label>站点名称</label><input id="cTitle" value="\${esc(cfg.site_title||'')}">
@@ -2287,9 +2465,42 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
         <label style="display:flex;align-items:center;gap:8px;margin-top:14px"><input id="cBackupEnabled" type="checkbox" style="width:auto" \${backupOn?'checked':''}> 开启数据备份与恢复功能</label>
         <div style="margin-top:14px"><button class="btn" type="submit">保存系统设置</button></div>
       </form>
+
+      <div style="border-top:1px solid var(--border);margin:22px 0 16px;padding-top:18px;max-width:640px">
+        <h3 style="margin:0 0 8px">📧 SMTP 邮件设置</h3>
+        <p class="muted" style="margin:0 0 12px">用于找回密码和更改绑定邮箱验证码发送。Cloudflare Workers 默认禁用 25 端口，请使用 465 (SSL/TLS) 或 587 (STARTTLS) 及邮箱授权码。</p>
+        <form id="smtpCfgForm">
+          <label style="display:flex;align-items:center;gap:8px;margin-top:4px"><input id="cSmtpEnabled" type="checkbox" style="width:auto" \${smtpOn?'checked':''}> 启用 SMTP 邮件服务</label>
+          <div class="row">
+            <div style="flex:2"><label>SMTP 服务器地址</label><input id="cSmtpHost" value="\${esc(cfg.smtp_host||'')}" placeholder="例如：smtp.qq.com / smtp.gmail.com"></div>
+            <div style="width:110px"><label>端口</label><input id="cSmtpPort" type="number" min="1" max="65535" value="\${esc(cfg.smtp_port||'465')}"></div>
+            <div style="width:155px"><label>加密方式</label>
+              <select id="cSmtpSecure">
+                <option value="ssl" \${smtpSec==='ssl'?'selected':''}>SSL/TLS (465)</option>
+                <option value="starttls" \${smtpSec==='starttls'?'selected':''}>STARTTLS (587)</option>
+                <option value="none" \${smtpSec==='none'?'selected':''}>无加密</option>
+              </select>
+            </div>
+          </div>
+          <div class="row">
+            <div style="flex:1"><label>SMTP 用户名（通常为发件邮箱）</label><input id="cSmtpUser" value="\${esc(cfg.smtp_user||'')}" placeholder="you@qq.com"></div>
+            <div style="flex:1"><label>SMTP 密码 / 授权码</label><input id="cSmtpPass" type="password" placeholder="\${cfg.smtp_pass ? '已配置，留空保持不变' : '请输入邮箱授权码或密码'}"></div>
+          </div>
+          <div class="row">
+            <div style="flex:1"><label>发件人邮箱（留空同用户名）</label><input id="cSmtpFrom" value="\${esc(cfg.smtp_from||'')}" placeholder="可选"></div>
+            <div style="flex:1"><label>发件人名称（留空同站点名称）</label><input id="cSmtpFromName" value="\${esc(cfg.smtp_from_name||'')}" placeholder="可选"></div>
+          </div>
+          <div class="row" style="margin-top:14px;gap:10px">
+            <button class="btn" type="submit">保存 SMTP 设置</button>
+            <input id="cSmtpTestTo" type="email" placeholder="输入测试收件邮箱..." style="flex:1;min-width:180px">
+            <button type="button" class="btn btn-ghost" id="smtpTestBtn">发送测试邮件</button>
+          </div>
+        </form>
+      </div>
+
       <div style="border-top:1px solid var(--border);margin:22px 0 16px;padding-top:18px;max-width:640px">
         <h3 style="margin:0 0 8px">💾 全量数据备份与恢复</h3>
-        <p class="muted" style="margin:0 0 14px">备份内容包含：全部系统与 API 设置、用户账号、多渠道完整配置、目录结构、所有文件原名与存储渠道文件 Key 的对应关系、直链开关与分享记录（含敏感密钥，请妥善保管备份文件）。</p>
+        <p class="muted" style="margin:0 0 14px">备份内容包含：全部系统与 API/SMTP 设置、用户账号及绑定邮箱、多渠道完整配置、目录结构、所有文件原名与存储渠道文件 Key 的对应关系、直链开关与分享记录（含敏感密钥，请妥善保管备份文件）。</p>
         \${backupOn ? \`
           <div class="row" style="gap:10px;margin-bottom:12px">
             <a class="btn" href="/api/admin/backup/export" style="text-decoration:none">⬇️ 导出全量备份 (.json)</a>
@@ -2339,6 +2550,59 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
         renderProfile();
       } catch (err) { toast(err.message); }
     };
+    const showEmailMsg = (text, ok) => {
+      const el = $('#emailMsg');
+      if (!el) return;
+      el.style.cssText = ok
+        ? 'display:block;background:#dcfce7;color:#15803d;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px'
+        : 'display:block;background:#fee2e2;color:#b91c1c;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px';
+      el.textContent = text;
+    };
+    const bindForm = $('#bindEmailForm');
+    if (bindForm) {
+      bindForm.onsubmit = async (e) => {
+        e.preventDefault();
+        try {
+          const r = await api('/api/profile/email/bind', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email: $('#bindEmailInput').value.trim() })
+          });
+          S.user = r.user;
+          toast('邮箱绑定成功');
+          renderProfile();
+        } catch (err) { showEmailMsg(err.message, false); }
+      };
+    }
+    const sendOldBtn = $('#sendOldCodeBtn');
+    if (sendOldBtn) {
+      sendOldBtn.onclick = async () => {
+        sendOldBtn.disabled = true; sendOldBtn.textContent = '发送中...';
+        try {
+          const r = await api('/api/profile/email/send-code', { method: 'POST' });
+          showEmailMsg('验证码已发送至旧邮箱 ' + r.masked_email + '，15 分钟内有效', true);
+          toast('旧邮箱验证码已发送');
+          startCountdown(sendOldBtn, 60, '发送旧邮箱验证码');
+        } catch (err) {
+          showEmailMsg(err.message, false);
+          sendOldBtn.disabled = false; sendOldBtn.textContent = '发送旧邮箱验证码';
+        }
+      };
+    }
+    const chgForm = $('#changeEmailForm');
+    if (chgForm) {
+      chgForm.onsubmit = async (e) => {
+        e.preventDefault();
+        try {
+          const r = await api('/api/profile/email/change', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ code: $('#chgEmailCode').value.trim(), new_email: $('#chgEmailNew').value.trim() })
+          });
+          S.user = r.user;
+          toast('邮箱已成功更改');
+          renderProfile();
+        } catch (err) { showEmailMsg(err.message, false); }
+      };
+    }
   } else if (S.profileTab === 'password') {
     $('#pwdForm').onsubmit = async (e) => {
       e.preventDefault();
@@ -2400,6 +2664,45 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
         loadProfile();
       } catch (err) { toast(err.message); }
     };
+    const smtpForm = $('#smtpCfgForm');
+    if (smtpForm) {
+      smtpForm.onsubmit = async (e) => {
+        e.preventDefault();
+        try {
+          await api('/api/admin/settings', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              smtp_enabled: $('#cSmtpEnabled').checked,
+              smtp_host: $('#cSmtpHost').value.trim(),
+              smtp_port: Number($('#cSmtpPort').value),
+              smtp_secure: $('#cSmtpSecure').value,
+              smtp_user: $('#cSmtpUser').value.trim(),
+              smtp_pass: $('#cSmtpPass').value,
+              smtp_from: $('#cSmtpFrom').value.trim(),
+              smtp_from_name: $('#cSmtpFromName').value.trim()
+            })
+          });
+          toast('SMTP 设置已保存');
+          loadProfile();
+        } catch (err) { toast(err.message); }
+      };
+    }
+    const smtpTestBtn = $('#smtpTestBtn');
+    if (smtpTestBtn) {
+      smtpTestBtn.onclick = async () => {
+        const to = $('#cSmtpTestTo').value.trim();
+        if (!to) return toast('请先输入测试收件邮箱');
+        smtpTestBtn.disabled = true; smtpTestBtn.textContent = '发送中...';
+        try {
+          const r = await api('/api/admin/smtp/test', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ to })
+          });
+          toast(r.message || '测试邮件已发送');
+        } catch (err) { toast(err.message); }
+        smtpTestBtn.disabled = false; smtpTestBtn.textContent = '发送测试邮件';
+      };
+    }
     const ri = $('#restoreFileInput');
     if (ri) {
       ri.onchange = async () => {
@@ -2665,6 +2968,51 @@ window.openAddUserModal = () => {
     } catch (e) { toast(e.message); }
   };
 };
+window.openAdminResetPwdModal = (id, username) => {
+  openModal(\`
+    <h3 style="margin:0 0 10px">🔑 重置用户密码：\${esc(username)}</h3>
+    <p class="muted" style="margin:0 0 10px">该用户未绑定邮箱，管理员可直接为其设置新密码。</p>
+    <label>新密码（至少 6 位）</label>
+    <input id="arpNew" type="password" minlength="6" placeholder="请输入新密码">
+    <label>确认新密码</label>
+    <input id="arpNew2" type="password" minlength="6" placeholder="请再次输入新密码">
+    <div class="row" style="margin-top:16px;justify-content:flex-end">
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn" id="arpSave">确认重置</button>
+    </div>
+  \`);
+  $('#arpSave').onclick = async () => {
+    const p1 = $('#arpNew').value, p2 = $('#arpNew2').value;
+    if (p1.length < 6) return toast('新密码长度至少 6 位');
+    if (p1 !== p2) return toast('两次输入的密码不一致');
+    try {
+      await api('/api/admin/users/' + id + '/reset-password', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ new_password: p1 })
+      });
+      closeModal();
+      toast('密码已重置');
+    } catch (e) { toast(e.message); }
+  };
+};
+
+window.genUserEmailResetLink = async (id, username, email) => {
+  try {
+    const r = await api('/api/admin/users/' + id + '/email-reset-link', { method: 'POST' });
+    const fullUrl = location.origin + r.reset_url;
+    openModal(\`
+      <h3 style="margin:0 0 10px">🔗 已生成重置邮箱链接</h3>
+      <p class="muted" style="margin:0 0 12px">用户：<strong>\${esc(username)}</strong>（原邮箱：\${esc(email)}）<br>请将下方一次性链接发送给该用户，用户打开链接并验证<strong>当前登录密码</strong>后即可更换新邮箱。有效期至：\${esc(r.expires_at)} (UTC)</p>
+      <div class="stat" style="word-break:break-all;font-size:13px"><a href="\${fullUrl}" target="_blank">\${esc(fullUrl)}</a></div>
+      <div class="row" style="margin-top:16px;justify-content:flex-end">
+        <button class="btn btn-ghost" onclick="closeModal()">关闭</button>
+        <button class="btn" onclick="copyText('\${esc(fullUrl)}')">复制链接</button>
+      </div>
+    \`);
+    toast('重置邮箱链接已生成');
+  } catch (e) { toast(e.message); }
+};
+
 window.toggleUser = async (id, enabled) => {
   try { await api('/api/admin/users/' + id, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ enabled }) }); toast('已更新'); loadAdmin(); } catch (e) { toast(e.message); }
 };
@@ -2693,6 +3041,8 @@ window.doLogout = async () => {
 async function boot(render = true) {
   const shareMatch = location.pathname.match(/^\\/s\\/([A-Za-z0-9_-]+)$/);
   if (shareMatch) return renderPublicShare(shareMatch[1]);
+  const resetEmailMatch = location.pathname.match(/^\\/reset-email\\/([a-fA-F0-9]{16,64})$/);
+  if (resetEmailMatch) return renderResetEmailPage(resetEmailMatch[1]);
   const me = await api('/api/auth/me');
   S.siteTitle = me.site_title || S.siteTitle;
   document.title = S.siteTitle;

@@ -7,6 +7,7 @@ const SCHEMA_STATEMENTS = [
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     username TEXT NOT NULL UNIQUE,
     nickname TEXT NOT NULL DEFAULT '',
+    email TEXT NOT NULL DEFAULT '',
     password_hash TEXT NOT NULL,
     role TEXT NOT NULL DEFAULT 'user',
     enabled INTEGER NOT NULL DEFAULT 1,
@@ -100,6 +101,17 @@ const SCHEMA_STATEMENTS = [
     item_id TEXT NOT NULL DEFAULT '',
     PRIMARY KEY (session_id, part_number)
   )`,
+  `CREATE TABLE IF NOT EXISTS email_tokens (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    user_id INTEGER NOT NULL,
+    purpose TEXT NOT NULL,
+    email TEXT NOT NULL DEFAULT '',
+    code TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used INTEGER NOT NULL DEFAULT 0,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+  )`,
 ];
 
 export function resetSchemaCache() {
@@ -118,6 +130,7 @@ export async function ensureInitialized(env) {
   // Idempotent migrations for existing deployments
   for (const alterSql of [
     "ALTER TABLE users ADD COLUMN nickname TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''",
     'ALTER TABLE files ADD COLUMN direct_enabled INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE shares ADD COLUMN folder_id INTEGER',
   ]) {
@@ -151,6 +164,14 @@ export async function ensureInitialized(env) {
     ['backup_enabled', '1'],
     ['editable_ext', 'txt,md,json,yml,yaml,xml,csv,ini,conf,cfg,env,key,log,toml'],
     ['site_title', env.SITE_TITLE || 'Cloudflare-File 私有云盘'],
+    ['smtp_enabled', '0'],
+    ['smtp_host', ''],
+    ['smtp_port', '465'],
+    ['smtp_secure', 'ssl'],
+    ['smtp_user', ''],
+    ['smtp_pass', ''],
+    ['smtp_from', ''],
+    ['smtp_from_name', ''],
   ];
   for (const [k, v] of defaults) {
     await db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)').bind(k, v).run();

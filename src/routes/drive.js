@@ -1,4 +1,5 @@
 import { getAllSettings, getSetting, setSetting } from '../db.js';
+import { isValidEmail, maskEmail, sendMail } from '../mailer.js';
 import { commitLfsFile, initLfsUpload } from '../storage/huggingface.js';
 import {
   abortResumableUpload as abortGDriveSession,
@@ -67,7 +68,7 @@ export async function getCurrentUser(request, env) {
   const payload = await verifyToken(token, sessionSecret(env));
   if (!payload?.uid) return null;
   const user = await env.DB
-    .prepare('SELECT id, username, nickname, role, enabled, created_at FROM users WHERE id = ?')
+    .prepare('SELECT id, username, nickname, email, role, enabled, created_at FROM users WHERE id = ?')
     .bind(payload.uid)
     .first();
   if (!user || Number(user.enabled) !== 1) return null;
@@ -75,6 +76,7 @@ export async function getCurrentUser(request, env) {
     id: Number(user.id),
     username: user.username,
     nickname: user.nickname || '',
+    email: user.email || '',
     role: user.role,
     enabled: true,
     created_at: user.created_at,
@@ -101,6 +103,25 @@ function computeExpiry(expiresIn) {
 function isExpired(expiresAt) {
   if (!expiresAt) return false;
   return new Date(expiresAt.replace(' ', 'T') + 'Z').getTime() < Date.now();
+}
+
+function futureIso(ms) {
+  return new Date(Date.now() + ms).toISOString().replace('T', ' ').slice(0, 19);
+}
+
+function generateNumericCode(len = 6) {
+  const bytes = new Uint8Array(len);
+  crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < len; i++) out += String(bytes[i] % 10);
+  return out;
+}
+
+function maskAdminSettings(settings) {
+  return {
+    ...settings,
+    smtp_pass: settings.smtp_pass ? '********' : '',
+  };
 }
 
 async function getFolderBreadcrumbs(db, folderId) {
@@ -226,7 +247,7 @@ export async function handleApiRoute(request, env, url) {
       {
         ok: true,
         token,
-        user: { id: Number(row.id), username: row.username, nickname: row.nickname || '', role: row.role },
+        user: { id: Number(row.id), username: row.username, nickname: row.nickname || '', email: row.email || '', role: row.role },
       },
       200,
       { 'Set-Cookie': makeSessionCookie(token, 86400 * 7, isHttps) }
@@ -240,7 +261,8 @@ export async function handleApiRoute(request, env, url) {
   if (path === '/api/auth/me' && method === 'GET') {
     const user = await getCurrentUser(request, env);
     const siteTitle = await getSetting(db, 'site_title', env.SITE_TITLE || 'Cloudflare-File 私有云盘');
-    if (!user) return jsonResponse({ ok: true, authenticated: false, site_title: siteTitle });
+    const smtpEnabled = (await getSetting(db, 'smtp_enabled', '0')) === '1';
+    if (!user) return jsonResponse({ ok: true, authenticated: false, site_title: siteTitle, smtp_enabled: smtpEnabled });
     const editableRaw = await getSetting(db, 'editable_ext', 'txt,md,json,yml,yaml,xml,csv,ini,conf,cfg,env,key,log,toml');
     const editableExt = editableRaw.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
     const onedriveChunkMb = Math.max(5, Math.min(60, Number(await getSetting(db, 'onedrive_chunk_mb', '30')) || 30));
@@ -252,6 +274,7 @@ export async function handleApiRoute(request, env, url) {
       authenticated: true,
       user,
       site_title: siteTitle,
+      smtp_enabled: smtpEnabled,
       editable_ext: editableExt,
       onedrive_chunk_mb: onedriveChunkMb,
       channels: (channels || []).map((c) => ({
@@ -261,6 +284,135 @@ export async function handleApiRoute(request, env, url) {
         is_default: Number(c.is_default) === 1,
       })),
     });
+  }
+
+  async function getSendCooldownSeconds(userId, purpose) {
+    const latest = await db
+      .prepare('SELECT created_at FROM email_tokens WHERE user_id = ? AND purpose = ? ORDER BY id DESC LIMIT 1')
+      .bind(userId, purpose)
+      .first();
+    if (!latest?.created_at) return 0;
+    const elapsed = Math.floor((Date.now() - new Date(latest.created_at.replace(' ', 'T') + 'Z').getTime()) / 1000);
+    return elapsed >= 0 && elapsed < 60 ? 60 - elapsed : 0;
+  }
+
+  // Forgot password via bound email (public)
+  if (path === '/api/auth/forgot-password/send' && method === 'POST') {
+    const body = await readJson(request);
+    const account = String(body?.account || '').trim();
+    if (!account) return jsonResponse({ ok: false, error: '请输入用户名或已绑定的邮箱' }, 400);
+    const row = await db
+      .prepare('SELECT * FROM users WHERE username = ? OR LOWER(email) = ?')
+      .bind(account, account.toLowerCase())
+      .first();
+    if (!row || Number(row.enabled) !== 1) {
+      return jsonResponse({ ok: false, error: '未找到该可用账号' }, 404);
+    }
+    if (!row.email) {
+      return jsonResponse({ ok: false, error: '该账号尚未绑定邮箱，请联系管理员重置密码' }, 400);
+    }
+    const waitSec = await getSendCooldownSeconds(Number(row.id), 'reset_password');
+    if (waitSec > 0) {
+      return jsonResponse({ ok: false, error: `发送过于频繁，请 ${waitSec} 秒后再试` }, 429);
+    }
+    const code = generateNumericCode(6);
+    const siteTitle = await getSetting(db, 'site_title', env.SITE_TITLE || 'Cloudflare-File 私有云盘');
+    try {
+      await sendMail({
+        db,
+        env,
+        to: row.email,
+        subject: `[${siteTitle}] 找回密码验证码`,
+        html: `<p>您好，<strong>${row.username}</strong>：</p><p>您正在申请找回登录密码，本次验证码为：</p><p style="font-size:26px;font-weight:700;letter-spacing:4px;color:#4f46e5">${code}</p><p>验证码 15 分钟内有效，如非本人操作请忽略此邮件。</p>`,
+      });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message || '邮件发送失败' }, 502);
+    }
+    await db
+      .prepare('INSERT INTO email_tokens (user_id, purpose, email, code, expires_at, used, attempts, created_at) VALUES (?, ?, ?, ?, ?, 0, 0, ?)')
+      .bind(Number(row.id), 'reset_password', row.email, code, futureIso(15 * 60 * 1000), nowIso())
+      .run();
+    return jsonResponse({ ok: true, masked_email: maskEmail(row.email) });
+  }
+
+  if (path === '/api/auth/forgot-password/reset' && method === 'POST') {
+    const body = await readJson(request);
+    const account = String(body?.account || '').trim();
+    const code = String(body?.code || '').trim();
+    const newPassword = String(body?.new_password || '');
+    if (!account || !code || newPassword.length < 6) {
+      return jsonResponse({ ok: false, error: '请填写账号、验证码，且新密码至少 6 位' }, 400);
+    }
+    const row = await db
+      .prepare('SELECT * FROM users WHERE username = ? OR LOWER(email) = ?')
+      .bind(account, account.toLowerCase())
+      .first();
+    if (!row || Number(row.enabled) !== 1 || !row.email) {
+      return jsonResponse({ ok: false, error: '账号无效或未绑定邮箱' }, 400);
+    }
+    const tok = await db
+      .prepare("SELECT * FROM email_tokens WHERE user_id = ? AND purpose = 'reset_password' AND used = 0 ORDER BY id DESC LIMIT 1")
+      .bind(Number(row.id))
+      .first();
+    if (!tok || isExpired(tok.expires_at)) {
+      return jsonResponse({ ok: false, error: '验证码不存在或已过期，请重新发送' }, 400);
+    }
+    if (Number(tok.attempts || 0) >= 5) {
+      return jsonResponse({ ok: false, error: '验证码尝试次数过多，请重新发送' }, 429);
+    }
+    if (!timingSafeEqual(code, String(tok.code))) {
+      await db.prepare('UPDATE email_tokens SET attempts = attempts + 1 WHERE id = ?').bind(tok.id).run();
+      return jsonResponse({ ok: false, error: '验证码错误' }, 400);
+    }
+    const nextHash = await hashPassword(newPassword);
+    await db.prepare('UPDATE email_tokens SET used = 1 WHERE id = ?').bind(tok.id).run();
+    await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(nextHash, Number(row.id)).run();
+    return jsonResponse({ ok: true });
+  }
+
+  // Admin-issued reset-email link (public, verifies user's current password)
+  const emailResetMatch = path.match(/^\/api\/auth\/email-reset\/([a-fA-F0-9]{16,64})$/);
+  if (emailResetMatch) {
+    const resetToken = emailResetMatch[1];
+    const tok = await db
+      .prepare("SELECT * FROM email_tokens WHERE purpose = 'admin_email_reset' AND code = ? AND used = 0")
+      .bind(resetToken)
+      .first();
+    if (!tok) return jsonResponse({ ok: false, error: '重置邮箱链接不存在或已被使用' }, 404);
+    if (isExpired(tok.expires_at)) return jsonResponse({ ok: false, error: '重置邮箱链接已过期，请联系管理员重新生成' }, 410);
+    const targetUser = await db.prepare('SELECT * FROM users WHERE id = ?').bind(Number(tok.user_id)).first();
+    if (!targetUser || Number(targetUser.enabled) !== 1) {
+      return jsonResponse({ ok: false, error: '目标用户不存在或已被禁用' }, 404);
+    }
+
+    if (method === 'GET') {
+      return jsonResponse({
+        ok: true,
+        username: targetUser.username,
+        masked_email: maskEmail(targetUser.email || ''),
+        expires_at: tok.expires_at,
+      });
+    }
+
+    if (method === 'POST') {
+      const body = await readJson(request);
+      const currentPassword = String(body?.current_password || '');
+      const newEmail = String(body?.new_email || '').trim().toLowerCase();
+      if (!currentPassword) return jsonResponse({ ok: false, error: '请输入当前登录密码进行身份验证' }, 400);
+      if (!isValidEmail(newEmail)) return jsonResponse({ ok: false, error: '请输入有效的新邮箱地址' }, 400);
+      if (!(await verifyPassword(currentPassword, targetUser.password_hash))) {
+        return jsonResponse({ ok: false, error: '当前登录密码错误，无法修改邮箱' }, 403);
+      }
+      const dup = await db
+        .prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id != ?')
+        .bind(newEmail, Number(targetUser.id))
+        .first();
+      if (dup) return jsonResponse({ ok: false, error: '该邮箱已被其他账号绑定' }, 409);
+
+      await db.prepare('UPDATE users SET email = ? WHERE id = ?').bind(newEmail, Number(targetUser.id)).run();
+      await db.prepare('UPDATE email_tokens SET used = 1 WHERE id = ?').bind(tok.id).run();
+      return jsonResponse({ ok: true, email: newEmail });
+    }
   }
 
   async function getHiddenChannelIds() {
@@ -536,6 +688,81 @@ export async function handleApiRoute(request, env, url) {
     const nextHash = await hashPassword(newPassword);
     await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(nextHash, user.id).run();
     return jsonResponse({ ok: true });
+  }
+
+  // First-time email binding (no verification code required)
+  if (path === '/api/profile/email/bind' && method === 'POST') {
+    const body = await readJson(request);
+    const email = String(body?.email || '').trim().toLowerCase();
+    if (!isValidEmail(email)) return jsonResponse({ ok: false, error: '请输入有效的邮箱地址' }, 400);
+    const cur = await db.prepare('SELECT email FROM users WHERE id = ?').bind(user.id).first();
+    if (cur?.email) {
+      return jsonResponse({ ok: false, error: '您已绑定邮箱，修改邮箱需先验证旧邮箱验证码' }, 400);
+    }
+    const dup = await db.prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id != ?').bind(email, user.id).first();
+    if (dup) return jsonResponse({ ok: false, error: '该邮箱已被其他账号绑定' }, 409);
+    await db.prepare('UPDATE users SET email = ? WHERE id = ?').bind(email, user.id).run();
+    return jsonResponse({ ok: true, user: { ...user, email } });
+  }
+
+  // Send verification code to OLD email before changing email
+  if (path === '/api/profile/email/send-code' && method === 'POST') {
+    const cur = await db.prepare('SELECT username, email FROM users WHERE id = ?').bind(user.id).first();
+    if (!cur?.email) return jsonResponse({ ok: false, error: '您尚未绑定邮箱，可直接绑定无需验证码' }, 400);
+    const waitSec = await getSendCooldownSeconds(user.id, 'change_email');
+    if (waitSec > 0) return jsonResponse({ ok: false, error: `发送过于频繁，请 ${waitSec} 秒后再试` }, 429);
+    const code = generateNumericCode(6);
+    const siteTitle = await getSetting(db, 'site_title', env.SITE_TITLE || 'Cloudflare-File 私有云盘');
+    try {
+      await sendMail({
+        db,
+        env,
+        to: cur.email,
+        subject: `[${siteTitle}] 更改绑定邮箱验证码`,
+        html: `<p>您好，<strong>${cur.username}</strong>：</p><p>您正在申请更改绑定邮箱，旧邮箱验证码为：</p><p style="font-size:26px;font-weight:700;letter-spacing:4px;color:#4f46e5">${code}</p><p>验证码 15 分钟内有效，如非本人操作请忽略此邮件。</p>`,
+      });
+    } catch (err) {
+      return jsonResponse({ ok: false, error: err.message || '验证码发送失败' }, 502);
+    }
+    await db
+      .prepare('INSERT INTO email_tokens (user_id, purpose, email, code, expires_at, used, attempts, created_at) VALUES (?, ?, ?, ?, ?, 0, 0, ?)')
+      .bind(user.id, 'change_email', cur.email, code, futureIso(15 * 60 * 1000), nowIso())
+      .run();
+    return jsonResponse({ ok: true, masked_email: maskEmail(cur.email) });
+  }
+
+  // Change email after verifying old-email code
+  if (path === '/api/profile/email/change' && method === 'POST') {
+    const body = await readJson(request);
+    const code = String(body?.code || '').trim();
+    const newEmail = String(body?.new_email || '').trim().toLowerCase();
+    if (!code) return jsonResponse({ ok: false, error: '请输入旧邮箱收到的验证码' }, 400);
+    if (!isValidEmail(newEmail)) return jsonResponse({ ok: false, error: '请输入有效的新邮箱地址' }, 400);
+    const cur = await db.prepare('SELECT email FROM users WHERE id = ?').bind(user.id).first();
+    if (!cur?.email) return jsonResponse({ ok: false, error: '您尚未绑定邮箱' }, 400);
+    if (cur.email.toLowerCase() === newEmail) {
+      return jsonResponse({ ok: false, error: '新邮箱不能与当前邮箱相同' }, 400);
+    }
+    const dup = await db.prepare('SELECT id FROM users WHERE LOWER(email) = ? AND id != ?').bind(newEmail, user.id).first();
+    if (dup) return jsonResponse({ ok: false, error: '该邮箱已被其他账号绑定' }, 409);
+
+    const tok = await db
+      .prepare("SELECT * FROM email_tokens WHERE user_id = ? AND purpose = 'change_email' AND email = ? AND used = 0 ORDER BY id DESC LIMIT 1")
+      .bind(user.id, cur.email)
+      .first();
+    if (!tok || isExpired(tok.expires_at)) {
+      return jsonResponse({ ok: false, error: '旧邮箱验证码不存在或已过期，请重新发送' }, 400);
+    }
+    if (Number(tok.attempts || 0) >= 5) {
+      return jsonResponse({ ok: false, error: '验证码尝试次数过多，请重新发送' }, 429);
+    }
+    if (!timingSafeEqual(code, String(tok.code))) {
+      await db.prepare('UPDATE email_tokens SET attempts = attempts + 1 WHERE id = ?').bind(tok.id).run();
+      return jsonResponse({ ok: false, error: '旧邮箱验证码错误' }, 400);
+    }
+    await db.prepare('UPDATE email_tokens SET used = 1 WHERE id = ?').bind(tok.id).run();
+    await db.prepare('UPDATE users SET email = ? WHERE id = ?').bind(newEmail, user.id).run();
+    return jsonResponse({ ok: true, user: { ...user, email: newEmail } });
   }
 
   // Folders
@@ -2099,11 +2326,17 @@ export async function handleApiRoute(request, env, url) {
     // Users CRUD
     if (path === '/api/admin/users' && method === 'GET') {
       const { results } = await db
-        .prepare('SELECT id, username, nickname, role, enabled, created_at FROM users ORDER BY id ASC')
+        .prepare('SELECT id, username, nickname, email, role, enabled, created_at FROM users ORDER BY id ASC')
         .all();
       return jsonResponse({
         ok: true,
-        users: (results || []).map((u) => ({ ...u, id: Number(u.id), nickname: u.nickname || '', enabled: Number(u.enabled) === 1 })),
+        users: (results || []).map((u) => ({
+          ...u,
+          id: Number(u.id),
+          nickname: u.nickname || '',
+          email: u.email || '',
+          enabled: Number(u.enabled) === 1,
+        })),
       });
     }
 
@@ -2124,6 +2357,50 @@ export async function handleApiRoute(request, env, url) {
         .bind(username, passwordHash, role, nowIso())
         .run();
       return jsonResponse({ ok: true, id: Number(res.meta?.last_row_id || 0), username, role }, 201);
+    }
+
+    const userActionMatch = path.match(/^\/api\/admin\/users\/(\d+)\/(reset-password|email-reset-link)$/);
+    if (userActionMatch && method === 'POST') {
+      const uid = Number(userActionMatch[1]);
+      const action = userActionMatch[2];
+      const existing = await db.prepare('SELECT * FROM users WHERE id = ?').bind(uid).first();
+      if (!existing) return jsonResponse({ ok: false, error: '用户不存在' }, 404);
+
+      if (action === 'reset-password') {
+        if (existing.email) {
+          return jsonResponse({ ok: false, error: '该用户已绑定邮箱，请引导用户通过登录页「找回密码」自行重置' }, 400);
+        }
+        const body = await readJson(request);
+        const newPassword = String(body?.new_password || '');
+        if (newPassword.length < 6) {
+          return jsonResponse({ ok: false, error: '新密码长度至少 6 位' }, 400);
+        }
+        const nextHash = await hashPassword(newPassword);
+        await db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').bind(nextHash, uid).run();
+        return jsonResponse({ ok: true });
+      }
+
+      if (action === 'email-reset-link') {
+        if (!existing.email) {
+          return jsonResponse({ ok: false, error: '该用户尚未绑定邮箱，可直接登录在「基本资料」中绑定' }, 400);
+        }
+        await db
+          .prepare("UPDATE email_tokens SET used = 1 WHERE user_id = ? AND purpose = 'admin_email_reset' AND used = 0")
+          .bind(uid)
+          .run();
+        const resetToken = randomHex(16);
+        const expiresAt = futureIso(24 * 60 * 60 * 1000);
+        await db
+          .prepare('INSERT INTO email_tokens (user_id, purpose, email, code, expires_at, used, attempts, created_at) VALUES (?, ?, ?, ?, ?, 0, 0, ?)')
+          .bind(uid, 'admin_email_reset', existing.email, resetToken, expiresAt, nowIso())
+          .run();
+        return jsonResponse({
+          ok: true,
+          token: resetToken,
+          reset_url: `/reset-email/${resetToken}`,
+          expires_at: expiresAt,
+        });
+      }
     }
 
     const userMatch = path.match(/^\/api\/admin\/users\/(\d+)$/);
@@ -2244,10 +2521,29 @@ export async function handleApiRoute(request, env, url) {
       }
     }
 
-    // Settings (update-file compatible API settings + site title)
+    // Settings (update-file compatible API settings + site title + SMTP)
     if (path === '/api/admin/settings' && method === 'GET') {
       const settings = await getAllSettings(db);
-      return jsonResponse({ ok: true, settings });
+      return jsonResponse({ ok: true, settings: maskAdminSettings(settings) });
+    }
+
+    if (path === '/api/admin/smtp/test' && method === 'POST') {
+      const body = await readJson(request);
+      const to = String(body?.to || '').trim();
+      if (!isValidEmail(to)) return jsonResponse({ ok: false, error: '请输入有效的测试收件邮箱' }, 400);
+      const siteTitle = await getSetting(db, 'site_title', env.SITE_TITLE || 'Cloudflare-File 私有云盘');
+      try {
+        await sendMail({
+          db,
+          env,
+          to,
+          subject: `[${siteTitle}] SMTP 测试邮件`,
+          html: `<p>这是一封来自 <strong>${siteTitle}</strong> 的 SMTP 测试邮件。</p><p>如果您收到此邮件，说明 SMTP 邮件发送配置已正常工作。</p><p>发送时间：${nowIso()} UTC</p>`,
+        });
+        return jsonResponse({ ok: true, message: `测试邮件已发送至 ${to}` });
+      } catch (err) {
+        return jsonResponse({ ok: false, error: err.message || '测试邮件发送失败' }, 400);
+      }
     }
 
     if (path === '/api/admin/settings' && method === 'PUT') {
@@ -2287,7 +2583,36 @@ export async function handleApiRoute(request, env, url) {
       if (body?.site_title !== undefined) {
         await setSetting(db, 'site_title', String(body.site_title).trim() || 'Cloudflare-File 私有云盘');
       }
-      return jsonResponse({ ok: true, settings: await getAllSettings(db) });
+      if (body?.smtp_enabled !== undefined) {
+        await setSetting(db, 'smtp_enabled', body.smtp_enabled ? '1' : '0');
+      }
+      if (body?.smtp_host !== undefined) {
+        await setSetting(db, 'smtp_host', String(body.smtp_host).trim());
+      }
+      if (body?.smtp_port !== undefined) {
+        const p = Math.max(1, Math.min(65535, Math.floor(Number(body.smtp_port) || 465)));
+        await setSetting(db, 'smtp_port', String(p));
+      }
+      if (body?.smtp_secure !== undefined) {
+        const sec = ['ssl', 'starttls', 'none'].includes(body.smtp_secure) ? body.smtp_secure : 'ssl';
+        await setSetting(db, 'smtp_secure', sec);
+      }
+      if (body?.smtp_user !== undefined) {
+        await setSetting(db, 'smtp_user', String(body.smtp_user).trim());
+      }
+      if (body?.smtp_pass !== undefined) {
+        const sp = String(body.smtp_pass);
+        if (sp && !sp.includes('****')) {
+          await setSetting(db, 'smtp_pass', sp);
+        }
+      }
+      if (body?.smtp_from !== undefined) {
+        await setSetting(db, 'smtp_from', String(body.smtp_from).trim());
+      }
+      if (body?.smtp_from_name !== undefined) {
+        await setSetting(db, 'smtp_from_name', String(body.smtp_from_name).trim());
+      }
+      return jsonResponse({ ok: true, settings: maskAdminSettings(await getAllSettings(db)) });
     }
 
     // Full Backup Export & Restore (guarded by backup_enabled switch)
@@ -2297,11 +2622,11 @@ export async function handleApiRoute(request, env, url) {
 
       const [settings, users, channels, folders, files, shares] = await Promise.all([
         db.prepare('SELECT key, value FROM settings').all(),
-        db.prepare('SELECT id, username, nickname, password_hash, role, enabled, created_at FROM users ORDER BY id ASC').all(),
+        db.prepare('SELECT id, username, nickname, email, password_hash, role, enabled, created_at FROM users ORDER BY id ASC').all(),
         db.prepare('SELECT id, name, type, config_json, is_default, enabled, created_at FROM channels ORDER BY id ASC').all(),
         db.prepare('SELECT id, name, parent_id, owner_id, created_at FROM folders ORDER BY id ASC').all(),
         db.prepare('SELECT id, original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, direct_enabled, created_at FROM files ORDER BY id ASC').all(),
-        db.prepare('SELECT id, code, file_id, owner_id, password_hash, expires_at, views, downloads, created_at FROM shares ORDER BY id ASC').all(),
+        db.prepare('SELECT id, code, file_id, folder_id, owner_id, password_hash, expires_at, views, downloads, created_at FROM shares ORDER BY id ASC').all(),
       ]);
 
       const snapshot = {
@@ -2363,8 +2688,8 @@ export async function handleApiRoute(request, env, url) {
       for (const u of data.users || []) {
         if (!u?.username || !u?.password_hash) continue;
         await db
-          .prepare('INSERT OR REPLACE INTO users (id, username, nickname, password_hash, role, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)')
-          .bind(Number(u.id), String(u.username), String(u.nickname || ''), String(u.password_hash), String(u.role || 'user'), Number(u.enabled ?? 1), String(u.created_at || nowIso()))
+          .prepare('INSERT OR REPLACE INTO users (id, username, nickname, email, password_hash, role, enabled, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+          .bind(Number(u.id), String(u.username), String(u.nickname || ''), String(u.email || ''), String(u.password_hash), String(u.role || 'user'), Number(u.enabled ?? 1), String(u.created_at || nowIso()))
           .run();
       }
       for (const c of data.channels || []) {

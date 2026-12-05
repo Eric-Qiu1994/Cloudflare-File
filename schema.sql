@@ -4,6 +4,7 @@ CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   username TEXT NOT NULL UNIQUE,
   nickname TEXT NOT NULL DEFAULT '',
+  email TEXT NOT NULL DEFAULT '',
   password_hash TEXT NOT NULL,
   role TEXT NOT NULL DEFAULT 'user', -- 'admin' | 'user'
   enabled INTEGER NOT NULL DEFAULT 1,
@@ -110,7 +111,21 @@ CREATE TABLE IF NOT EXISTS upload_parts (
   FOREIGN KEY (session_id) REFERENCES upload_sessions(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS email_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL,
+  purpose TEXT NOT NULL, -- 'reset_password' | 'change_email' | 'admin_email_reset'
+  email TEXT NOT NULL DEFAULT '',
+  code TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  used INTEGER NOT NULL DEFAULT 0,
+  attempts INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_files_folder ON files(folder_id);
 CREATE INDEX IF NOT EXISTS idx_files_saved_name ON files(saved_name);
 CREATE INDEX IF NOT EXISTS idx_shares_code ON shares(code);
 CREATE INDEX IF NOT EXISTS idx_shares_file_id ON shares(file_id);
+CREATE INDEX IF NOT EXISTS idx_email_tokens_user ON email_tokens(user_id, purpose);
+CREATE INDEX IF NOT EXISTS idx_email_tokens_code ON email_tokens(code);

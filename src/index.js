@@ -57,8 +57,8 @@ export default {
       return handleApiRoute(request, runtimeEnv, url);
     }
 
-    // 4. Web UI (SPA for / and /s/:code)
-    if (request.method === 'GET' && (path === '/' || path.startsWith('/s/'))) {
+    // 4. Web UI (SPA for /, /s/:code, and /reset-email/:token)
+    if (request.method === 'GET' && (path === '/' || path.startsWith('/s/') || path.startsWith('/reset-email/'))) {
       const siteTitle = await getSetting(runtimeEnv.DB, 'site_title', runtimeEnv.SITE_TITLE || 'Cloudflare-File 私有云盘');
       return new Response(renderAppHtml(siteTitle), {
         status: 200,

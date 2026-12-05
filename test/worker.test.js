@@ -1874,4 +1874,265 @@ describe('Cloudflare-File Worker', () => {
     assert.equal(dlNested.status, 200);
     assert.equal(await dlNested.text(), 'NESTED-CONTENT');
   });
+
+  it('supports SMTP settings, email binding/change, forgot password, admin password reset, and admin email-reset link', async () => {
+    const sentMails = [];
+    env.__MAIL_SENDER = async (mail) => {
+      sentMails.push(mail);
+    };
+
+    const adminLogin = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const adminAuth = { Authorization: `Bearer ${adminLogin.token}` };
+
+    // 1. Configure & test SMTP settings
+    const saveSmtp = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/settings', {
+          method: 'PUT',
+          headers: { ...adminAuth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            smtp_enabled: true,
+            smtp_host: 'smtp.example.com',
+            smtp_port: 465,
+            smtp_secure: 'ssl',
+            smtp_user: 'noreply@example.com',
+            smtp_pass: 'super-secret-smtp',
+            smtp_from: 'noreply@example.com',
+            smtp_from_name: 'CloudDrive',
+          }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(saveSmtp.ok, true);
+    assert.equal(saveSmtp.settings.smtp_pass, '********');
+
+    const testMailRes = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/smtp/test', {
+          method: 'POST',
+          headers: { ...adminAuth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ to: 'check@example.com' }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(testMailRes.ok, true);
+    assert.equal(sentMails.length, 1);
+    assert.equal(sentMails[0].to, 'check@example.com');
+    assert.equal(sentMails[0].config.pass, 'super-secret-smtp');
+
+    // 2. Create user alice (no email yet) -> admin can reset password, cannot create email-reset link
+    const createAlice = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/users', {
+          method: 'POST',
+          headers: { ...adminAuth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'alice', password: 'oldpassword', role: 'user' }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(createAlice.ok, true);
+
+    const noEmailResetLink = await worker.fetch(
+      new Request(`https://drive.test/api/admin/users/${createAlice.id}/email-reset-link`, { method: 'POST', headers: adminAuth }),
+      env
+    );
+    assert.equal(noEmailResetLink.status, 400);
+
+    const adminResetPwd = await (
+      await worker.fetch(
+        new Request(`https://drive.test/api/admin/users/${createAlice.id}/reset-password`, {
+          method: 'POST',
+          headers: { ...adminAuth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ new_password: 'adminsetpass' }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(adminResetPwd.ok, true);
+
+    // Alice logs in with admin-reset password
+    const aliceLogin = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'alice', password: 'adminsetpass' }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(aliceLogin.ok, true);
+    const aliceAuth = { Authorization: `Bearer ${aliceLogin.token}` };
+
+    // 3. First-time email binding requires NO verification code
+    const bindRes = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/profile/email/bind', {
+          method: 'POST',
+          headers: { ...aliceAuth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: 'alice1@example.com' }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(bindRes.ok, true);
+    assert.equal(bindRes.user.email, 'alice1@example.com');
+
+    // Second direct bind is rejected (must verify old email)
+    const rebindRes = await worker.fetch(
+      new Request('https://drive.test/api/profile/email/bind', {
+        method: 'POST',
+        headers: { ...aliceAuth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: 'alice2@example.com' }),
+      }),
+      env
+    );
+    assert.equal(rebindRes.status, 400);
+
+    // Now that alice has bound an email, admin direct password reset is rejected (400)
+    const blockedAdminReset = await worker.fetch(
+      new Request(`https://drive.test/api/admin/users/${createAlice.id}/reset-password`, {
+        method: 'POST',
+        headers: { ...adminAuth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ new_password: 'shouldfail' }),
+      }),
+      env
+    );
+    assert.equal(blockedAdminReset.status, 400);
+
+    // 4. Forgot password via bound email
+    const fpSend = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/forgot-password/send', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: 'alice' }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(fpSend.ok, true);
+    const fpMail = sentMails[sentMails.length - 1];
+    assert.equal(fpMail.to, 'alice1@example.com');
+    const fpCode = fpMail.html.match(/>(\d{6})</)[1];
+
+    const fpBad = await worker.fetch(
+      new Request('https://drive.test/api/auth/forgot-password/reset', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ account: 'alice', code: '000000', new_password: 'recoveredpass' }),
+      }),
+      env
+    );
+    assert.equal(fpBad.status, 400);
+
+    const fpOk = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/forgot-password/reset', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ account: 'alice1@example.com', code: fpCode, new_password: 'recoveredpass' }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(fpOk.ok, true);
+
+    const loginRecovered = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'alice', password: 'recoveredpass' }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(loginRecovered.ok, true);
+
+    // 5. Change email by verifying old-email code
+    const sendOld = await (
+      await worker.fetch(new Request('https://drive.test/api/profile/email/send-code', { method: 'POST', headers: aliceAuth }), env)
+    ).json();
+    assert.equal(sendOld.ok, true);
+    const chgMail = sentMails[sentMails.length - 1];
+    assert.equal(chgMail.to, 'alice1@example.com');
+    const chgCode = chgMail.html.match(/>(\d{6})</)[1];
+
+    const chgOk = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/profile/email/change', {
+          method: 'POST',
+          headers: { ...aliceAuth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ code: chgCode, new_email: 'alice2@example.com' }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(chgOk.ok, true);
+    assert.equal(chgOk.user.email, 'alice2@example.com');
+
+    // 6. Admin generates one-time reset-email link -> user verifies current password -> changes email
+    const linkRes = await (
+      await worker.fetch(
+        new Request(`https://drive.test/api/admin/users/${createAlice.id}/email-reset-link`, { method: 'POST', headers: adminAuth }),
+        env
+      )
+    ).json();
+    assert.equal(linkRes.ok, true);
+    assert.ok(linkRes.reset_url.startsWith('/reset-email/'));
+
+    const pageHtmlRes = await worker.fetch(new Request(`https://drive.test${linkRes.reset_url}`), env);
+    assert.equal(pageHtmlRes.status, 200);
+    assert.ok((await pageHtmlRes.text()).includes('renderResetEmailPage'));
+
+    const infoRes = await (await worker.fetch(new Request(`https://drive.test/api/auth/email-reset/${linkRes.token}`), env)).json();
+    assert.equal(infoRes.ok, true);
+    assert.equal(infoRes.username, 'alice');
+
+    // Wrong current password rejected (403)
+    const wrongPwdRes = await worker.fetch(
+      new Request(`https://drive.test/api/auth/email-reset/${linkRes.token}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ current_password: 'wrongpassword', new_email: 'alice3@example.com' }),
+      }),
+      env
+    );
+    assert.equal(wrongPwdRes.status, 403);
+
+    // Correct current password updates email and consumes link
+    const okResetEmail = await (
+      await worker.fetch(
+        new Request(`https://drive.test/api/auth/email-reset/${linkRes.token}`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ current_password: 'recoveredpass', new_email: 'alice3@example.com' }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(okResetEmail.ok, true);
+    assert.equal(okResetEmail.email, 'alice3@example.com');
+
+    // Reusing one-time link returns 404
+    const reuseRes = await worker.fetch(new Request(`https://drive.test/api/auth/email-reset/${linkRes.token}`), env);
+    assert.equal(reuseRes.status, 404);
+
+    // Verify profile reflects alice3@example.com
+    const prof = await (await worker.fetch(new Request('https://drive.test/api/profile', { headers: aliceAuth }), env)).json();
+    assert.equal(prof.user.email, 'alice3@example.com');
+  });
 });
