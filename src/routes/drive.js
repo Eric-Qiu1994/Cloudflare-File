@@ -274,6 +274,52 @@ export async function handleApiRoute(request, env, url) {
     return hidden;
   }
 
+  async function getHiddenFolderIds(hiddenChannelIds) {
+    const hiddenFolders = new Set();
+    if (!hiddenChannelIds || hiddenChannelIds.size === 0) return hiddenFolders;
+    const { results: allFolders } = await db.prepare('SELECT id, parent_id FROM folders').all();
+    const { results: allFiles } = await db.prepare('SELECT folder_id, channel_id FROM files WHERE folder_id IS NOT NULL').all();
+    const childrenMap = new Map();
+    for (const fo of allFolders || []) {
+      const pid = fo.parent_id ? Number(fo.parent_id) : 0;
+      if (!childrenMap.has(pid)) childrenMap.set(pid, []);
+      childrenMap.get(pid).push(Number(fo.id));
+    }
+    const directMap = new Map();
+    for (const fi of allFiles || []) {
+      const fid = Number(fi.folder_id);
+      if (!directMap.has(fid)) directMap.set(fid, { total: 0, visible: 0 });
+      const st = directMap.get(fid);
+      st.total++;
+      if (!fi.channel_id || !hiddenChannelIds.has(Number(fi.channel_id))) st.visible++;
+    }
+    const memo = new Map();
+    const visiting = new Set();
+    const statsOf = (fid) => {
+      if (memo.has(fid)) return memo.get(fid);
+      if (visiting.has(fid)) return { total: 0, visible: 0 };
+      visiting.add(fid);
+      const base = directMap.get(fid) || { total: 0, visible: 0 };
+      let total = base.total;
+      let visible = base.visible;
+      for (const ch of childrenMap.get(fid) || []) {
+        const sub = statsOf(ch);
+        total += sub.total;
+        visible += sub.visible;
+      }
+      visiting.delete(fid);
+      const res = { total, visible };
+      memo.set(fid, res);
+      return res;
+    };
+    for (const fo of allFolders || []) {
+      const fid = Number(fo.id);
+      const st = statsOf(fid);
+      if (st.total > 0 && st.visible === 0) hiddenFolders.add(fid);
+    }
+    return hiddenFolders;
+  }
+
   // --- Public Share Routes (/api/share/:code...) ---
   const pubShareMatch = path.match(/^\/api\/share\/([A-Za-z0-9_-]+)(?:\/(verify|download))?$/);
   if (pubShareMatch) {
@@ -682,12 +728,15 @@ export async function handleApiRoute(request, env, url) {
         .all();
     }
 
+    const hiddenFolderIds = await getHiddenFolderIds(hiddenIds);
     const breadcrumbs = await getFolderBreadcrumbs(db, folderId);
     return jsonResponse({
       ok: true,
       folder_id: folderId,
       breadcrumbs,
-      folders: (foldersRes.results || []).map((f) => ({ ...f, id: Number(f.id) })),
+      folders: (foldersRes.results || [])
+        .map((f) => ({ ...f, id: Number(f.id) }))
+        .filter((f) => !hiddenFolderIds.has(f.id)),
       files: (filesRes.results || []).map((f) => ({
         ...f,
         id: Number(f.id),

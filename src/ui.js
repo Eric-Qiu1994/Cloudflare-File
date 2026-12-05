@@ -20,32 +20,45 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
 <link rel="icon" type="image/svg+xml" href="/favicon.svg">
 <title>${safeTitle}</title>
 <style>
-  :root{--bg:#f3f4f8;--card:#fff;--text:#1e293b;--muted:#64748b;--border:#e2e8f0;--primary:#4f46e5;--primary2:#7c3aed;--danger:#dc2626;--ok:#16a34a}
+  :root{--bg:#f3f4f8;--card:#fff;--text:#1e293b;--muted:#64748b;--border:#e2e8f0;--primary:#4f46e5;--primary2:#7c3aed;--danger:#dc2626;--ok:#16a34a;--ease:cubic-bezier(.22,1,.36,1)}
+  @keyframes popIn{from{opacity:0;transform:translateY(-6px) scale(.96)}to{opacity:1;transform:translateY(0) scale(1)}}
+  @keyframes fadeIn{from{opacity:0}to{opacity:1}}
+  @keyframes modalIn{from{opacity:0;transform:translateY(10px) scale(.97)}to{opacity:1;transform:translateY(0) scale(1)}}
+  @keyframes toastIn{from{opacity:0;transform:translateY(10px) scale(.96)}to{opacity:1;transform:translateY(0) scale(1)}}
+  @keyframes cardIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
   *{box-sizing:border-box}
   body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);min-height:100vh}
   .grad{background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff}
   header{padding:14px 20px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;box-shadow:0 4px 18px rgba(79,70,229,.2)}
-  .brand{font-size:18px;font-weight:700;display:flex;align-items:center;gap:8px;cursor:pointer}
+  .brand{font-size:18px;font-weight:700;display:flex;align-items:center;gap:8px;cursor:pointer;transition:opacity .18s var(--ease),transform .15s var(--ease)}
+  .brand:hover{opacity:.92}
+  .brand:active{transform:scale(.98)}
   nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-  .nav-btn{background:rgba(255,255,255,.16);color:#fff;border:0;padding:7px 14px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:500}
+  .nav-btn{background:rgba(255,255,255,.16);color:#fff;border:0;padding:7px 14px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:500;transition:background .18s var(--ease),transform .14s var(--ease),box-shadow .18s var(--ease)}
   .nav-btn.active,.nav-btn:hover{background:rgba(255,255,255,.28)}
+  .nav-btn:active{transform:scale(.96)}
   .wrap{max-width:1120px;margin:22px auto;padding:0 16px 40px}
-  .card{background:var(--card);border-radius:14px;padding:20px;box-shadow:0 2px 12px rgba(15,23,42,.06);margin-bottom:18px}
-  .btn{background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:6px}
+  .card{background:var(--card);border-radius:14px;padding:20px;box-shadow:0 2px 12px rgba(15,23,42,.06);margin-bottom:18px;animation:cardIn .2s var(--ease) both}
+  .btn{background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:6px;transition:background .18s var(--ease),color .18s var(--ease),transform .14s var(--ease),box-shadow .18s var(--ease),filter .18s var(--ease)}
+  .btn:not(:disabled):hover{filter:brightness(1.06);transform:translateY(-1px);box-shadow:0 4px 12px rgba(79,70,229,.22)}
+  .btn:not(:disabled):active{transform:scale(.96);box-shadow:none}
   .btn:disabled{opacity:.6;cursor:not-allowed}
   .btn-sm{padding:5px 10px;font-size:12px;border-radius:6px}
   .btn-ghost{background:#f1f5f9;color:var(--text)}
-  .btn-ghost:hover{background:#e2e8f0}
+  .btn-ghost:not(:disabled):hover{background:#e2e8f0;filter:none;box-shadow:none}
   .btn-danger{background:var(--danger);color:#fff}
-  input,select,textarea{width:100%;padding:9px 11px;border:1px solid var(--border);border-radius:8px;font-size:14px;background:#fff;color:var(--text)}
-  input:focus,select:focus{outline:none;border-color:var(--primary)}
+  .btn-danger:not(:disabled):hover{box-shadow:0 4px 12px rgba(220,38,38,.25)}
+  input,select,textarea{width:100%;padding:9px 11px;border:1px solid var(--border);border-radius:8px;font-size:14px;background:#fff;color:var(--text);transition:border-color .18s var(--ease),box-shadow .18s var(--ease),background .18s var(--ease)}
+  select{cursor:pointer}
+  input:focus,select:focus,textarea:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 3px rgba(79,70,229,.14)}
   label{display:block;font-size:12px;font-weight:600;color:var(--muted);margin:10px 0 4px}
   .row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
   .spacer{flex:1}
-  .dropzone{border:2px dashed #c7d2fe;border-radius:12px;padding:24px;text-align:center;background:#fafaff;cursor:pointer;transition:.15s}
-  .dropzone.over{border-color:var(--primary);background:#eef2ff}
+  .dropzone{border:2px dashed #c7d2fe;border-radius:12px;padding:24px;text-align:center;background:#fafaff;cursor:pointer;transition:border-color .18s var(--ease),background .18s var(--ease),transform .16s var(--ease)}
+  .dropzone.over{border-color:var(--primary);background:#eef2ff;transform:scale(1.005)}
   table{width:100%;border-collapse:collapse;font-size:13.5px}
   th,td{text-align:left;padding:10px 8px;border-bottom:1px solid var(--border);vertical-align:middle}
+  td{transition:background .15s ease}
   th{color:var(--muted);font-size:12px;font-weight:600}
   tr:hover td{background:#f8fafc}
   .badge{display:inline-block;padding:2px 8px;border-radius:999px;font-size:11px;font-weight:700;text-transform:uppercase;background:#eef2ff;color:var(--primary)}
@@ -59,49 +72,58 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .file-row[draggable="true"]{cursor:grab}
   .drop-target.drag-over,.drop-target.drag-over td{background:#e0e7ff !important;outline:2px dashed var(--primary)}
   .user-menu{position:relative}
-  .user-trigger{background:rgba(255,255,255,.18);color:#fff;border:0;padding:5px 12px 5px 6px;border-radius:999px;cursor:pointer;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:8px}
+  .user-trigger{background:rgba(255,255,255,.18);color:#fff;border:0;padding:5px 12px 5px 6px;border-radius:999px;cursor:pointer;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:8px;transition:background .18s var(--ease),transform .14s var(--ease)}
   .user-trigger:hover{background:rgba(255,255,255,.3)}
+  .user-trigger:active{transform:scale(.96)}
   .avatar{width:26px;height:26px;border-radius:50%;background:rgba(255,255,255,.28);display:inline-flex;align-items:center;justify-content:center;font-size:12px;font-weight:700}
   .avatar-lg{width:54px;height:54px;border-radius:16px;background:rgba(255,255,255,.22);display:inline-flex;align-items:center;justify-content:center;font-size:22px;font-weight:700;flex-shrink:0}
-  .dropdown{position:absolute;right:0;top:calc(100% + 8px);min-width:150px;background:#fff;color:var(--text);border-radius:12px;box-shadow:0 12px 32px rgba(15,23,42,.18);border:1px solid var(--border);padding:6px;display:none;z-index:60}
-  .dropdown.open{display:block}
-  .dd-item{width:100%;text-align:left;background:transparent;border:0;padding:9px 12px;border-radius:8px;font-size:13.5px;color:var(--text);cursor:pointer;display:flex;align-items:center;gap:8px;font-weight:500}
-  .dd-item:hover{background:#f1f5f9}
+  .dropdown{position:absolute;right:0;top:calc(100% + 8px);min-width:150px;background:#fff;color:var(--text);border-radius:12px;box-shadow:0 12px 32px rgba(15,23,42,.18);border:1px solid var(--border);padding:6px;display:none;z-index:60;transform-origin:top right}
+  .dropdown.open{display:block;animation:popIn .16s var(--ease) both}
+  .dd-item{width:100%;text-align:left;background:transparent;border:0;padding:9px 12px;border-radius:8px;font-size:13.5px;color:var(--text);cursor:pointer;display:flex;align-items:center;gap:8px;font-weight:500;transition:background .15s var(--ease),transform .14s var(--ease),color .15s var(--ease)}
+  .dd-item:hover{background:#f1f5f9;transform:translateX(2px)}
+  .dd-item:active{background:#e2e8f0;transform:scale(.98)}
   .dd-item.danger{color:var(--danger)}
+  .dd-item.danger:hover{background:#fef2f2}
   .dd-sep{height:1px;background:var(--border);margin:4px 0}
   .profile-hero{border-radius:16px;padding:22px 24px;display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:18px;box-shadow:0 8px 24px rgba(79,70,229,.22)}
   .hero-pills{display:flex;gap:10px;flex-wrap:wrap}
-  .hero-pill{background:rgba(255,255,255,.16);padding:8px 14px;border-radius:12px;text-align:center;min-width:86px}
+  .hero-pill{background:rgba(255,255,255,.16);padding:8px 14px;border-radius:12px;text-align:center;min-width:86px;transition:background .18s var(--ease),transform .18s var(--ease)}
+  .hero-pill:hover{background:rgba(255,255,255,.24);transform:translateY(-1px)}
   .hero-pill .pv{font-size:16px;font-weight:700}
   .hero-pill .pk{font-size:11px;opacity:.85;margin-top:2px}
   .tabs{display:flex;gap:8px;flex-wrap:wrap;border-bottom:1px solid var(--border);padding-bottom:12px;margin-bottom:18px}
-  .tab-btn{background:#f1f5f9;color:var(--muted);border:0;padding:8px 15px;border-radius:10px;cursor:pointer;font-size:13.5px;font-weight:600;transition:.15s}
+  .tab-btn{background:#f1f5f9;color:var(--muted);border:0;padding:8px 15px;border-radius:10px;cursor:pointer;font-size:13.5px;font-weight:600;transition:background .18s var(--ease),color .18s var(--ease),transform .14s var(--ease),box-shadow .18s var(--ease)}
   .tab-btn:hover{background:#e2e8f0;color:var(--text)}
+  .tab-btn:active{transform:scale(.96)}
   .tab-btn.active{background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff;box-shadow:0 4px 12px rgba(79,70,229,.25)}
   .bar{height:6px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin-top:5px;max-width:180px}
-  .bar > span{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--primary),var(--primary2))}
+  .bar > span{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--primary),var(--primary2));transition:width .25s var(--ease)}
   .bar > span.warn{background:#f59e0b}
   .bar > span.full{background:var(--danger)}
   .tool-menu{position:relative;display:inline-block}
-  .tool-dd{position:absolute;left:0;top:calc(100% + 6px);min-width:168px;background:#fff;color:var(--text);border-radius:10px;box-shadow:0 10px 28px rgba(15,23,42,.16);border:1px solid var(--border);padding:6px;display:none;z-index:55}
-  .tool-dd.open{display:block}
-  .ctx-menu{position:fixed;min-width:168px;background:#fff;color:var(--text);border-radius:10px;box-shadow:0 12px 32px rgba(15,23,42,.2);border:1px solid var(--border);padding:6px;display:none;z-index:75}
-  .ctx-menu.open{display:block}
+  .tool-dd{position:absolute;left:0;top:calc(100% + 6px);min-width:168px;background:#fff;color:var(--text);border-radius:10px;box-shadow:0 10px 28px rgba(15,23,42,.16);border:1px solid var(--border);padding:6px;display:none;z-index:55;transform-origin:top left}
+  .tool-dd.open{display:block;animation:popIn .16s var(--ease) both}
+  .ctx-menu{position:fixed;min-width:168px;background:#fff;color:var(--text);border-radius:10px;box-shadow:0 12px 32px rgba(15,23,42,.2);border:1px solid var(--border);padding:6px;display:none;z-index:75;transform-origin:top left}
+  .ctx-menu.open{display:block;animation:popIn .15s var(--ease) both}
   .crumbs{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:13px;margin-bottom:12px}
-  .crumbs a{color:var(--primary);text-decoration:none;cursor:pointer;font-weight:600}
+  .crumbs a{color:var(--primary);text-decoration:none;cursor:pointer;font-weight:600;transition:background .16s var(--ease),color .16s var(--ease)}
+  .crumbs a:hover{background:#eef2ff}
   .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin-bottom:16px}
   .stat{background:#f8fafc;border:1px solid var(--border);border-radius:12px;padding:14px}
   .stat .v{font-size:22px;font-weight:700;color:var(--primary);margin-top:4px}
   .stat .k{font-size:12px;color:var(--muted)}
-  .modal-bg{position:fixed;inset:0;background:rgba(15,23,42,.55);display:none;align-items:center;justify-content:center;padding:16px;z-index:50}
-  .modal-bg.open{display:flex}
+  .modal-bg{position:fixed;inset:0;background:rgba(15,23,42,.55);display:none;align-items:center;justify-content:center;padding:16px;z-index:50;backdrop-filter:blur(2px)}
+  .modal-bg.open{display:flex;animation:fadeIn .16s ease both}
   .modal{background:#fff;border-radius:14px;max-width:720px;width:100%;max-height:88vh;overflow:auto;padding:20px;box-shadow:0 20px 50px rgba(0,0,0,.25)}
-  .toast{position:fixed;right:18px;bottom:18px;background:#0f172a;color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;display:none;z-index:80}
+  .modal-bg.open .modal{animation:modalIn .2s var(--ease) both}
+  .toast{position:fixed;right:18px;bottom:18px;background:#0f172a;color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;display:none;z-index:80;box-shadow:0 10px 26px rgba(15,23,42,.28)}
+  .toast.open{display:block;animation:toastIn .2s var(--ease) both}
   .login-box{max-width:380px;margin:80px auto}
   pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;overflow:auto;font-size:12px;line-height:1.5}
   .preview-box img,.preview-box video{max-width:100%;max-height:62vh;border-radius:8px;display:block;margin:0 auto}
   .preview-box iframe{width:100%;height:62vh;border:1px solid var(--border);border-radius:8px}
   .muted{color:var(--muted);font-size:12.5px}
+  @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms !important;transition-duration:.01ms !important}}
   @media(max-width:680px){.hide-sm{display:none}}
 </style>
 </head>
@@ -150,9 +172,11 @@ const fmtSize = (n) => {
 function toast(msg) {
   const el = $('#toast');
   el.textContent = msg;
-  el.style.display = 'block';
+  el.classList.remove('open');
+  void el.offsetWidth;
+  el.classList.add('open');
   clearTimeout(toast._t);
-  toast._t = setTimeout(() => { el.style.display = 'none'; }, 2800);
+  toast._t = setTimeout(() => { el.classList.remove('open'); }, 2800);
 }
 function openModal(html) {
   $('#modalBox').innerHTML = html;
@@ -436,12 +460,12 @@ function renderDrive() {
             <button class="dd-item" onclick="openOfflineTasksModal()">📋 查看离线下载任务</button>
           </div>
         </div>
-        <div class="spacer"></div>
-        <input id="searchBox" placeholder="搜索文件名..." value="\${esc(S.search)}" style="max-width:200px">
-        <button class="btn btn-ghost" onclick="doSearch()">搜索</button>
         <select id="chanSel" style="width:auto;min-width:170px" onchange="S.selectedChannelId=this.value">
           <option value="">自动使用默认渠道</option>\${chanOptions}
         </select>
+        <div class="spacer"></div>
+        <input id="searchBox" placeholder="搜索文件名..." value="\${esc(S.search)}" style="max-width:200px">
+        <button class="btn btn-ghost" onclick="doSearch()">搜索</button>
       </div>
       <div id="upStatus" class="muted" style="margin-top:8px;display:none"></div>
       <input id="fileInput" type="file" multiple style="display:none">
@@ -1475,13 +1499,16 @@ window.openCreateFileModal = () => {
 
 window.openOfflineUrlModal = () => {
   document.querySelectorAll('.tool-dd.open').forEach((el) => el.classList.remove('open'));
+  const chanOpts = (S.channels || []).map((c) => \`<option value="\${c.id}" \${String(S.selectedChannelId)===String(c.id)?'selected':''}>\${esc(c.name)} [\${c.type.toUpperCase()}]\${c.is_default?' (默认)':''}</option>\`).join('');
   openModal(\`
     <h3 style="margin:0 0 10px">🔗 新建链接下载任务</h3>
     <label>文件直链（http:// 或 https://）</label>
     <input id="olUrl" placeholder="https://example.com/file.zip">
     <label>自定义保存文件名（留空则自动识别）</label>
     <input id="olName" placeholder="可选，如 demo.zip">
-    <div class="muted" style="margin-top:8px">文件将直接拉取到当前目录与当前所选存储渠道（受 Workers 单次请求体上限约束）。</div>
+    <label>存储渠道</label>
+    <select id="olChan"><option value="">自动使用默认渠道</option>\${chanOpts}</select>
+    <div class="muted" style="margin-top:8px">文件将直接拉取到当前目录与所选存储渠道（受 Workers 单次请求体上限约束）。</div>
     <div class="row" style="margin-top:14px;justify-content:flex-end">
       <button class="btn btn-ghost" onclick="closeModal()">取消</button>
       <button class="btn" id="olRun">开始下载</button>
@@ -1490,6 +1517,7 @@ window.openOfflineUrlModal = () => {
   $('#olRun').onclick = async () => {
     const url = $('#olUrl').value.trim();
     if (!url) return toast('请输入下载链接');
+    const chVal = $('#olChan').value;
     const btn = $('#olRun');
     btn.disabled = true; btn.textContent = '下载中...';
     try {
@@ -1500,7 +1528,7 @@ window.openOfflineUrlModal = () => {
           url,
           filename: $('#olName').value.trim(),
           folder_id: S.folderId,
-          channel_id: S.selectedChannelId ? Number(S.selectedChannelId) : null
+          channel_id: chVal ? Number(chVal) : null
         })
       });
       closeModal();
@@ -1515,12 +1543,15 @@ window.openOfflineUrlModal = () => {
 
 window.openOfflineBtModal = () => {
   document.querySelectorAll('.tool-dd.open').forEach((el) => el.classList.remove('open'));
+  const chanOpts = (S.channels || []).map((c) => \`<option value="\${c.id}" \${String(S.selectedChannelId)===String(c.id)?'selected':''}>\${esc(c.name)} [\${c.type.toUpperCase()}]\${c.is_default?' (默认)':''}</option>\`).join('');
   openModal(\`
     <h3 style="margin:0 0 10px">🧲 新建 BT 任务</h3>
     <label>磁力链接（magnet:?xt=...）或种子地址</label>
     <textarea id="btUrl" style="height:100px" placeholder="magnet:?xt=urn:btih:..."></textarea>
     <label>任务备注名（可选）</label>
     <input id="btName" placeholder="可选">
+    <label>存储渠道</label>
+    <select id="btChan"><option value="">自动使用默认渠道</option>\${chanOpts}</select>
     <div class="muted" style="margin-top:8px">提示：Cloudflare Workers 仅支持 HTTP/HTTPS，不支持原生 BT/P2P 协议，提交后将登记到离线任务列表以便记录管理。</div>
     <div class="row" style="margin-top:14px;justify-content:flex-end">
       <button class="btn btn-ghost" onclick="closeModal()">取消</button>
@@ -1530,10 +1561,17 @@ window.openOfflineBtModal = () => {
   $('#btSave').onclick = async () => {
     const url = $('#btUrl').value.trim();
     if (!url) return toast('请输入磁力链接');
+    const chVal = $('#btChan').value;
     try {
       await api('/api/offline-tasks', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type: 'bt', url, filename: $('#btName').value.trim(), folder_id: S.folderId })
+        body: JSON.stringify({
+          type: 'bt',
+          url,
+          filename: $('#btName').value.trim(),
+          folder_id: S.folderId,
+          channel_id: chVal ? Number(chVal) : null
+        })
       });
       closeModal();
       toast('BT 任务已登记');

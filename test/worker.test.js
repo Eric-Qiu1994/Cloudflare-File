@@ -1701,7 +1701,39 @@ describe('Cloudflare-File Worker', () => {
     const searchHidden = await (await worker.fetch(new Request('https://drive.test/api/files?q=1.key', { headers: auth }), env)).json();
     assert.equal(searchHidden.files.some((f) => f.id === up.file.id), false);
 
-    // Disable hideFiles -> file reappears
+    // 2b. Folders whose files all belong to a hidden channel are also hidden (including nested parents),
+    // while empty folders and mixed folders remain visible.
+    const hidParent = await (await worker.fetch(new Request('https://drive.test/api/folders', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'HiddenParent' }) }), env)).json();
+    const hidChild = await (await worker.fetch(new Request('https://drive.test/api/folders', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'HiddenChild', parent_id: hidParent.id }) }), env)).json();
+    const emptyFolder = await (await worker.fetch(new Request('https://drive.test/api/folders', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'EmptyDir' }) }), env)).json();
+    const mixedFolder = await (await worker.fetch(new Request('https://drive.test/api/folders', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'MixedDir' }) }), env)).json();
+
+    const fdHid = new FormData();
+    fdHid.append('file', new File(['H'], 'h.txt', { type: 'text/plain' }));
+    fdHid.append('channel_id', String(chId));
+    fdHid.append('folder_id', String(hidChild.id));
+    await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fdHid }), env);
+
+    const fdMixHid = new FormData();
+    fdMixHid.append('file', new File(['MH'], 'mh.txt', { type: 'text/plain' }));
+    fdMixHid.append('channel_id', String(chId));
+    fdMixHid.append('folder_id', String(mixedFolder.id));
+    await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fdMixHid }), env);
+
+    const fdMixVis = new FormData();
+    fdMixVis.append('file', new File(['MV'], 'mv.txt', { type: 'text/plain' }));
+    fdMixVis.append('folder_id', String(mixedFolder.id));
+    await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fdMixVis }), env);
+
+    const rootWithHidden = await (await worker.fetch(new Request('https://drive.test/api/files', { headers: auth }), env)).json();
+    assert.equal(rootWithHidden.folders.some((f) => f.id === hidParent.id), false, 'folder containing only hidden-channel files in subtree should be hidden');
+    assert.equal(rootWithHidden.folders.some((f) => f.id === emptyFolder.id), true, 'empty folder should remain visible');
+    assert.equal(rootWithHidden.folders.some((f) => f.id === mixedFolder.id), true, 'mixed folder with visible file should remain visible');
+
+    const searchFolderHidden = await (await worker.fetch(new Request('https://drive.test/api/files?q=Hidden', { headers: auth }), env)).json();
+    assert.equal(searchFolderHidden.folders.some((f) => f.id === hidParent.id || f.id === hidChild.id), false);
+
+    // Disable hideFiles -> file and hidden folder both reappear
     await worker.fetch(
       new Request(`https://drive.test/api/admin/channels/${chId}`, {
         method: 'PATCH',
@@ -1712,6 +1744,7 @@ describe('Cloudflare-File Worker', () => {
     );
     const listShown = await (await worker.fetch(new Request('https://drive.test/api/files', { headers: auth }), env)).json();
     assert.equal(listShown.files.some((f) => f.id === up.file.id), true);
+    assert.equal(listShown.folders.some((f) => f.id === hidParent.id), true);
 
     // 3. Rename file via PATCH /api/files/:id
     const renFile = await (
