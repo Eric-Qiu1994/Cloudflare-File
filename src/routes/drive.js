@@ -211,17 +211,20 @@ export async function handleApiRoute(request, env, url) {
   // --- Auth Routes ---
   if (path === '/api/auth/login' && method === 'POST') {
     const body = await readJson(request);
-    const username = String(body?.username || '').trim();
+    const account = String(body?.username || body?.account || '').trim();
     const password = String(body?.password || '');
-    if (!username || !password) {
-      return jsonResponse({ ok: false, error: '请输入用户名和密码' }, 400);
+    if (!account || !password) {
+      return jsonResponse({ ok: false, error: '请输入用户名/邮箱和密码' }, 400);
     }
-    let row = await db.prepare('SELECT * FROM users WHERE username = ?').bind(username).first();
+    let row = await db
+      .prepare("SELECT * FROM users WHERE username = ? OR (email != '' AND LOWER(email) = ?)")
+      .bind(account, account.toLowerCase())
+      .first();
     const envAdminUser = (env.ADMIN_USERNAME || 'admin').trim();
     const envAdminPass = String(env.ADMIN_PASSWORD || '');
     const matchedEnvAdmin =
       envAdminPass.length > 0 &&
-      username === envAdminUser &&
+      (account === envAdminUser || (row?.role === 'admin' && row?.username === envAdminUser)) &&
       timingSafeEqual(password, envAdminPass);
 
     if (matchedEnvAdmin) {
@@ -229,9 +232,9 @@ export async function handleApiRoute(request, env, url) {
       if (!row) {
         const ins = await db
           .prepare('INSERT INTO users (username, password_hash, role, enabled, created_at) VALUES (?, ?, ?, 1, ?)')
-          .bind(username, freshHash, 'admin', nowIso())
+          .bind(envAdminUser, freshHash, 'admin', nowIso())
           .run();
-        row = { id: Number(ins.meta?.last_row_id || 0), username, role: 'admin', enabled: 1 };
+        row = { id: Number(ins.meta?.last_row_id || 0), username: envAdminUser, role: 'admin', enabled: 1 };
       } else {
         await db
           .prepare('UPDATE users SET password_hash = ?, role = ?, enabled = 1 WHERE id = ?')
@@ -240,7 +243,7 @@ export async function handleApiRoute(request, env, url) {
         row = { ...row, role: 'admin', enabled: 1 };
       }
     } else if (!row || Number(row.enabled) !== 1 || !(await verifyPassword(password, row.password_hash))) {
-      return jsonResponse({ ok: false, error: '用户名或密码错误' }, 401);
+      return jsonResponse({ ok: false, error: '用户名/邮箱或密码错误' }, 401);
     }
     const token = await signToken({ uid: Number(row.id), role: row.role }, sessionSecret(env));
     return jsonResponse(
@@ -266,6 +269,7 @@ export async function handleApiRoute(request, env, url) {
     const editableRaw = await getSetting(db, 'editable_ext', 'txt,md,json,yml,yaml,xml,csv,ini,conf,cfg,env,key,log,toml');
     const editableExt = editableRaw.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean);
     const onedriveChunkMb = Math.max(5, Math.min(60, Number(await getSetting(db, 'onedrive_chunk_mb', '30')) || 30));
+    const copyChunkMb = Math.max(5, Math.min(50, Number(await getSetting(db, 'copy_chunk_mb', '10')) || 10));
     const { results: channels } = await db
       .prepare('SELECT id, name, type, is_default, enabled FROM channels WHERE enabled = 1 ORDER BY is_default DESC, id ASC')
       .all();
@@ -277,6 +281,7 @@ export async function handleApiRoute(request, env, url) {
       smtp_enabled: smtpEnabled,
       editable_ext: editableExt,
       onedrive_chunk_mb: onedriveChunkMb,
+      copy_chunk_mb: copyChunkMb,
       channels: (channels || []).map((c) => ({
         id: Number(c.id),
         name: c.name,
@@ -2576,6 +2581,10 @@ export async function handleApiRoute(request, env, url) {
       if (body?.onedrive_chunk_mb !== undefined) {
         const odChunkMb = Math.max(5, Math.min(60, Math.floor(Number(body.onedrive_chunk_mb) || 30)));
         await setSetting(db, 'onedrive_chunk_mb', String(odChunkMb));
+      }
+      if (body?.copy_chunk_mb !== undefined) {
+        const copyChunkMb = Math.max(5, Math.min(50, Math.floor(Number(body.copy_chunk_mb) || 10)));
+        await setSetting(db, 'copy_chunk_mb', String(copyChunkMb));
       }
       if (body?.backup_enabled !== undefined) {
         await setSetting(db, 'backup_enabled', body.backup_enabled ? '1' : '0');

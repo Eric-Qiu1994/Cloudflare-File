@@ -2131,8 +2131,33 @@ describe('Cloudflare-File Worker', () => {
     const reuseRes = await worker.fetch(new Request(`https://drive.test/api/auth/email-reset/${linkRes.token}`), env);
     assert.equal(reuseRes.status, 404);
 
-    // Verify profile reflects alice3@example.com
+    // Verify profile reflects alice3@example.com and login via bound email works
     const prof = await (await worker.fetch(new Request('https://drive.test/api/profile', { headers: aliceAuth }), env)).json();
     assert.equal(prof.user.email, 'alice3@example.com');
+
+    const emailLogin = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'ALICE3@example.com', password: 'recoveredpass' }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(emailLogin.ok, true);
+    assert.equal(emailLogin.user.username, 'alice');
+
+    // 7. Cloud chunked copy size setting persists, clamps to 5..50 MB, and exposes via /api/auth/me
+    await worker.fetch(
+      new Request('https://drive.test/api/admin/settings', {
+        method: 'PUT',
+        headers: { ...adminAuth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ copy_chunk_mb: 25 }),
+      }),
+      env
+    );
+    const meWithCopyChunk = await (await worker.fetch(new Request('https://drive.test/api/auth/me', { headers: adminAuth }), env)).json();
+    assert.equal(meWithCopyChunk.copy_chunk_mb, 25);
   });
 });

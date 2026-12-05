@@ -25,7 +25,9 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   @keyframes fadeIn{from{opacity:0}to{opacity:1}}
   @keyframes modalIn{from{opacity:0;transform:translateY(10px) scale(.97)}to{opacity:1;transform:translateY(0) scale(1)}}
   @keyframes toastIn{from{opacity:0;transform:translateY(10px) scale(.96)}to{opacity:1;transform:translateY(0) scale(1)}}
-  @keyframes cardIn{from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:translateY(0)}}
+  @keyframes cardIn{from{opacity:0}to{opacity:1}}
+  @keyframes orbFloat{0%,100%{transform:translate(0,0) scale(1)}50%{transform:translate(18px,-14px) scale(1.06)}}
+  @keyframes pulseDot{0%,100%{opacity:1;box-shadow:0 0 0 0 rgba(34,211,238,.6)}50%{opacity:.75;box-shadow:0 0 0 6px rgba(34,211,238,0)}}
   *{box-sizing:border-box}
   body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--text);min-height:100vh}
   .grad{background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff}
@@ -38,7 +40,8 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .nav-btn.active,.nav-btn:hover{background:rgba(255,255,255,.28)}
   .nav-btn:active{transform:scale(.96)}
   .wrap{max-width:1120px;margin:22px auto;padding:0 16px 40px}
-  .card{background:var(--card);border-radius:14px;padding:20px;box-shadow:0 2px 12px rgba(15,23,42,.06);margin-bottom:18px;animation:cardIn .2s var(--ease) both}
+  .card{background:var(--card);border-radius:14px;padding:20px;box-shadow:0 2px 12px rgba(15,23,42,.06);margin-bottom:18px;animation:cardIn .18s ease}
+  .toolbar-card{position:relative;z-index:30;overflow:visible}
   .btn{background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff;border:0;padding:8px 14px;border-radius:8px;cursor:pointer;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:6px;transition:background .18s var(--ease),color .18s var(--ease),transform .14s var(--ease),box-shadow .18s var(--ease),filter .18s var(--ease)}
   .btn:not(:disabled):hover{filter:brightness(1.06);transform:translateY(-1px);box-shadow:0 4px 12px rgba(79,70,229,.22)}
   .btn:not(:disabled):active{transform:scale(.96);box-shadow:none}
@@ -112,7 +115,7 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .bar > span.warn{background:#f59e0b}
   .bar > span.full{background:var(--danger)}
   .tool-menu{position:relative;display:inline-block}
-  .tool-dd{position:absolute;left:0;top:calc(100% + 6px);min-width:168px;background:#fff;color:var(--text);border-radius:10px;box-shadow:0 10px 28px rgba(15,23,42,.16);border:1px solid var(--border);padding:6px;display:none;z-index:55;transform-origin:top left}
+  .tool-dd{position:absolute;left:0;top:calc(100% + 6px);min-width:176px;background:#fff;color:var(--text);border-radius:10px;box-shadow:0 12px 32px rgba(15,23,42,.2);border:1px solid var(--border);padding:6px;display:none;z-index:65;transform-origin:top left}
   .tool-dd.open{display:block;animation:popIn .16s var(--ease) both}
   .ctx-menu{position:fixed;min-width:168px;background:#fff;color:var(--text);border-radius:10px;box-shadow:0 12px 32px rgba(15,23,42,.2);border:1px solid var(--border);padding:6px;display:none;z-index:75;transform-origin:top left}
   .ctx-menu.open{display:block;animation:popIn .15s var(--ease) both}
@@ -129,7 +132,31 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .modal-bg.open .modal{animation:modalIn .2s var(--ease) both}
   .toast{position:fixed;right:18px;bottom:18px;background:#0f172a;color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;display:none;z-index:80;box-shadow:0 10px 26px rgba(15,23,42,.28)}
   .toast.open{display:block;animation:toastIn .2s var(--ease) both}
-  .login-box{max-width:380px;margin:80px auto}
+  .login-box{max-width:420px;margin:80px auto}
+  .auth-stage{position:relative;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;overflow:hidden;background:radial-gradient(circle at 20% 20%,#172554 0%,#090d1f 52%,#050814 100%);color:#f8fafc}
+  .auth-grid{position:absolute;inset:0;background-image:linear-gradient(rgba(99,102,241,.09) 1px,transparent 1px),linear-gradient(90deg,rgba(99,102,241,.09) 1px,transparent 1px);background-size:44px 44px;mask-image:radial-gradient(ellipse at center,rgba(0,0,0,.9) 25%,transparent 80%);pointer-events:none}
+  .auth-orb{position:absolute;border-radius:50%;filter:blur(72px);opacity:.45;pointer-events:none;animation:orbFloat 9s ease-in-out infinite}
+  .auth-orb.a{width:340px;height:340px;background:#4f46e5;top:-90px;left:-70px}
+  .auth-orb.b{width:320px;height:320px;background:#06b6d4;bottom:-90px;right:-60px;animation-delay:-4.5s}
+  .auth-card{position:relative;z-index:2;width:100%;max-width:430px;padding:30px 28px 24px;border-radius:20px;background:rgba(15,23,42,.74);border:1px solid rgba(148,163,184,.2);box-shadow:0 24px 64px rgba(2,6,23,.65),inset 0 1px 0 rgba(255,255,255,.08);backdrop-filter:blur(22px);animation:modalIn .28s var(--ease) both}
+  .auth-card::before{content:'';position:absolute;left:24px;right:24px;top:0;height:2px;border-radius:999px;background:linear-gradient(90deg,transparent,#38bdf8,#818cf8,#c084fc,transparent)}
+  .auth-logo{width:52px;height:52px;border-radius:15px;background:linear-gradient(135deg,#38bdf8,#6366f1 55%,#9333ea);display:flex;align-items:center;justify-content:center;font-size:24px;box-shadow:0 10px 28px rgba(99,102,241,.42);margin-bottom:14px}
+  .auth-pill{display:inline-flex;align-items:center;gap:7px;padding:4px 10px;border-radius:999px;font-size:11px;font-weight:700;letter-spacing:.08em;color:#67e8f9;background:rgba(6,182,212,.12);border:1px solid rgba(34,211,238,.28);margin-bottom:12px}
+  .auth-pill i{width:7px;height:7px;border-radius:50%;background:#22d3ee;display:inline-block;animation:pulseDot 2s infinite}
+  .auth-card h2{margin:0 0 6px;font-size:22px;letter-spacing:-.01em;color:#f8fafc}
+  .auth-sub{margin:0 0 18px;font-size:13px;color:#94a3b8;line-height:1.5}
+  .auth-card label{color:#cbd5e1;font-size:12px;margin:12px 0 5px}
+  .auth-field{position:relative}
+  .auth-card input{background:rgba(15,23,42,.72);border:1px solid rgba(148,163,184,.26);color:#f8fafc;padding:10px 12px;border-radius:10px}
+  .auth-card input::placeholder{color:#64748b}
+  .auth-card input:focus{border-color:#38bdf8;box-shadow:0 0 0 3px rgba(56,189,248,.18);background:rgba(15,23,42,.92)}
+  .auth-eye{position:absolute;right:8px;top:50%;transform:translateY(-50%);background:transparent;border:0;color:#94a3b8;cursor:pointer;padding:4px 6px;border-radius:6px;font-size:13px;transition:color .15s ease,background .15s ease}
+  .auth-eye:hover{color:#e2e8f0;background:rgba(148,163,184,.14)}
+  .auth-btn{width:100%;justify-content:center;padding:11px 16px;font-size:14.5px;border-radius:10px;background:linear-gradient(135deg,#0ea5e9,#6366f1 55%,#8b5cf6);box-shadow:0 10px 26px rgba(99,102,241,.38)}
+  .auth-btn:not(:disabled):hover{box-shadow:0 12px 32px rgba(56,189,248,.42)}
+  .auth-link{background:transparent;border:0;color:#7dd3fc;cursor:pointer;font-size:13px;font-weight:500;padding:6px 10px;border-radius:8px;transition:background .16s ease,color .16s ease}
+  .auth-link:hover{background:rgba(56,189,248,.12);color:#bae6fd}
+  .auth-foot{display:flex;justify-content:center;gap:14px;flex-wrap:wrap;margin-top:18px;padding-top:14px;border-top:1px solid rgba(148,163,184,.14);font-size:11.5px;color:#64748b}
   pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;overflow:auto;font-size:12px;line-height:1.5}
   .preview-box img,.preview-box video{max-width:100%;max-height:62vh;border-radius:8px;display:block;margin:0 auto}
   .preview-box iframe{width:100%;height:62vh;border:1px solid var(--border);border-radius:8px}
@@ -152,6 +179,7 @@ const S = {
   channels: [],
   editableExt: [],
   onedriveChunkMb: 30,
+  copyChunkMb: 10,
   transfers: [],
   serverSessions: [],
   txSeq: 1,
@@ -357,28 +385,46 @@ window.previewRemote = async function(name, mime, url) {
 
 function renderLogin() {
   $('#app').innerHTML = \`
-    <header class="grad"><div class="brand">☁️ \${esc(S.siteTitle)}</div></header>
-    <div class="wrap login-box">
-      <div class="card">
-        <h2 style="margin:0 0 6px">登录私有云盘</h2>
-        <p class="muted" style="margin:0 0 14px">基于 Cloudflare Workers · 多渠道存储 · API 兼容</p>
+    <div class="auth-stage">
+      <div class="auth-grid"></div>
+      <div class="auth-orb a"></div>
+      <div class="auth-orb b"></div>
+      <div class="auth-card">
+        <div class="auth-logo">☁️</div>
+        <div class="auth-pill"><i></i> EDGE CLOUD · MULTI-STORAGE</div>
+        <h2>\${esc(S.siteTitle)}</h2>
+        <p class="auth-sub">支持用户名或已绑定邮箱登录 · Cloudflare 全球边缘节点驱动</p>
         <form id="loginForm">
-          <div id="loginErr" style="display:none;background:#fee2e2;color:#b91c1c;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px"></div>
-          <label>用户名</label><input id="lu" required autocomplete="username" placeholder="admin">
-          <label>密码</label><input id="lp" type="password" required autocomplete="current-password">
-          <div style="margin-top:16px"><button id="loginBtn" class="btn" style="width:100%;justify-content:center" type="submit">登录</button></div>
+          <div id="loginErr" style="display:none;background:rgba(220,38,38,.18);border:1px solid rgba(248,113,113,.4);color:#fecaca;padding:9px 12px;border-radius:10px;font-size:13px;margin-bottom:10px"></div>
+          <label>用户名 / 绑定邮箱</label>
+          <input id="lu" required autocomplete="username" placeholder="输入用户名或邮箱（如 admin / you@example.com）">
+          <label>登录密码</label>
+          <div class="auth-field">
+            <input id="lp" type="password" required autocomplete="current-password" placeholder="输入登录密码" style="padding-right:40px">
+            <button type="button" class="auth-eye" id="lpToggle" title="显示/隐藏密码">👁️</button>
+          </div>
+          <div style="margin-top:18px"><button id="loginBtn" class="btn auth-btn" type="submit">进入云端空间 →</button></div>
         </form>
         <div style="text-align:center;margin-top:12px">
-          <button type="button" class="btn btn-sm btn-ghost" style="background:transparent;color:var(--primary)" onclick="renderForgotPassword()">忘记密码？通过绑定邮箱找回</button>
+          <button type="button" class="auth-link" onclick="renderForgotPassword()">忘记密码？通过绑定邮箱找回</button>
+        </div>
+        <div class="auth-foot">
+          <span>🔒 Edge TLS</span>
+          <span>⚡ 分片断点续传</span>
+          <span>☁️ 19+ 存储渠道</span>
         </div>
       </div>
     </div>\`;
+  $('#lpToggle').onclick = () => {
+    const inp = $('#lp');
+    inp.type = inp.type === 'password' ? 'text' : 'password';
+  };
   $('#loginForm').onsubmit = async (e) => {
     e.preventDefault();
     const btn = $('#loginBtn'), errEl = $('#loginErr');
     errEl.style.display = 'none';
     btn.disabled = true;
-    btn.textContent = '登录中...';
+    btn.textContent = '身份验证中...';
     try {
       await api('/api/auth/login', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -390,7 +436,7 @@ function renderLogin() {
       errEl.style.display = 'block';
       toast(err.message);
       btn.disabled = false;
-      btn.textContent = '登录';
+      btn.textContent = '进入云端空间 →';
     }
   };
 }
@@ -415,17 +461,20 @@ function startCountdown(btn, seconds = 60, idleText = '发送验证码') {
 
 window.renderForgotPassword = function() {
   $('#app').innerHTML = \`
-    <header class="grad"><div class="brand" onclick="renderLogin()">☁️ \${esc(S.siteTitle)}</div></header>
-    <div class="wrap login-box" style="max-width:420px">
-      <div class="card">
-        <h2 style="margin:0 0 6px">找回登录密码</h2>
-        <p class="muted" style="margin:0 0 14px">通过账号已绑定的邮箱接收验证码重置密码；若未绑定邮箱，请联系管理员重置。</p>
+    <div class="auth-stage">
+      <div class="auth-grid"></div>
+      <div class="auth-orb a"></div>
+      <div class="auth-orb b"></div>
+      <div class="auth-card">
+        <div class="auth-pill"><i></i> ACCOUNT RECOVERY</div>
+        <h2>找回登录密码</h2>
+        <p class="auth-sub">通过账号已绑定的邮箱接收验证码重置密码；若未绑定邮箱，请联系管理员重置。</p>
         <form id="fpForm">
-          <div id="fpMsg" style="display:none;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px"></div>
+          <div id="fpMsg" style="display:none;padding:9px 12px;border-radius:10px;font-size:13px;margin-bottom:10px"></div>
           <label>用户名或已绑定邮箱</label>
           <div class="row" style="gap:8px">
             <input id="fpAcc" required placeholder="输入用户名或邮箱" style="flex:1">
-            <button type="button" class="btn btn-ghost" id="fpSendBtn" style="flex-shrink:0">发送验证码</button>
+            <button type="button" class="btn btn-ghost" id="fpSendBtn" style="flex-shrink:0;background:rgba(56,189,248,.16);color:#bae6fd;border:1px solid rgba(56,189,248,.3)">发送验证码</button>
           </div>
           <label>邮箱验证码（6 位数字）</label>
           <input id="fpCode" required maxlength="6" placeholder="输入收到的 6 位验证码">
@@ -433,18 +482,18 @@ window.renderForgotPassword = function() {
           <input id="fpPwd" type="password" required minlength="6" autocomplete="new-password">
           <label>确认新密码</label>
           <input id="fpPwd2" type="password" required minlength="6" autocomplete="new-password">
-          <div style="margin-top:16px"><button id="fpSubmit" class="btn" style="width:100%;justify-content:center" type="submit">验证并重置密码</button></div>
+          <div style="margin-top:18px"><button id="fpSubmit" class="btn auth-btn" type="submit">验证并重置密码</button></div>
         </form>
         <div style="text-align:center;margin-top:12px">
-          <button type="button" class="btn btn-sm btn-ghost" onclick="renderLogin()">返回登录</button>
+          <button type="button" class="auth-link" onclick="renderLogin()">← 返回登录</button>
         </div>
       </div>
     </div>\`;
   const showMsg = (text, ok) => {
     const el = $('#fpMsg');
     el.style.cssText = ok
-      ? 'display:block;background:#dcfce7;color:#15803d;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px'
-      : 'display:block;background:#fee2e2;color:#b91c1c;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px';
+      ? 'display:block;background:rgba(22,163,74,.2);border:1px solid rgba(74,222,128,.4);color:#bbf7d0;padding:9px 12px;border-radius:10px;font-size:13px;margin-bottom:10px'
+      : 'display:block;background:rgba(220,38,38,.2);border:1px solid rgba(248,113,113,.4);color:#fecaca;padding:9px 12px;border-radius:10px;font-size:13px;margin-bottom:10px';
     el.textContent = text;
   };
   $('#fpSendBtn').onclick = async () => {
@@ -624,7 +673,7 @@ function renderDrive() {
   ].join('') || '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px">当前目录暂无文件</td></tr>';
 
   renderShell(\`
-    <div class="card" style="padding:14px 16px">
+    <div class="card toolbar-card" style="padding:14px 16px">
       <div class="row" style="gap:8px">
         <div class="tool-menu">
           <button class="btn" onclick="toggleToolMenu(event, 'ddUpload')">⬆️ 上传 <span style="font-size:10px;opacity:.85">▼</span></button>
@@ -1086,7 +1135,15 @@ window.resumeSelectedTransfers = () => { S.transfers.filter((t) => t.selected).f
 window.removeSelectedTransfers = () => { removeTxList((t) => t.selected); };
 
 async function runChunkedCopyTransfer(tx) {
-  const CHUNK_SIZE = 10 * 1024 * 1024; // 10MB: exact multiple of 320KiB (OneDrive), 256KiB (GDrive), and >=5MB (R2/S3)
+  const copyMb = Math.max(5, Math.min(50, Number(S.copyChunkMb || 10) || 10));
+  let CHUNK_SIZE = copyMb * 1024 * 1024;
+  if (tx.channelType === 'onedrive') {
+    const u = 327680;
+    CHUNK_SIZE = Math.min(60 * 1024 * 1024, Math.max(u, Math.round(CHUNK_SIZE / u) * u));
+  } else if (tx.channelType === 'gdrive' || tx.channelType === 'gdrive_shared') {
+    const u = 262144;
+    CHUNK_SIZE = Math.min(64 * 1024 * 1024, Math.max(u, Math.round(CHUNK_SIZE / u) * u));
+  }
   const seqOnly = ['onedrive', 'gdrive', 'gdrive_shared'].includes(tx.channelType);
   const concurrency = seqOnly ? 1 : 3;
   const fp = \`copy:\${tx.srcFileId}:\${tx.channelId || 0}:\${tx.baseFolderId || 0}:\${tx.size}\`;
@@ -2426,7 +2483,7 @@ window.openCopyModal = async (kind, id, name, currentParentId, currentChannelId,
       <select id="copyChannel">\${chanOpts || '<option value="">默认存储渠道</option>'}</select>
       <label>选择目标目录</label>
       <select id="copyFolder">\${folderOpts}</select>
-      <div class="muted" style="margin-top:8px">云端直接跨渠道复制（不消耗本机流量）；超过 20 MB 的大文件会自动进入「传输列表」按 10 MB 分片复制，支持 GB 级大文件与断点续传。</div>
+      <div class="muted" style="margin-top:8px">云端直接跨渠道复制（不消耗本机流量）；超过 20 MB 的大文件会自动进入「传输列表」按 \${S.copyChunkMb || 10} MB 分片复制，支持 GB 级大文件与断点续传。</div>
       <div class="row" style="margin-top:16px;justify-content:flex-end">
         <button class="btn btn-ghost" onclick="closeModal()">取消</button>
         <button class="btn" id="copyRunBtn">开始复制</button>
@@ -2778,6 +2835,8 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
           <input id="cEditExt" value="\${esc(cfg.editable_ext||'')}" placeholder="txt,md,json,yml,yaml,key,conf,log">
           <label>OneDrive 单分片大小 (MB，5–60，默认 30，自动按 320 KiB 对齐)</label>
           <input id="cOdChunk" type="number" min="5" max="60" value="\${esc(cfg.onedrive_chunk_mb ?? '30')}" style="max-width:220px">
+          <label>云端分片复制大小 (MB，5–50，默认 10；OneDrive/GDrive 自动对齐分片基数)</label>
+          <input id="cCopyChunk" type="number" min="5" max="50" value="\${esc(cfg.copy_chunk_mb ?? '10')}" style="max-width:220px">
           <div style="margin-top:16px"><button class="btn" type="submit">保存基础设置</button></div>
         </form>\`;
     } else if (S.settingsTab === 'smtp') {
@@ -2991,11 +3050,13 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
             body: JSON.stringify({
               site_title: $('#cTitle').value,
               editable_ext: $('#cEditExt').value,
-              onedrive_chunk_mb: Number($('#cOdChunk').value)
+              onedrive_chunk_mb: Number($('#cOdChunk').value),
+              copy_chunk_mb: Number($('#cCopyChunk').value)
             })
           });
           S.editableExt = $('#cEditExt').value.toLowerCase().replace(/[^a-z0-9,]/g, '').split(',').filter(Boolean);
           S.onedriveChunkMb = Math.max(5, Math.min(60, Math.floor(Number($('#cOdChunk').value) || 30)));
+          S.copyChunkMb = Math.max(5, Math.min(50, Math.floor(Number($('#cCopyChunk').value) || 10)));
           toast('基础设置已保存');
           loadProfile();
         } catch (err) { toast(err.message); }
@@ -3401,6 +3462,7 @@ async function boot(render = true) {
   S.channels = me.channels || [];
   S.editableExt = me.editable_ext || [];
   S.onedriveChunkMb = me.onedrive_chunk_mb || 30;
+  S.copyChunkMb = me.copy_chunk_mb || 10;
   if (render) switchView(S.view);
 }
 boot();
