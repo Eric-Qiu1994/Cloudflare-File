@@ -2839,13 +2839,12 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
         <form id="smtpCfgForm" style="max-width:620px">
           <label style="display:flex;align-items:center;gap:8px;margin-top:4px"><input id="cSmtpEnabled" type="checkbox" style="width:auto" \${smtpOn?'checked':''}> 启用 SMTP 邮件服务</label>
           <div class="row">
-            <div style="flex:2"><label>SMTP 服务器地址</label><input id="cSmtpHost" value="\${esc(cfg.smtp_host||'')}" placeholder="例如：smtp.qq.com / smtp.gmail.com"></div>
-            <div style="width:110px"><label>端口</label><input id="cSmtpPort" type="number" min="1" max="65535" value="\${esc(cfg.smtp_port||'465')}"></div>
-            <div style="width:155px"><label>加密方式</label>
+            <div style="flex:2"><label>SMTP 服务器地址</label><input id="cSmtpHost" value="\${esc(cfg.smtp_host||'')}" placeholder="例如：smtp.qq.com / smtp.163.com / smtp.gmail.com"></div>
+            <div style="width:110px"><label>端口</label><input id="cSmtpPort" type="number" min="1" max="65535" value="\${esc(cfg.smtp_port==='25' ? '465' : (cfg.smtp_port||'465'))}"></div>
+            <div style="width:170px"><label>加密方式</label>
               <select id="cSmtpSecure">
-                <option value="ssl" \${smtpSec==='ssl'?'selected':''}>SSL/TLS (465)</option>
+                <option value="ssl" \${smtpSec==='ssl'?'selected':''}>SSL/TLS (465，推荐)</option>
                 <option value="starttls" \${smtpSec==='starttls'?'selected':''}>STARTTLS (587)</option>
-                <option value="none" \${smtpSec==='none'?'selected':''}>无加密</option>
               </select>
             </div>
           </div>
@@ -2862,6 +2861,7 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
             <input id="cSmtpTestTo" type="email" placeholder="输入测试收件邮箱..." style="flex:1;min-width:180px">
             <button type="button" class="btn btn-ghost" id="smtpTestBtn">发送测试邮件</button>
           </div>
+          <div id="smtpTestMsg" style="display:none;margin-top:10px;padding:9px 12px;border-radius:8px;font-size:13px"></div>
         </form>\`;
     } else if (S.settingsTab === 'backup') {
       panelHtml = \`<h3 style="margin:0 0 8px">💾 数据备份与恢复</h3>
@@ -3092,19 +3092,49 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
         } catch (err) { toast(err.message); }
       };
     }
+    const smtpSecSel = $('#cSmtpSecure');
+    if (smtpSecSel) {
+      smtpSecSel.onchange = () => {
+        const p = $('#cSmtpPort');
+        if (!p) return;
+        if (smtpSecSel.value === 'ssl' && (p.value === '587' || p.value === '25' || !p.value)) p.value = '465';
+        else if (smtpSecSel.value === 'starttls' && (p.value === '465' || p.value === '25' || !p.value)) p.value = '587';
+      };
+    }
     const smtpTestBtn = $('#smtpTestBtn');
     if (smtpTestBtn) {
       smtpTestBtn.onclick = async () => {
         const to = $('#cSmtpTestTo').value.trim();
         if (!to) return toast('请先输入测试收件邮箱');
+        const msgEl = $('#smtpTestMsg');
+        if (msgEl) msgEl.style.display = 'none';
         smtpTestBtn.disabled = true; smtpTestBtn.textContent = '发送中...';
         try {
           const r = await api('/api/admin/smtp/test', {
             method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ to })
+            body: JSON.stringify({
+              to,
+              smtp_host: $('#cSmtpHost').value.trim(),
+              smtp_port: Number($('#cSmtpPort').value),
+              smtp_secure: $('#cSmtpSecure').value,
+              smtp_user: $('#cSmtpUser').value.trim(),
+              smtp_pass: $('#cSmtpPass').value,
+              smtp_from: $('#cSmtpFrom').value.trim(),
+              smtp_from_name: $('#cSmtpFromName').value.trim()
+            })
           });
+          if (msgEl) {
+            msgEl.style.cssText = 'display:block;margin-top:10px;padding:9px 12px;border-radius:8px;font-size:13px;background:#dcfce7;color:#15803d';
+            msgEl.textContent = '✅ ' + (r.message || '测试邮件已发送');
+          }
           toast(r.message || '测试邮件已发送');
-        } catch (err) { toast(err.message); }
+        } catch (err) {
+          if (msgEl) {
+            msgEl.style.cssText = 'display:block;margin-top:10px;padding:9px 12px;border-radius:8px;font-size:13px;background:#fee2e2;color:#b91c1c';
+            msgEl.textContent = '❌ ' + err.message;
+          }
+          toast(err.message);
+        }
         smtpTestBtn.disabled = false; smtpTestBtn.textContent = '发送测试邮件';
       };
     }

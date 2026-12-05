@@ -100,28 +100,51 @@ class SmtpClient {
   }
 }
 
-export async function getSmtpConfig(db) {
+function normalizeSmtpHost(raw) {
+  let s = String(raw || '').trim();
+  s = s.replace(/^smtps?:\/\//i, '').replace(/\/.*$/, '');
+  const colonIdx = s.lastIndexOf(':');
+  if (colonIdx > 0 && /^\d+$/.test(s.slice(colonIdx + 1))) {
+    s = s.slice(0, colonIdx);
+  }
+  return s.trim();
+}
+
+export async function getSmtpConfig(db, override = null) {
   const s = await getAllSettings(db);
+  const o = override && typeof override === 'object' ? override : {};
+  const rawPass = o.smtp_pass !== undefined ? String(o.smtp_pass) : '';
+  const pass = rawPass && !rawPass.includes('****') ? rawPass : String(s.smtp_pass || '');
+  const host = normalizeSmtpHost(o.smtp_host !== undefined ? o.smtp_host : s.smtp_host);
+  const port = Math.max(1, Math.min(65535, Number(o.smtp_port !== undefined ? o.smtp_port : s.smtp_port) || 465));
+  const rawSec = o.smtp_secure !== undefined ? o.smtp_secure : s.smtp_secure;
+  const secure = ['ssl', 'starttls', 'none'].includes(rawSec) ? rawSec : 'ssl';
+  const user = String(o.smtp_user !== undefined ? o.smtp_user : (s.smtp_user || '')).trim();
+  const from = String((o.smtp_from !== undefined ? o.smtp_from : s.smtp_from) || user).trim();
+  const fromName = String((o.smtp_from_name !== undefined ? o.smtp_from_name : s.smtp_from_name) || s.site_title || 'Cloudflare-File').trim();
   return {
-    enabled: s.smtp_enabled === '1',
-    host: String(s.smtp_host || '').trim(),
-    port: Math.max(1, Math.min(65535, Number(s.smtp_port) || 465)),
-    secure: ['ssl', 'starttls', 'none'].includes(s.smtp_secure) ? s.smtp_secure : 'ssl',
-    user: String(s.smtp_user || '').trim(),
-    pass: String(s.smtp_pass || ''),
-    from: String(s.smtp_from || s.smtp_user || '').trim(),
-    fromName: String(s.smtp_from_name || s.site_title || 'Cloudflare-File').trim(),
+    enabled: o.forceEnabled ? true : s.smtp_enabled === '1',
+    host,
+    port,
+    secure,
+    user,
+    pass,
+    from,
+    fromName,
     siteTitle: String(s.site_title || 'Cloudflare-File 私有云盘').trim(),
   };
 }
 
-export async function sendMail({ db, env, to, subject, html }) {
-  const cfg = await getSmtpConfig(db);
+export async function sendMail({ db, env, to, subject, html, overrideConfig = null }) {
+  const cfg = await getSmtpConfig(db, overrideConfig);
   if (!cfg.enabled) {
     throw new Error('管理员尚未开启 SMTP 邮件服务，请在系统设置中配置并启用 SMTP');
   }
   if (!cfg.host || !cfg.from) {
     throw new Error('SMTP 配置不完整（请填写服务器地址、用户名与发件人邮箱）');
+  }
+  if (cfg.port === 25) {
+    throw new Error('Cloudflare Workers 禁止外连 25 端口，请将 SMTP 端口改为 465（SSL/TLS，推荐）或 587（STARTTLS）');
   }
   if (!isValidEmail(to)) {
     throw new Error('收件人邮箱格式不正确');

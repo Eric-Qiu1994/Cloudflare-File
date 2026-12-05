@@ -2537,6 +2537,18 @@ export async function handleApiRoute(request, env, url) {
       const to = String(body?.to || '').trim();
       if (!isValidEmail(to)) return jsonResponse({ ok: false, error: '请输入有效的测试收件邮箱' }, 400);
       const siteTitle = await getSetting(db, 'site_title', env.SITE_TITLE || 'Cloudflare-File 私有云盘');
+      const overrideConfig = body?.smtp_host !== undefined
+        ? {
+            forceEnabled: true,
+            smtp_host: body.smtp_host,
+            smtp_port: body.smtp_port,
+            smtp_secure: body.smtp_secure,
+            smtp_user: body.smtp_user,
+            smtp_pass: body.smtp_pass,
+            smtp_from: body.smtp_from,
+            smtp_from_name: body.smtp_from_name,
+          }
+        : null;
       try {
         await sendMail({
           db,
@@ -2544,6 +2556,7 @@ export async function handleApiRoute(request, env, url) {
           to,
           subject: `[${siteTitle}] SMTP 测试邮件`,
           html: `<p>这是一封来自 <strong>${siteTitle}</strong> 的 SMTP 测试邮件。</p><p>如果您收到此邮件，说明 SMTP 邮件发送配置已正常工作。</p><p>发送时间：${nowIso()} UTC</p>`,
+          overrideConfig,
         });
         return jsonResponse({ ok: true, message: `测试邮件已发送至 ${to}` });
       } catch (err) {
@@ -2600,6 +2613,9 @@ export async function handleApiRoute(request, env, url) {
       }
       if (body?.smtp_port !== undefined) {
         const p = Math.max(1, Math.min(65535, Math.floor(Number(body.smtp_port) || 465)));
+        if (p === 25) {
+          return jsonResponse({ ok: false, error: 'Cloudflare Workers 禁止外连 25 端口，请改用 465（SSL/TLS，推荐）或 587（STARTTLS）' }, 400);
+        }
         await setSetting(db, 'smtp_port', String(p));
       }
       if (body?.smtp_secure !== undefined) {
