@@ -96,6 +96,13 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .tab-btn:hover{background:#e2e8f0;color:var(--text)}
   .tab-btn:active{transform:scale(.96)}
   .tab-btn.active{background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff;box-shadow:0 4px 12px rgba(79,70,229,.25)}
+  .settings-layout{display:flex;gap:20px;align-items:flex-start}
+  .vtabs{width:196px;flex-shrink:0;display:flex;flex-direction:column;gap:6px;border-right:1px solid var(--border);padding-right:14px}
+  .vtab-btn{width:100%;text-align:left;background:#f8fafc;color:var(--muted);border:0;padding:10px 13px;border-radius:10px;cursor:pointer;font-size:13.5px;font-weight:600;display:flex;align-items:center;gap:8px;transition:background .18s var(--ease),color .18s var(--ease),transform .14s var(--ease),box-shadow .18s var(--ease)}
+  .vtab-btn:hover{background:#eef2ff;color:var(--text);transform:translateX(2px)}
+  .vtab-btn:active{transform:scale(.97)}
+  .vtab-btn.active{background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff;box-shadow:0 4px 12px rgba(79,70,229,.22)}
+  .settings-panel{flex:1;min-width:0;animation:cardIn .18s var(--ease) both}
   .bar{height:6px;background:#e2e8f0;border-radius:999px;overflow:hidden;margin-top:5px;max-width:180px}
   .bar > span{display:block;height:100%;border-radius:999px;background:linear-gradient(90deg,var(--primary),var(--primary2));transition:width .25s var(--ease)}
   .bar > span.warn{background:#f59e0b}
@@ -124,6 +131,7 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .preview-box iframe{width:100%;height:62vh;border:1px solid var(--border);border-radius:8px}
   .muted{color:var(--muted);font-size:12.5px}
   @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms !important;transition-duration:.01ms !important}}
+  @media(max-width:720px){.settings-layout{flex-direction:column}.vtabs{width:100%;flex-direction:row;flex-wrap:wrap;border-right:0;border-bottom:1px solid var(--border);padding-right:0;padding-bottom:12px}.vtab-btn{width:auto}}
   @media(max-width:680px){.hide-sm{display:none}}
 </style>
 </head>
@@ -146,6 +154,8 @@ const S = {
   txRunning: false,
   view: 'drive', // drive | shares | transfers | profile
   profileTab: 'info', // info | password | overview | channels | users | settings
+  settingsTab: 'api', // api | basic | smtp | backup | about
+  showChangeEmail: false,
   profileStats: { files: 0, total_size: 0, shares: 0 },
   folderId: null,
   breadcrumbs: [],
@@ -2275,6 +2285,15 @@ async function loadProfile() {
 
 window.setProfileTab = (tab) => {
   S.profileTab = tab;
+  S.showChangeEmail = false;
+  renderProfile();
+};
+window.setSettingsTab = (tab) => {
+  S.settingsTab = tab;
+  renderProfile();
+};
+window.toggleChangeEmail = (show) => {
+  S.showChangeEmail = Boolean(show);
   renderProfile();
 };
 
@@ -2293,9 +2312,12 @@ function renderProfile() {
       ['overview', '📊 系统概览'],
       ['channels', '☁️ 存储渠道'],
       ['users', '👥 用户管理'],
-      ['api', '🔑 API 设置'],
       ['settings', '⚙️ 系统设置']
     );
+    if (S.profileTab === 'api') {
+      S.profileTab = 'settings';
+      S.settingsTab = 'api';
+    }
   } else if (!['info', 'password'].includes(S.profileTab)) {
     S.profileTab = 'info';
   }
@@ -2323,19 +2345,32 @@ function renderProfile() {
         <div style="border-top:1px solid var(--border);margin:22px 0 14px;padding-top:18px">
           <h3 style="margin:0 0 8px">📧 邮箱绑定</h3>
           \${hasEmail ? \`
-            <div style="margin-bottom:10px">当前已绑定邮箱：<strong>\${esc(S.user.email)}</strong> <span class="badge badge-on">已绑定</span></div>
-            <p class="muted" style="margin:0 0 12px">如需更换邮箱，请先向旧邮箱发送验证码；若旧邮箱已无法使用，请联系管理员在用户管理中为您生成重置邮箱链接。</p>
-            <form id="changeEmailForm">
-              <div id="emailMsg" style="display:none;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px"></div>
-              <label>旧邮箱验证码</label>
-              <div class="row" style="gap:8px">
-                <input id="chgEmailCode" required maxlength="6" placeholder="输入旧邮箱收到的 6 位验证码" style="flex:1">
-                <button type="button" class="btn btn-ghost" id="sendOldCodeBtn" style="flex-shrink:0">发送旧邮箱验证码</button>
+            <div class="row" style="gap:10px;margin-bottom:10px">
+              <span>当前已绑定邮箱：<strong>\${esc(S.user.email)}</strong> <span class="badge badge-on">已绑定</span></span>
+              \${S.showChangeEmail
+                ? '<button type="button" class="btn btn-sm btn-ghost" onclick="toggleChangeEmail(false)">收起</button>'
+                : '<button type="button" class="btn btn-sm btn-ghost" onclick="toggleChangeEmail(true)">更换邮箱</button>'
+              }
+            </div>
+            \${S.showChangeEmail ? \`
+              <div style="background:#f8fafc;border:1px solid var(--border);border-radius:12px;padding:14px;margin-top:8px;animation:cardIn .18s var(--ease) both">
+                <p class="muted" style="margin:0 0 10px">更换邮箱需先验证旧邮箱验证码；若旧邮箱已无法使用，请联系管理员在用户管理中为您生成重置邮箱链接。</p>
+                <form id="changeEmailForm">
+                  <div id="emailMsg" style="display:none;padding:9px 12px;border-radius:8px;font-size:13px;margin-bottom:10px"></div>
+                  <label>旧邮箱验证码</label>
+                  <div class="row" style="gap:8px">
+                    <input id="chgEmailCode" required maxlength="6" placeholder="输入旧邮箱收到的 6 位验证码" style="flex:1">
+                    <button type="button" class="btn btn-ghost" id="sendOldCodeBtn" style="flex-shrink:0">发送旧邮箱验证码</button>
+                  </div>
+                  <label>新邮箱地址</label>
+                  <input id="chgEmailNew" type="email" required placeholder="输入新的邮箱地址">
+                  <div class="row" style="margin-top:14px;gap:8px">
+                    <button class="btn" type="submit">验证并更改邮箱</button>
+                    <button type="button" class="btn btn-ghost" onclick="toggleChangeEmail(false)">取消</button>
+                  </div>
+                </form>
               </div>
-              <label>新邮箱地址</label>
-              <input id="chgEmailNew" type="email" required placeholder="输入新的邮箱地址">
-              <div style="margin-top:14px"><button class="btn" type="submit">验证并更改邮箱</button></div>
-            </form>
+            \` : '<div class="muted">绑定邮箱可用于登录页自助找回密码。</div>'}
           \` : \`
             <div style="margin-bottom:10px">当前状态：<span class="muted">未绑定邮箱</span></div>
             <p class="muted" style="margin:0 0 12px">首次绑定邮箱无需验证码，绑定后可用于登录页自助找回密码。</p>
@@ -2366,7 +2401,7 @@ function renderProfile() {
       </div>\`;
   } else if (S.profileTab === 'overview' && isAdmin) {
     const st = S.adminStats || { files: 0, total_size: 0, users: 0, shares: 0, views: 0, downloads: 0, by_channel: [] };
-    const chRows = (st.by_channel || []).map((c) => \`<tr><td><span class="\${badgeClass(c.channel_type)}">\${esc(c.channel_type)}</span></td><td>\${c.count}</td><td>\${fmtSize(c.size)}</td></tr>\`).join('') || '<tr><td colspan="3" class="muted">暂无存储数据</td></tr>';
+    const chRows = (st.by_channel || []).map((c) => \`<tr><td><span class="\${badgeClass(c.channel_type)}">\${esc(c.channel_type)}</span></td><td>\${fmtSize(c.size)}</td></tr>\`).join('') || '<tr><td colspan="2" class="muted">暂无存储数据</td></tr>';
     tabContent = \`
       <div class="grid">
         <div class="stat"><div class="k">全站文件总数</div><div class="v">\${st.files}</div></div>
@@ -2374,22 +2409,23 @@ function renderProfile() {
         <div class="stat"><div class="k">注册用户数</div><div class="v">\${st.users}</div></div>
         <div class="stat"><div class="k">分享浏览 / 下载</div><div class="v">\${st.views} / \${st.downloads}</div></div>
       </div>
-      <h4 style="margin:8px 0 10px">按存储渠道分布</h4>
-      <table><thead><tr><th>渠道类型</th><th>文件数</th><th>占用空间</th></tr></thead><tbody>\${chRows}</tbody></table>\`;
+      <h4 style="margin:8px 0 10px">按渠道类型空间占用</h4>
+      <table><thead><tr><th>渠道类型</th><th>占用空间</th></tr></thead><tbody>\${chRows}</tbody></table>\`;
   } else if (S.profileTab === 'channels' && isAdmin) {
     const rows = (S.adminChannels || []).map((c) => {
       const used = Number(c.used_bytes || 0);
       const filesCnt = Number(c.file_count || 0);
       const quotaGb = Number(c.quota_gb || 0);
-      let capHtml = \`<div><strong>\${fmtSize(used)}</strong> <span class="muted">/ 不限</span></div><div class="muted" style="font-size:11.5px">\${filesCnt} 个文件</div>\`;
+      let capHtml = \`<div><strong>\${fmtSize(used)}</strong> <span class="muted">/ 不限</span></div>\`;
       if (quotaGb > 0) {
         const pct = Math.min(100, (used / (quotaGb * 1024 * 1024 * 1024)) * 100);
         const cls = pct >= 95 ? 'full' : (pct >= 80 ? 'warn' : '');
-        capHtml = \`<div><strong>\${fmtSize(used)}</strong> <span class="muted">/ \${quotaGb} GB (\${pct.toFixed(1)}%)</span></div><div class="bar"><span class="\${cls}" style="width:\${Math.max(pct > 0 ? 2 : 0, pct)}%"></span></div><div class="muted" style="font-size:11.5px">\${filesCnt} 个文件</div>\`;
+        capHtml = \`<div><strong>\${fmtSize(used)}</strong> <span class="muted">/ \${quotaGb} GB (\${pct.toFixed(1)}%)</span></div><div class="bar"><span class="\${cls}" style="width:\${Math.max(pct > 0 ? 2 : 0, pct)}%"></span></div>\`;
       }
       return \`<tr>
       <td><strong>\${esc(c.name)}</strong> \${c.is_default?'<span class="badge">默认</span>':''} \${c.config?.keepOriginalName?'<span class="badge" style="background:#e0f2fe;color:#0369a1">存原名</span>':''} \${c.config?.hideFiles?'<span class="badge" style="background:#fee2e2;color:#b91c1c">已隐藏</span>':''}</td>
       <td><span class="\${badgeClass(c.type)}">\${esc(c.type)}</span></td>
+      <td><strong>\${filesCnt}</strong></td>
       <td>\${capHtml}</td>
       <td>\${c.enabled ? '✅ 启用' : '⛔ 禁用'}</td>
       <td>
@@ -2402,9 +2438,9 @@ function renderProfile() {
         </div>
       </td>
     </tr>\`;
-    }).join('') || '<tr><td colspan="5" class="muted">暂无存储渠道，请添加</td></tr>';
+    }).join('') || '<tr><td colspan="6" class="muted">暂无存储渠道，请添加</td></tr>';
     tabContent = \`<div class="row" style="margin-bottom:12px"><h3 style="margin:0">多渠道存储配置</h3><span class="spacer"></span><button class="btn" onclick="openAddChannelModal()">+ 新增存储渠道</button></div>
-      <table><thead><tr><th>名称</th><th>类型</th><th>已用 / 容量</th><th>状态</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table>\`;
+      <table><thead><tr><th>名称</th><th>类型</th><th>文件数</th><th>已用 / 容量</th><th>状态</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table>\`;
   } else if (S.profileTab === 'users' && isAdmin) {
     const rows = (S.adminUsers || []).map((u) => \`<tr>
       <td><strong>\${esc(u.username)}</strong>\${u.nickname ? ' <span class="muted">(' + esc(u.nickname) + ')</span>' : ''}</td>
@@ -2424,22 +2460,39 @@ function renderProfile() {
     tabContent = \`<div class="row" style="margin-bottom:12px"><h3 style="margin:0">用户管理</h3><span class="spacer"></span><button class="btn" onclick="openAddUserModal()">+ 新增用户</button></div>
       <p class="muted" style="margin:0 0 12px">未绑定邮箱的用户可由管理员直接重置密码；已绑定邮箱但旧邮箱失效的用户，可生成「重置邮箱链接」交由用户验证当前密码后自行更换邮箱。</p>
       <table><thead><tr><th>用户名 / 昵称</th><th class="hide-sm">绑定邮箱</th><th>角色</th><th>状态</th><th class="hide-sm">创建时间</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table>\`;
-  } else if (S.profileTab === 'api' && isAdmin) {
+  } else if (S.profileTab === 'settings' && isAdmin) {
     const cfg = S.adminSettings || {};
+    const backupOn = cfg.backup_enabled !== '0';
+    const smtpOn = cfg.smtp_enabled === '1';
+    const smtpSec = cfg.smtp_secure || 'ssl';
     const apiUrl = location.origin + '/api.php';
-    tabContent = \`<h3 style="margin:0 0 12px">update-file 兼容 API 设置</h3>
-      <form id="apiCfgForm">
-        <label style="display:flex;align-items:center;gap:8px;margin-top:4px"><input id="cEnabled" type="checkbox" style="width:auto" \${cfg.api_enabled==='1'?'checked':''}> 启用 /api.php 兼容接口</label>
-        <label>API Token（支持 Bearer / X-API-Token / ?token=）</label>
-        <div class="row"><input id="cToken" value="\${esc(cfg.api_token||'')}" style="flex:1"><button type="button" class="btn btn-ghost" onclick="regenToken()">重新生成</button></div>
-        <div class="row">
-          <div style="flex:1"><label>允许的后缀（逗号分隔，留空不限）</label><input id="cExt" value="\${esc(cfg.api_allowed_ext||'')}"></div>
-          <div style="width:210px"><label>单文件上限 (MB，0 为不限)</label><input id="cMax" type="number" min="0" value="\${esc(cfg.api_max_mb ?? '100')}"></div>
-        </div>
-        <div style="margin-top:14px"><button class="btn" type="submit">保存 API 设置</button></div>
-      </form>
-      <h4 style="margin:20px 0 8px">update-file API 调用示例</h4>
-      <pre># 上传文件（可选 -F "channel_id=1" 指定存储渠道）
+    const subTabs = [
+      ['api', '🔑 API 设置'],
+      ['basic', '🛠️ 系统基础设置'],
+      ['smtp', '📧 SMTP 邮件设置'],
+      ['backup', '💾 全量数据备份与恢复'],
+      ['about', 'ℹ️ 关于'],
+    ];
+    if (!subTabs.some(([id]) => id === S.settingsTab)) S.settingsTab = 'api';
+    const vNav = subTabs
+      .map(([id, label]) => \`<button class="vtab-btn \${S.settingsTab===id?'active':''}" onclick="setSettingsTab('\${id}')">\${label}</button>\`)
+      .join('');
+
+    let panelHtml = '';
+    if (S.settingsTab === 'api') {
+      panelHtml = \`<h3 style="margin:0 0 12px">update-file 兼容 API 设置</h3>
+        <form id="apiCfgForm">
+          <label style="display:flex;align-items:center;gap:8px;margin-top:4px"><input id="cEnabled" type="checkbox" style="width:auto" \${cfg.api_enabled==='1'?'checked':''}> 启用 /api.php 兼容接口</label>
+          <label>API Token（支持 Bearer / X-API-Token / ?token=）</label>
+          <div class="row"><input id="cToken" value="\${esc(cfg.api_token||'')}" style="flex:1"><button type="button" class="btn btn-ghost" onclick="regenToken()">重新生成</button></div>
+          <div class="row">
+            <div style="flex:1"><label>允许的后缀（逗号分隔，留空不限）</label><input id="cExt" value="\${esc(cfg.api_allowed_ext||'')}"></div>
+            <div style="width:210px"><label>单文件上限 (MB，0 为不限)</label><input id="cMax" type="number" min="0" value="\${esc(cfg.api_max_mb ?? '100')}"></div>
+          </div>
+          <div style="margin-top:14px"><button class="btn" type="submit">保存 API 设置</button></div>
+        </form>
+        <h4 style="margin:20px 0 8px">update-file API 调用示例</h4>
+        <pre># 上传文件（可选 -F "channel_id=1" 指定存储渠道）
 curl -X POST "\${apiUrl}" -H "Authorization: Bearer \${esc(cfg.api_token||'')}" -F "file=@./demo.png"
 
 # 获取文件列表
@@ -2450,26 +2503,20 @@ curl -OJ "\${apiUrl}?action=download&id=1" -H "Authorization: Bearer \${esc(cfg.
 
 # 删除文件
 curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token||'')}"</pre>\`;
-  } else if (S.profileTab === 'settings' && isAdmin) {
-    const cfg = S.adminSettings || {};
-    const backupOn = cfg.backup_enabled !== '0';
-    const smtpOn = cfg.smtp_enabled === '1';
-    const smtpSec = cfg.smtp_secure || 'ssl';
-    tabContent = \`<h3 style="margin:0 0 12px">系统基础设置</h3>
-      <form id="sysCfgForm" style="max-width:640px">
-        <label>站点名称</label><input id="cTitle" value="\${esc(cfg.site_title||'')}">
-        <label>允许在线编辑的文件后缀（英文逗号分隔，如 txt,md,json,key,conf；留空则关闭在线编辑）</label>
-        <input id="cEditExt" value="\${esc(cfg.editable_ext||'')}" placeholder="txt,md,json,yml,yaml,key,conf,log">
-        <label>OneDrive 单分片大小 (MB，5–60，默认 30，自动按 320 KiB 对齐)</label>
-        <input id="cOdChunk" type="number" min="5" max="60" value="\${esc(cfg.onedrive_chunk_mb ?? '30')}" style="max-width:220px">
-        <label style="display:flex;align-items:center;gap:8px;margin-top:14px"><input id="cBackupEnabled" type="checkbox" style="width:auto" \${backupOn?'checked':''}> 开启数据备份与恢复功能</label>
-        <div style="margin-top:14px"><button class="btn" type="submit">保存系统设置</button></div>
-      </form>
-
-      <div style="border-top:1px solid var(--border);margin:22px 0 16px;padding-top:18px;max-width:640px">
-        <h3 style="margin:0 0 8px">📧 SMTP 邮件设置</h3>
+    } else if (S.settingsTab === 'basic') {
+      panelHtml = \`<h3 style="margin:0 0 12px">系统基础设置</h3>
+        <form id="sysCfgForm" style="max-width:600px">
+          <label>站点名称</label><input id="cTitle" value="\${esc(cfg.site_title||'')}">
+          <label>允许在线编辑的文件后缀（英文逗号分隔，如 txt,md,json,key,conf；留空则关闭在线编辑）</label>
+          <input id="cEditExt" value="\${esc(cfg.editable_ext||'')}" placeholder="txt,md,json,yml,yaml,key,conf,log">
+          <label>OneDrive 单分片大小 (MB，5–60，默认 30，自动按 320 KiB 对齐)</label>
+          <input id="cOdChunk" type="number" min="5" max="60" value="\${esc(cfg.onedrive_chunk_mb ?? '30')}" style="max-width:220px">
+          <div style="margin-top:16px"><button class="btn" type="submit">保存基础设置</button></div>
+        </form>\`;
+    } else if (S.settingsTab === 'smtp') {
+      panelHtml = \`<h3 style="margin:0 0 8px">📧 SMTP 邮件设置</h3>
         <p class="muted" style="margin:0 0 12px">用于找回密码和更改绑定邮箱验证码发送。Cloudflare Workers 默认禁用 25 端口，请使用 465 (SSL/TLS) 或 587 (STARTTLS) 及邮箱授权码。</p>
-        <form id="smtpCfgForm">
+        <form id="smtpCfgForm" style="max-width:620px">
           <label style="display:flex;align-items:center;gap:8px;margin-top:4px"><input id="cSmtpEnabled" type="checkbox" style="width:auto" \${smtpOn?'checked':''}> 启用 SMTP 邮件服务</label>
           <div class="row">
             <div style="flex:2"><label>SMTP 服务器地址</label><input id="cSmtpHost" value="\${esc(cfg.smtp_host||'')}" placeholder="例如：smtp.qq.com / smtp.gmail.com"></div>
@@ -2495,12 +2542,11 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
             <input id="cSmtpTestTo" type="email" placeholder="输入测试收件邮箱..." style="flex:1;min-width:180px">
             <button type="button" class="btn btn-ghost" id="smtpTestBtn">发送测试邮件</button>
           </div>
-        </form>
-      </div>
-
-      <div style="border-top:1px solid var(--border);margin:22px 0 16px;padding-top:18px;max-width:640px">
-        <h3 style="margin:0 0 8px">💾 全量数据备份与恢复</h3>
+        </form>\`;
+    } else if (S.settingsTab === 'backup') {
+      panelHtml = \`<h3 style="margin:0 0 8px">💾 全量数据备份与恢复</h3>
         <p class="muted" style="margin:0 0 14px">备份内容包含：全部系统与 API/SMTP 设置、用户账号及绑定邮箱、多渠道完整配置、目录结构、所有文件原名与存储渠道文件 Key 的对应关系、直链开关与分享记录（含敏感密钥，请妥善保管备份文件）。</p>
+        <label style="display:flex;align-items:center;gap:8px;margin:0 0 16px"><input id="cBackupEnabled" type="checkbox" style="width:auto" \${backupOn?'checked':''}> 开启数据备份与恢复功能</label>
         \${backupOn ? \`
           <div class="row" style="gap:10px;margin-bottom:12px">
             <a class="btn" href="/api/admin/backup/export" style="text-decoration:none">⬇️ 导出全量备份 (.json)</a>
@@ -2512,8 +2558,27 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
             <input id="restoreFileInput" type="file" accept=".json,application/json" style="display:none">
           </div>
           <div id="restoreStatus" class="muted"></div>
-        \` : '<div class="muted" style="padding:10px 12px;background:#f8fafc;border-radius:8px">当前已关闭备份与恢复功能，勾选上方「开启数据备份与恢复功能」并保存后即可使用。</div>'}
-      </div>\`;
+        \` : '<div class="muted" style="padding:10px 12px;background:#f8fafc;border-radius:8px">当前已关闭备份与恢复功能，勾选上方开关即可启用。</div>'}\`;
+    } else if (S.settingsTab === 'about') {
+      const st = S.adminStats || { files: 0, total_size: 0, users: 0, shares: 0 };
+      panelHtml = \`<h3 style="margin:0 0 10px">ℹ️ 关于 Cloudflare-File</h3>
+        <p class="muted" style="margin:0 0 14px">基于 Cloudflare Workers + D1 的多渠道私有云盘系统，完整兼容 <code>update-file</code>（<code>/api.php</code>）文件管理接口。</p>
+        <div class="grid" style="max-width:620px">
+          <div class="stat"><div class="k">运行架构</div><div class="v" style="font-size:16px">CF Workers + D1</div></div>
+          <div class="stat"><div class="k">支持存储渠道</div><div class="v" style="font-size:16px">19 种多云存储</div></div>
+          <div class="stat"><div class="k">已配置渠道</div><div class="v" style="font-size:16px">\${(S.adminChannels || []).length} 个</div></div>
+          <div class="stat"><div class="k">托管文件 / 用户</div><div class="v" style="font-size:16px">\${st.files} / \${st.users}</div></div>
+        </div>
+        <div style="background:#f8fafc;border:1px solid var(--border);border-radius:12px;padding:14px 16px;max-width:620px;font-size:13.5px;line-height:1.8">
+          <div><strong>核心特性：</strong></div>
+          <div>• 对象存储（R2 / 阿里云 OSS / 腾讯云 COS / 华为云 OBS / B2 / MinIO / S3）与主流网盘（OneDrive / Google Drive 含共享盘 / 阿里云盘 / 夸克 / 百度 / Yandex / OpenList / Hugging Face / GitHub / Telegram / WebDAV）</div>
+          <div>• 大文件分片多线程断点续传、云端跨渠道分片复制、文件夹嵌套加密分享、在线文本编辑与右键菜单</div>
+          <div>• SMTP 邮件找回密码、首次免验证码绑定邮箱、管理员一次性重置邮箱链接、全量 JSON 备份与恢复</div>
+          <div style="margin-top:10px"><strong>项目仓库：</strong> <a href="https://github.com/Eric-Qiu1994/Cloudflare-File" target="_blank" style="color:var(--primary)">https://github.com/Eric-Qiu1994/Cloudflare-File</a></div>
+        </div>\`;
+    }
+
+    tabContent = \`<div class="settings-layout"><div class="vtabs">\${vNav}</div><div class="settings-panel">\${panelHtml}</div></div>\`;
   }
 
   renderShell(\`
@@ -2598,6 +2663,7 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
             body: JSON.stringify({ code: $('#chgEmailCode').value.trim(), new_email: $('#chgEmailNew').value.trim() })
           });
           S.user = r.user;
+          S.showChangeEmail = false;
           toast('邮箱已成功更改');
           renderProfile();
         } catch (err) { showEmailMsg(err.message, false); }
@@ -2628,42 +2694,59 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
         msg.textContent = err.message;
       }
     };
-  } else if (S.profileTab === 'api' && isAdmin) {
-    $('#apiCfgForm').onsubmit = async (e) => {
-      e.preventDefault();
-      try {
-        await api('/api/admin/settings', {
-          method: 'PUT', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            api_enabled: $('#cEnabled').checked,
-            api_token: $('#cToken').value,
-            api_allowed_ext: $('#cExt').value,
-            api_max_mb: Number($('#cMax').value)
-          })
-        });
-        toast('API 设置已保存');
-        loadProfile();
-      } catch (err) { toast(err.message); }
-    };
   } else if (S.profileTab === 'settings' && isAdmin) {
-    $('#sysCfgForm').onsubmit = async (e) => {
-      e.preventDefault();
-      try {
-        await api('/api/admin/settings', {
-          method: 'PUT', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            site_title: $('#cTitle').value,
-            editable_ext: $('#cEditExt').value,
-            onedrive_chunk_mb: Number($('#cOdChunk').value),
-            backup_enabled: $('#cBackupEnabled').checked
-          })
-        });
-        S.editableExt = $('#cEditExt').value.toLowerCase().replace(/[^a-z0-9,]/g, '').split(',').filter(Boolean);
-        S.onedriveChunkMb = Math.max(5, Math.min(60, Math.floor(Number($('#cOdChunk').value) || 30)));
-        toast('系统设置已保存');
-        loadProfile();
-      } catch (err) { toast(err.message); }
-    };
+    const apiForm = $('#apiCfgForm');
+    if (apiForm) {
+      apiForm.onsubmit = async (e) => {
+        e.preventDefault();
+        try {
+          await api('/api/admin/settings', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              api_enabled: $('#cEnabled').checked,
+              api_token: $('#cToken').value,
+              api_allowed_ext: $('#cExt').value,
+              api_max_mb: Number($('#cMax').value)
+            })
+          });
+          toast('API 设置已保存');
+          loadProfile();
+        } catch (err) { toast(err.message); }
+      };
+    }
+    const sysForm = $('#sysCfgForm');
+    if (sysForm) {
+      sysForm.onsubmit = async (e) => {
+        e.preventDefault();
+        try {
+          await api('/api/admin/settings', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              site_title: $('#cTitle').value,
+              editable_ext: $('#cEditExt').value,
+              onedrive_chunk_mb: Number($('#cOdChunk').value)
+            })
+          });
+          S.editableExt = $('#cEditExt').value.toLowerCase().replace(/[^a-z0-9,]/g, '').split(',').filter(Boolean);
+          S.onedriveChunkMb = Math.max(5, Math.min(60, Math.floor(Number($('#cOdChunk').value) || 30)));
+          toast('基础设置已保存');
+          loadProfile();
+        } catch (err) { toast(err.message); }
+      };
+    }
+    const backupToggle = $('#cBackupEnabled');
+    if (backupToggle) {
+      backupToggle.onchange = async () => {
+        try {
+          await api('/api/admin/settings', {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ backup_enabled: backupToggle.checked })
+          });
+          toast(backupToggle.checked ? '已开启备份与恢复功能' : '已关闭备份与恢复功能');
+          loadProfile();
+        } catch (err) { toast(err.message); }
+      };
+    }
     const smtpForm = $('#smtpCfgForm');
     if (smtpForm) {
       smtpForm.onsubmit = async (e) => {
