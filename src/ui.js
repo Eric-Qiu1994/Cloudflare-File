@@ -69,7 +69,11 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .badge-drive{background:#ede9fe;color:#6d28d9}
   .badge-gh{background:#e2e8f0;color:#0f172a}
   .badge-on{background:#dcfce7;color:#15803d;margin-left:6px}
-  .file-row[draggable="true"]{cursor:grab}
+  .file-row[draggable="true"]{cursor:grab;user-select:none}
+  .file-row.selected td{background:#eef2ff !important}
+  .file-row.selected td:first-child{box-shadow:inset 3px 0 0 var(--primary)}
+  .batch-bar{display:none;align-items:center;gap:8px;flex-wrap:wrap;padding:9px 12px;margin-bottom:12px;border-radius:10px;background:#eef2ff;border:1px solid #c7d2fe;animation:cardIn .16s var(--ease) both}
+  .batch-bar.open{display:flex}
   .drop-target.drag-over,.drop-target.drag-over td{background:#e0e7ff !important;outline:2px dashed var(--primary)}
   .user-menu{position:relative}
   .user-trigger{background:rgba(255,255,255,.18);color:#fff;border:0;padding:5px 12px 5px 6px;border-radius:999px;cursor:pointer;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:8px;transition:background .18s var(--ease),transform .14s var(--ease)}
@@ -153,9 +157,12 @@ const S = {
   txSeq: 1,
   txRunning: false,
   view: 'drive', // drive | shares | transfers | profile
-  profileTab: 'info', // info | password | overview | channels | users | settings
+  profileTab: 'info', // info | password | channels | users | settings
   settingsTab: 'api', // api | basic | smtp | backup | about
   showChangeEmail: false,
+  selectedFileIds: [],
+  lastSelectedFileId: null,
+  _dragFileIds: [],
   profileStats: { files: 0, total_size: 0, shares: 0 },
   folderId: null,
   breadcrumbs: [],
@@ -582,6 +589,8 @@ async function loadDrive() {
   S.breadcrumbs = data.breadcrumbs || [];
   S.folders = data.folders || [];
   S.files = data.files || [];
+  const validIds = new Set(S.files.map((f) => f.id));
+  S.selectedFileIds = (S.selectedFileIds || []).filter((id) => validIds.has(id));
   renderDrive();
 }
 
@@ -590,6 +599,7 @@ function renderDrive() {
   const crumbs = [\`<a class="drop-target" style="padding:2px 6px;border-radius:6px" onclick="goFolder(null)" ondragover="dragOverTarget(event)" ondragleave="dragLeaveTarget(event)" ondrop="dropToFolder(event, null)">根目录</a>\`].concat(
     S.breadcrumbs.map((b) => \` / <a class="drop-target" style="padding:2px 6px;border-radius:6px" onclick="goFolder(\${b.id})" ondragover="dragOverTarget(event)" ondragleave="dragLeaveTarget(event)" ondrop="dropToFolder(event, \${b.id})">\${esc(b.name)}</a>\`)
   ).join('');
+  const selSet = new Set(S.selectedFileIds || []);
 
   const rows = [
     ...S.folders.map((f) => \`<tr class="drop-target" oncontextmenu="openCtxMenu(event, 'folder', \${f.id})" ondragover="dragOverTarget(event)" ondragleave="dragLeaveTarget(event)" ondrop="dropToFolder(event, \${f.id})">
@@ -599,8 +609,8 @@ function renderDrive() {
       <td class="hide-sm muted">\${esc(f.created_at)}</td>
       <td class="muted">-</td>
     </tr>\`),
-    ...S.files.map((f) => \`<tr class="file-row" draggable="true" oncontextmenu="openCtxMenu(event, 'file', \${f.id})" ondragstart="dragFileStart(event, \${f.id})">
-      <td><span class="muted" style="margin-right:6px" title="拖动可移动到其他文件夹">⋮⋮</span><strong>\${esc(f.original_name)}</strong></td>
+    ...S.files.map((f) => \`<tr class="file-row \${selSet.has(f.id) ? 'selected' : ''}" data-fid="\${f.id}" draggable="true" onclick="onFileRowClick(event, \${f.id})" oncontextmenu="openCtxMenu(event, 'file', \${f.id})" ondragstart="dragFileStart(event, \${f.id})">
+      <td><span class="muted" style="margin-right:6px" title="拖动可移动到其他文件夹（支持多选拖动）">⋮⋮</span><strong>\${esc(f.original_name)}</strong></td>
       <td class="hide-sm"><span class="\${badgeClass(f.channel_type)}" title="\${esc(f.channel_type)}" style="text-transform:none">\${esc(f.channel_name || f.channel_type)}</span></td>
       <td class="hide-sm">\${fmtSize(f.size)}</td>
       <td class="hide-sm muted">\${esc(f.created_at)}</td>
@@ -645,7 +655,17 @@ function renderDrive() {
       <input id="folderInput" type="file" webkitdirectory directory multiple style="display:none">
     </div>
     <div class="card">
-      <div class="crumbs">\${crumbs}<span class="spacer"></span><span class="muted" style="font-size:12px">右键点击文件或文件夹打开操作菜单</span></div>
+      <div class="crumbs">\${crumbs}<span class="spacer"></span><span class="muted" style="font-size:12px">按住 Ctrl 点击可多选文件（支持批量拖动）· 右键打开操作菜单</span></div>
+      <div id="batchBar" class="batch-bar \${selSet.size > 0 ? 'open' : ''}">
+        <strong id="batchCount" style="color:var(--primary);font-size:13px">已选中 \${selSet.size} 个文件</strong>
+        <button class="btn btn-sm" onclick="batchDownloadSelected()">⬇️ 下载</button>
+        <button class="btn btn-sm btn-ghost" onclick="openBatchCopyModal()">📋 复制</button>
+        <button class="btn btn-sm btn-ghost" onclick="openBatchMoveModal()">📦 移动</button>
+        <button class="btn btn-sm btn-danger" onclick="batchDeleteSelected()">🗑️ 删除</button>
+        <span class="spacer"></span>
+        <button class="btn btn-sm btn-ghost" onclick="selectAllFiles()">全选本页</button>
+        <button class="btn btn-sm btn-ghost" onclick="clearFileSelection()">取消选择</button>
+      </div>
       <table>
         <thead><tr><th>名称</th><th class="hide-sm">存储渠道</th><th class="hide-sm">大小</th><th class="hide-sm">上传时间</th><th>是否开启直链</th></tr></thead>
         <tbody>\${rows}</tbody>
@@ -1782,8 +1802,8 @@ window.delOfflineTask = async (id) => {
   try { await api('/api/offline-tasks/' + id, { method: 'DELETE' }); toast('任务已删除'); openOfflineTasksModal(); } catch (e) { toast(e.message); }
 };
 
-window.goFolder = (id) => { S.folderId = id; S.search = ''; loadDrive(); };
-window.doSearch = () => { S.search = $('#searchBox').value.trim(); loadDrive(); };
+window.goFolder = (id) => { S.folderId = id; S.search = ''; S.selectedFileIds = []; S.lastSelectedFileId = null; loadDrive(); };
+window.doSearch = () => { S.search = $('#searchBox').value.trim(); S.selectedFileIds = []; S.lastSelectedFileId = null; loadDrive(); };
 window.copyText = (t) => { navigator.clipboard?.writeText(t); toast('已复制到剪贴板'); };
 window.createFolderPrompt = async () => {
   const name = prompt('请输入新文件夹名称：');
@@ -1868,20 +1888,243 @@ window.toggleDirect = async (id, enabled) => {
   } catch (e) { toast(e.message); }
 };
 
-window.moveFileTo = async (fileId, targetFolderId) => {
+function syncSelectionUi() {
+  const selSet = new Set(S.selectedFileIds || []);
+  document.querySelectorAll('tr.file-row[data-fid]').forEach((tr) => {
+    const id = Number(tr.getAttribute('data-fid'));
+    tr.classList.toggle('selected', selSet.has(id));
+  });
+  const bar = $('#batchBar');
+  const cnt = $('#batchCount');
+  if (bar) bar.classList.toggle('open', selSet.size > 0);
+  if (cnt) cnt.textContent = '已选中 ' + selSet.size + ' 个文件';
+}
+
+window.clearFileSelection = () => {
+  S.selectedFileIds = [];
+  S.lastSelectedFileId = null;
+  syncSelectionUi();
+};
+
+window.selectAllFiles = () => {
+  S.selectedFileIds = (S.files || []).map((f) => f.id);
+  S.lastSelectedFileId = S.selectedFileIds[S.selectedFileIds.length - 1] || null;
+  syncSelectionUi();
+};
+
+window.onFileRowClick = (e, fileId) => {
+  if (e.target.closest('button,a,input,select')) return;
+  const ids = (S.files || []).map((f) => f.id);
+  if (e.ctrlKey || e.metaKey) {
+    e.preventDefault();
+    const idx = S.selectedFileIds.indexOf(fileId);
+    if (idx >= 0) S.selectedFileIds.splice(idx, 1);
+    else S.selectedFileIds.push(fileId);
+    S.lastSelectedFileId = fileId;
+  } else if (e.shiftKey && S.lastSelectedFileId) {
+    e.preventDefault();
+    const a = ids.indexOf(S.lastSelectedFileId);
+    const b = ids.indexOf(fileId);
+    if (a >= 0 && b >= 0) {
+      const [lo, hi] = a <= b ? [a, b] : [b, a];
+      const range = ids.slice(lo, hi + 1);
+      S.selectedFileIds = Array.from(new Set([...S.selectedFileIds, ...range]));
+    } else {
+      S.selectedFileIds = [fileId];
+    }
+  } else {
+    if (S.selectedFileIds.length === 1 && S.selectedFileIds[0] === fileId) {
+      S.selectedFileIds = [];
+      S.lastSelectedFileId = null;
+    } else {
+      S.selectedFileIds = [fileId];
+      S.lastSelectedFileId = fileId;
+    }
+  }
+  syncSelectionUi();
+};
+
+window.batchDownloadSelected = () => {
+  const selected = (S.files || []).filter((f) => (S.selectedFileIds || []).includes(f.id));
+  if (!selected.length) return toast('请先选择文件');
+  toast('开始下载 ' + selected.length + ' 个文件');
+  selected.forEach((f, idx) => {
+    setTimeout(() => {
+      const a = document.createElement('a');
+      a.href = '/api/files/' + f.id + '/download';
+      a.download = f.original_name || '';
+      a.style.display = 'none';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+    }, idx * 280);
+  });
+};
+
+window.batchDeleteSelected = async () => {
+  const ids = [...(S.selectedFileIds || [])];
+  if (!ids.length) return toast('请先选择文件');
+  if (!confirm('确认永久删除已选中的 ' + ids.length + ' 个文件？')) return;
+  let ok = 0, fail = 0;
+  for (const id of ids) {
+    try { await api('/api/files/' + id, { method: 'DELETE' }); ok++; } catch { fail++; }
+  }
+  S.selectedFileIds = [];
+  S.lastSelectedFileId = null;
+  toast(fail ? ('已删除 ' + ok + ' 个，失败 ' + fail + ' 个') : ('已删除 ' + ok + ' 个文件'));
+  loadDrive();
+};
+
+window.moveFilesTo = async (fileIds, targetFolderId) => {
+  const ids = (fileIds || []).filter((n) => Number(n) > 0);
+  if (!ids.length) return;
+  let ok = 0, fail = 0;
+  for (const fid of ids) {
+    try {
+      await api('/api/files/' + fid, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folder_id: targetFolderId })
+      });
+      ok++;
+    } catch { fail++; }
+  }
+  S.selectedFileIds = [];
+  S.lastSelectedFileId = null;
+  if (ids.length === 1 && ok === 1) toast('文件已移动');
+  else toast(fail ? ('已移动 ' + ok + ' 个文件，失败 ' + fail + ' 个') : ('已移动 ' + ok + ' 个文件'));
+  loadDrive();
+};
+
+window.moveFileTo = async (fileId, targetFolderId) => moveFilesTo([fileId], targetFolderId);
+
+window.openBatchMoveModal = async () => {
+  const ids = [...(S.selectedFileIds || [])];
+  if (!ids.length) return toast('请先选择文件');
   try {
-    await api('/api/files/' + fileId, {
-      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ folder_id: targetFolderId })
-    });
-    toast('文件已移动');
-    loadDrive();
+    const data = await api('/api/folders/all');
+    const all = data.folders || [];
+    const byId = new Map(all.map((f) => [f.id, f]));
+    const fullPath = (f) => {
+      const parts = [f.name];
+      let p = f.parent_id, g = 0;
+      while (p && byId.has(p) && g++ < 20) {
+        const pf = byId.get(p);
+        parts.unshift(pf.name);
+        p = pf.parent_id;
+      }
+      return parts.join(' / ');
+    };
+    const opts = ['<option value="">/ 根目录</option>'].concat(
+      all.map((f) => \`<option value="\${f.id}" \${S.folderId===f.id?'selected':''}>📁 \${esc(fullPath(f))}</option>\`)
+    ).join('');
+    openModal(\`
+      <h3 style="margin:0 0 10px">📦 批量移动 \${ids.length} 个文件</h3>
+      <label>选择目标文件夹（也可直接按住任意已选文件拖到文件夹或面包屑上）</label>
+      <select id="bMoveTarget">\${opts}</select>
+      <div class="row" style="margin-top:16px;justify-content:flex-end">
+        <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+        <button class="btn" id="bMoveSaveBtn">确认移动</button>
+      </div>
+    \`);
+    $('#bMoveSaveBtn').onclick = async () => {
+      const v = $('#bMoveTarget').value;
+      closeModal();
+      await moveFilesTo(ids, v ? Number(v) : null);
+    };
+  } catch (e) { toast(e.message); }
+};
+
+window.openBatchCopyModal = async () => {
+  const selected = (S.files || []).filter((f) => (S.selectedFileIds || []).includes(f.id));
+  if (!selected.length) return toast('请先选择文件');
+  try {
+    const data = await api('/api/folders/all');
+    const all = data.folders || [];
+    const byId = new Map(all.map((f) => [f.id, f]));
+    const fullPath = (f) => {
+      const parts = [f.name];
+      let p = f.parent_id, g = 0;
+      while (p && byId.has(p) && g++ < 20) {
+        const pf = byId.get(p);
+        parts.unshift(pf.name);
+        p = pf.parent_id;
+      }
+      return parts.join(' / ');
+    };
+    const folderOpts = ['<option value="">/ 根目录</option>'].concat(
+      all.map((f) => \`<option value="\${f.id}" \${S.folderId===f.id?'selected':''}>📁 \${esc(fullPath(f))}</option>\`)
+    ).join('');
+    const chanOpts = (S.channels || []).map((c) => \`<option value="\${c.id}" \${c.is_default?'selected':''}>\${esc(c.name)} [\${c.type.toUpperCase()}]\${c.is_default?' (默认)':''}</option>\`).join('');
+    openModal(\`
+      <h3 style="margin:0 0 10px">📋 批量复制 \${selected.length} 个文件</h3>
+      <label>选择目标存储渠道（可跨网盘/对象存储复制）</label>
+      <select id="bCopyChannel">\${chanOpts || '<option value="">默认存储渠道</option>'}</select>
+      <label>选择目标目录</label>
+      <select id="bCopyFolder">\${folderOpts}</select>
+      <div class="muted" style="margin-top:8px">小文件将直接云端复制；超过 20 MB 的大文件会自动进入「传输列表」分片复制。</div>
+      <div class="row" style="margin-top:16px;justify-content:flex-end">
+        <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+        <button class="btn" id="bCopyRunBtn">开始批量复制</button>
+      </div>
+    \`);
+    $('#bCopyRunBtn').onclick = async () => {
+      const btn = $('#bCopyRunBtn');
+      const chVal = $('#bCopyChannel').value;
+      const fdVal = $('#bCopyFolder').value;
+      const targetFolderId = fdVal ? Number(fdVal) : null;
+      const targetChan = (S.channels || []).find((c) => String(c.id) === String(chVal)) || (S.channels || []).find((c) => c.is_default) || { id: null, name: '默认渠道', type: 'r2' };
+      const CHUNKED_COPY_TARGETS = new Set(['r2', 's3', 'oss', 'cos', 'obs', 'b2', 'minio', 'onedrive', 'gdrive', 'gdrive_shared']);
+
+      const largeItems = [];
+      const smallItems = [];
+      for (const f of selected) {
+        if (Number(f.size || 0) > 20 * 1024 * 1024 && CHUNKED_COPY_TARGETS.has(targetChan.type)) {
+          largeItems.push({ id: f.id, original_name: f.original_name, size: Number(f.size), mime_type: f.mime_type || '', target_folder_id: targetFolderId });
+        } else {
+          smallItems.push(f);
+        }
+      }
+
+      btn.disabled = true; btn.textContent = '复制中...';
+      let ok = 0, fail = 0;
+      for (const f of smallItems) {
+        try {
+          await api('/api/files/' + f.id + '/copy', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ channel_id: chVal ? Number(chVal) : null, folder_id: targetFolderId })
+          });
+          ok++;
+        } catch { fail++; }
+      }
+      closeModal();
+      S.selectedFileIds = [];
+      S.lastSelectedFileId = null;
+      if (largeItems.length) {
+        toast((ok ? ('已复制 ' + ok + ' 个小文件，') : '') + largeItems.length + ' 个大文件已加入传输列表分片复制');
+        enqueueCopyTasks(largeItems, targetChan);
+      } else {
+        toast(fail ? ('已复制 ' + ok + ' 个文件，失败 ' + fail + ' 个') : ('已复制 ' + ok + ' 个文件到「' + targetChan.name + '」'));
+        loadDrive();
+      }
+    };
   } catch (e) { toast(e.message); }
 };
 
 window.dragFileStart = (e, fileId) => {
-  e.dataTransfer.setData('text/plain', String(fileId));
+  const ids = (S.selectedFileIds || []).includes(fileId) && S.selectedFileIds.length > 1
+    ? [...S.selectedFileIds]
+    : [fileId];
+  S._dragFileIds = ids;
+  e.dataTransfer.setData('text/plain', JSON.stringify(ids));
   e.dataTransfer.effectAllowed = 'move';
+  if (ids.length > 1 && e.dataTransfer.setDragImage) {
+    const badge = document.createElement('div');
+    badge.textContent = '📦 移动 ' + ids.length + ' 个文件';
+    badge.style.cssText = 'position:fixed;top:-999px;left:-999px;background:#4f46e5;color:#fff;padding:6px 12px;border-radius:8px;font-size:13px;font-weight:600;box-shadow:0 6px 18px rgba(79,70,229,.35)';
+    document.body.appendChild(badge);
+    e.dataTransfer.setDragImage(badge, 12, 12);
+    setTimeout(() => badge.remove(), 0);
+  }
 };
 window.dragOverTarget = (e) => {
   e.preventDefault();
@@ -1894,8 +2137,19 @@ window.dragLeaveTarget = (e) => {
 window.dropToFolder = (e, folderId) => {
   e.preventDefault();
   e.currentTarget.classList.remove('drag-over');
-  const fileId = Number(e.dataTransfer.getData('text/plain') || 0);
-  if (fileId > 0) moveFileTo(fileId, folderId);
+  let ids = Array.isArray(S._dragFileIds) && S._dragFileIds.length ? [...S._dragFileIds] : [];
+  S._dragFileIds = [];
+  if (!ids.length) {
+    const raw = e.dataTransfer.getData('text/plain') || '';
+    try {
+      const parsed = JSON.parse(raw);
+      ids = Array.isArray(parsed) ? parsed.map(Number).filter((n) => n > 0) : (Number(parsed) > 0 ? [Number(parsed)] : []);
+    } catch {
+      const n = Number(raw);
+      if (n > 0) ids = [n];
+    }
+  }
+  if (ids.length) moveFilesTo(ids, folderId);
 };
 
 window.openMoveModal = async (fileId, name, currentFolderId) => {
@@ -2020,7 +2274,19 @@ function closeCtxMenu() {
   if (m) m.classList.remove('open');
 }
 document.addEventListener('click', closeCtxMenu);
-document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeCtxMenu(); });
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    closeCtxMenu();
+    if (S.view === 'drive' && (S.selectedFileIds || []).length) clearFileSelection();
+  }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && S.view === 'drive' && !$('#modalBg')?.classList.contains('open')) {
+    const tag = (document.activeElement?.tagName || '').toLowerCase();
+    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select' && (S.files || []).length) {
+      e.preventDefault();
+      selectAllFiles();
+    }
+  }
+});
 window.addEventListener('scroll', closeCtxMenu, true);
 window.addEventListener('resize', closeCtxMenu);
 
@@ -2045,24 +2311,36 @@ window.openCtxMenu = (e, kind, id) => {
   } else {
     const f = (S.files || []).find((x) => x.id === id);
     if (!f) return;
-    items.push({ label: '👁️ 预览', run: () => previewRemote(f.original_name, f.mime_type, '/api/files/' + f.id + '/download?inline=1') });
-    if (isEditableFile(f.original_name)) {
-      items.push({ label: '✏️ 编辑', run: () => openEditFileModal(f.id, f.original_name) });
-    }
-    items.push({ label: '⬇️ 下载', run: () => { location.href = '/api/files/' + f.id + '/download'; } });
-    items.push({ sep: true });
-    if (f.direct_enabled) {
-      items.push({ label: '📋 复制直链', run: () => copyText(location.origin + '/' + f.url) });
-      items.push({ label: '🚫 关闭直链', run: () => toggleDirect(f.id, false) });
+    if ((S.selectedFileIds || []).length > 1 && S.selectedFileIds.includes(id)) {
+      const n = S.selectedFileIds.length;
+      items = [
+        { label: '⬇️ 批量下载 (' + n + ')', run: () => batchDownloadSelected() },
+        { label: '📋 批量复制 (' + n + ')', run: () => openBatchCopyModal() },
+        { label: '📦 批量移动 (' + n + ')', run: () => openBatchMoveModal() },
+        { sep: true },
+        { label: '🗑️ 批量删除 (' + n + ')', danger: true, run: () => batchDeleteSelected() },
+        { label: '✖️ 取消选择', run: () => clearFileSelection() },
+      ];
     } else {
-      items.push({ label: '🌐 开启直链', run: () => toggleDirect(f.id, true) });
+      items.push({ label: '👁️ 预览', run: () => previewRemote(f.original_name, f.mime_type, '/api/files/' + f.id + '/download?inline=1') });
+      if (isEditableFile(f.original_name)) {
+        items.push({ label: '✏️ 编辑', run: () => openEditFileModal(f.id, f.original_name) });
+      }
+      items.push({ label: '⬇️ 下载', run: () => { location.href = '/api/files/' + f.id + '/download'; } });
+      items.push({ sep: true });
+      if (f.direct_enabled) {
+        items.push({ label: '📋 复制直链', run: () => copyText(location.origin + '/' + f.url) });
+        items.push({ label: '🚫 关闭直链', run: () => toggleDirect(f.id, false) });
+      } else {
+        items.push({ label: '🌐 开启直链', run: () => toggleDirect(f.id, true) });
+      }
+      items.push({ label: '🔗 分享', run: () => openShareModal(f.id, f.original_name, 'file') });
+      items.push({ label: '📋 复制', run: () => openCopyModal('file', f.id, f.original_name, f.folder_id || null, f.channel_id || null, f.size || 0, f.mime_type || '') });
+      items.push({ label: '📦 移动', run: () => openMoveModal(f.id, f.original_name, f.folder_id || null) });
+      items.push({ label: '🏷️ 重命名', run: () => renameFilePrompt(f.id, f.original_name) });
+      items.push({ sep: true });
+      items.push({ label: '🗑️ 删除', danger: true, run: () => delFile(f.id) });
     }
-    items.push({ label: '🔗 分享', run: () => openShareModal(f.id, f.original_name, 'file') });
-    items.push({ label: '📋 复制', run: () => openCopyModal('file', f.id, f.original_name, f.folder_id || null, f.channel_id || null, f.size || 0, f.mime_type || '') });
-    items.push({ label: '📦 移动', run: () => openMoveModal(f.id, f.original_name, f.folder_id || null) });
-    items.push({ label: '🏷️ 重命名', run: () => renameFilePrompt(f.id, f.original_name) });
-    items.push({ sep: true });
-    items.push({ label: '🗑️ 删除', danger: true, run: () => delFile(f.id) });
   }
   menu.innerHTML = '';
   for (const it of items) {
@@ -2309,7 +2587,6 @@ function renderProfile() {
   ];
   if (isAdmin) {
     tabs.push(
-      ['overview', '📊 系统概览'],
       ['channels', '☁️ 存储渠道'],
       ['users', '👥 用户管理'],
       ['settings', '⚙️ 系统设置']
@@ -2317,6 +2594,8 @@ function renderProfile() {
     if (S.profileTab === 'api') {
       S.profileTab = 'settings';
       S.settingsTab = 'api';
+    } else if (S.profileTab === 'overview') {
+      S.profileTab = 'info';
     }
   } else if (!['info', 'password'].includes(S.profileTab)) {
     S.profileTab = 'info';
@@ -2399,18 +2678,6 @@ function renderProfile() {
           <div style="margin-top:16px"><button class="btn" type="submit">更新密码</button></div>
         </form>
       </div>\`;
-  } else if (S.profileTab === 'overview' && isAdmin) {
-    const st = S.adminStats || { files: 0, total_size: 0, users: 0, shares: 0, views: 0, downloads: 0, by_channel: [] };
-    const chRows = (st.by_channel || []).map((c) => \`<tr><td><span class="\${badgeClass(c.channel_type)}">\${esc(c.channel_type)}</span></td><td>\${fmtSize(c.size)}</td></tr>\`).join('') || '<tr><td colspan="2" class="muted">暂无存储数据</td></tr>';
-    tabContent = \`
-      <div class="grid">
-        <div class="stat"><div class="k">全站文件总数</div><div class="v">\${st.files}</div></div>
-        <div class="stat"><div class="k">全站存储占用</div><div class="v">\${fmtSize(st.total_size)}</div></div>
-        <div class="stat"><div class="k">注册用户数</div><div class="v">\${st.users}</div></div>
-        <div class="stat"><div class="k">分享浏览 / 下载</div><div class="v">\${st.views} / \${st.downloads}</div></div>
-      </div>
-      <h4 style="margin:8px 0 10px">按渠道类型空间占用</h4>
-      <table><thead><tr><th>渠道类型</th><th>占用空间</th></tr></thead><tbody>\${chRows}</tbody></table>\`;
   } else if (S.profileTab === 'channels' && isAdmin) {
     const rows = (S.adminChannels || []).map((c) => {
       const used = Number(c.used_bytes || 0);
@@ -2470,7 +2737,7 @@ function renderProfile() {
       ['api', '🔑 API 设置'],
       ['basic', '🛠️ 系统基础设置'],
       ['smtp', '📧 SMTP 邮件设置'],
-      ['backup', '💾 全量数据备份与恢复'],
+      ['backup', '💾 数据备份与恢复'],
       ['about', 'ℹ️ 关于'],
     ];
     if (!subTabs.some(([id]) => id === S.settingsTab)) S.settingsTab = 'api';
@@ -2544,12 +2811,12 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
           </div>
         </form>\`;
     } else if (S.settingsTab === 'backup') {
-      panelHtml = \`<h3 style="margin:0 0 8px">💾 全量数据备份与恢复</h3>
+      panelHtml = \`<h3 style="margin:0 0 8px">💾 数据备份与恢复</h3>
         <p class="muted" style="margin:0 0 14px">备份内容包含：全部系统与 API/SMTP 设置、用户账号及绑定邮箱、多渠道完整配置、目录结构、所有文件原名与存储渠道文件 Key 的对应关系、直链开关与分享记录（含敏感密钥，请妥善保管备份文件）。</p>
         <label style="display:flex;align-items:center;gap:8px;margin:0 0 16px"><input id="cBackupEnabled" type="checkbox" style="width:auto" \${backupOn?'checked':''}> 开启数据备份与恢复功能</label>
         \${backupOn ? \`
           <div class="row" style="gap:10px;margin-bottom:12px">
-            <a class="btn" href="/api/admin/backup/export" style="text-decoration:none">⬇️ 导出全量备份 (.json)</a>
+            <a class="btn" href="/api/admin/backup/export" style="text-decoration:none">⬇️ 导出数据备份 (.json)</a>
             <select id="restoreMode" style="width:auto;min-width:150px">
               <option value="replace">完全覆盖恢复（推荐）</option>
               <option value="merge">合并增量恢复</option>
