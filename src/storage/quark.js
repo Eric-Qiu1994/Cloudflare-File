@@ -8,7 +8,8 @@ function quarkHeaders(cfg) {
     Referer: 'https://pan.quark.cn/',
     Origin: 'https://pan.quark.cn',
     Accept: 'application/json, text/plain, */*',
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.5359.128 Safari/537.36 ucpro/2.5.4.120 quark/2.5.4.120',
+    // 模拟夸克官方 PC Electron 客户端 UA，避免网页端 UA 触发 23018 大文件(>100MB)下载限制
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch',
   };
 }
 
