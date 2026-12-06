@@ -1042,10 +1042,12 @@ window.resumeServerSession = (sid) => {
 };
 
 function renderTransfers() {
-  const list = S.transfers || [];
+  S.transfers = (S.transfers || []).filter((t) => t.status !== 'done' && t.status !== 'skipped');
+  const list = S.transfers;
   const activeUploadIds = new Set(list.map((t) => t.mpState?.session_id).filter(Boolean));
   const pendingSessions = (S.serverSessions || []).filter((s) => !activeUploadIds.has(s.id));
   const selectedCount = list.filter((t) => t.selected).length;
+  const selectedPausedCount = list.filter((t) => t.selected && t.status === 'paused').length;
   const allChecked = list.length > 0 && selectedCount === list.length;
 
   const pendingHtml = pendingSessions.length
@@ -1098,8 +1100,11 @@ function renderTransfers() {
         <h2 style="margin:0;font-size:17px">传输列表</h2>
         <span class="muted">（共 \${list.length} 项）</span>
         <span class="spacer"></span>
+        \${selectedPausedCount > 0 ? '<button class="btn btn-sm" onclick="resumeSelectedTransfers()">▶️ 继续</button>' : ''}
         <button class="btn btn-sm btn-ghost" onclick="pauseAllTransfers()">⏸ 全部暂停</button>
         <button class="btn btn-sm" onclick="resumeAllTransfers()">▶️ 全部开始</button>
+        <button class="btn btn-sm btn-ghost" onclick="retryErrorTransfers()">🔄 重试异常</button>
+        <button class="btn btn-sm btn-ghost" onclick="clearErrorTransfers()">🧹 清除异常</button>
         <button class="btn btn-sm btn-danger" onclick="removeAllTransfers()">🗑️ 全部删除</button>
       </div>
       \${selectedCount > 0 ? \`
@@ -1107,7 +1112,7 @@ function renderTransfers() {
           <strong style="font-size:13px;color:var(--primary)">已选中 \${selectedCount} 项</strong>
           <span class="spacer"></span>
           <button class="btn btn-sm btn-ghost" onclick="pauseSelectedTransfers()">⏸ 暂停</button>
-          <button class="btn btn-sm" onclick="resumeSelectedTransfers()">▶️ 开始</button>
+          <button class="btn btn-sm" onclick="resumeSelectedTransfers()">\${selectedPausedCount > 0 ? '▶️ 继续' : '▶️ 开始'}</button>
           <button class="btn btn-sm btn-danger" onclick="removeSelectedTransfers()">🗑️ 删除</button>
         </div>
       \` : ''}
@@ -1171,6 +1176,19 @@ window.removeAllTransfers = () => { removeTxList(() => true); };
 window.pauseSelectedTransfers = () => { S.transfers.filter((t) => t.selected).forEach(pauseTx); if (S.view === 'transfers') renderTransfers(); };
 window.resumeSelectedTransfers = () => { S.transfers.filter((t) => t.selected).forEach(resumeTx); if (S.view === 'transfers') renderTransfers(); processTransferQueue(); };
 window.removeSelectedTransfers = () => { removeTxList((t) => t.selected); };
+window.retryErrorTransfers = () => {
+  const errs = S.transfers.filter((t) => t.status === 'error');
+  if (!errs.length) return toast('当前没有异常任务');
+  errs.forEach(resumeTx);
+  if (S.view === 'transfers') renderTransfers();
+  processTransferQueue();
+};
+window.clearErrorTransfers = () => {
+  const count = S.transfers.filter((t) => t.status === 'error').length;
+  if (!count) return toast('当前没有异常任务');
+  removeTxList((t) => t.status === 'error');
+  toast('已清除 ' + count + ' 个异常任务');
+};
 
 async function runChunkedCopyTransfer(tx) {
   const copyMb = Math.max(5, Math.min(50, Number(S.copyChunkMb || 10) || 10));
@@ -1704,6 +1722,9 @@ async function processTransferQueue() {
       if (S.view === 'transfers') renderTransfers();
       try {
         await runSingleTransfer(next, batchPolicy, folderCtx);
+        if (next.status === 'done' || next.status === 'skipped') {
+          S.transfers = S.transfers.filter((t) => t.id !== next.id);
+        }
       } catch (err) {
         next._abort = null;
         if (err?.aborted || next.status === 'paused' || next.status === 'removed') {
