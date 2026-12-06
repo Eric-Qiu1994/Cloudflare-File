@@ -138,41 +138,27 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .toast{position:fixed;right:18px;bottom:18px;background:#0f172a;color:#fff;padding:10px 16px;border-radius:10px;font-size:13px;display:none;z-index:80;box-shadow:0 10px 26px rgba(15,23,42,.28)}
   .toast.open{display:block;animation:toastIn .2s var(--ease) both}
   .login-box{max-width:420px;margin:80px auto}
-  .auth-stage{position:relative;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;overflow:hidden;background:radial-gradient(circle at 12% 18%,#dbeafe 0%,transparent 42%),radial-gradient(circle at 88% 82%,#ede9fe 0%,transparent 44%),linear-gradient(135deg,#f8fafc 0%,#eef2ff 52%,#f0f9ff 100%);color:var(--text)}
-  .auth-dots{position:absolute;inset:0;background-image:radial-gradient(rgba(79,70,229,.14) 1.2px,transparent 1.2px);background-size:24px 24px;mask-image:radial-gradient(ellipse at center,rgba(0,0,0,.85) 35%,transparent 85%);pointer-events:none}
-  .auth-split{position:relative;z-index:2;width:100%;max-width:860px;display:grid;grid-template-columns:1.02fr 1.12fr;border-radius:24px;overflow:hidden;background:rgba(255,255,255,.92);border:1px solid rgba(255,255,255,.95);box-shadow:0 24px 60px rgba(79,70,229,.14),0 4px 16px rgba(15,23,42,.06);backdrop-filter:blur(16px);animation:modalIn .28s var(--ease) both}
-  .auth-split.single{max-width:460px;grid-template-columns:1fr}
-  .auth-aside{position:relative;padding:36px 32px;background:linear-gradient(145deg,#4338ca 0%,#6366f1 52%,#0ea5e9 100%);color:#fff;display:flex;flex-direction:column;justify-content:space-between;overflow:hidden}
-  .auth-aside::before,.auth-aside::after{content:'';position:absolute;border-radius:50%;background:rgba(255,255,255,.12);pointer-events:none}
-  .auth-aside::before{width:220px;height:220px;top:-70px;right:-60px}
-  .auth-aside::after{width:170px;height:170px;bottom:-55px;left:-45px}
-  .auth-badge{display:inline-flex;align-items:center;gap:6px;padding:5px 11px;border-radius:999px;font-size:11.5px;font-weight:700;letter-spacing:.04em;background:rgba(255,255,255,.18);border:1px solid rgba(255,255,255,.26);width:fit-content}
-  .auth-aside h1{margin:16px 0 8px;font-size:24px;line-height:1.25;letter-spacing:-.01em}
-  .auth-aside p{margin:0;font-size:13.5px;line-height:1.65;color:rgba(255,255,255,.88)}
-  .auth-feats{display:flex;flex-direction:column;gap:10px;margin-top:24px;position:relative;z-index:1}
-  .auth-feat{display:flex;align-items:center;gap:10px;font-size:13px;background:rgba(255,255,255,.13);border:1px solid rgba(255,255,255,.16);padding:9px 12px;border-radius:12px;backdrop-filter:blur(6px)}
-  .auth-main{padding:36px 34px 30px;display:flex;flex-direction:column;justify-content:center;background:#fff}
-  .auth-main h2{margin:0 0 6px;font-size:22px;color:#0f172a}
+  .auth-stage{min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px;background:#f8fafc;color:var(--text)}
+  .auth-card{width:100%;max-width:392px;padding:32px 28px 26px;border-radius:16px;background:#fff;border:1px solid var(--border);box-shadow:0 8px 28px rgba(15,23,42,.06);animation:modalIn .24s var(--ease) both}
+  .auth-brand{display:flex;align-items:center;gap:10px;margin-bottom:20px}
+  .auth-mark{width:36px;height:36px;border-radius:10px;background:linear-gradient(135deg,var(--primary),var(--primary2));color:#fff;display:flex;align-items:center;justify-content:center;font-size:18px;flex-shrink:0}
+  .auth-brand-title{font-size:17px;font-weight:700;color:#0f172a;line-height:1.2}
+  .auth-card h2{margin:0 0 4px;font-size:20px;color:#0f172a;font-weight:700}
   .auth-sub{margin:0 0 18px;font-size:13px;color:var(--muted);line-height:1.5}
   .auth-field{position:relative}
-  .auth-main input{background:#f8fafc;border:1px solid #cbd5e1;color:#0f172a;padding:11px 12px;border-radius:10px}
-  .auth-main input:focus{background:#fff;border-color:var(--primary);box-shadow:0 0 0 3px rgba(79,70,229,.14)}
+  .auth-card input{background:#fff;border:1px solid #cbd5e1;color:#0f172a;padding:10px 12px;border-radius:9px}
+  .auth-card input:focus{border-color:var(--primary);box-shadow:0 0 0 3px rgba(79,70,229,.12)}
   .auth-eye{position:absolute;right:8px;top:50%;transform:translateY(-50%);background:transparent;border:0;color:#64748b;cursor:pointer;padding:4px 6px;border-radius:6px;font-size:14px;transition:color .15s ease,background .15s ease}
-  .auth-eye:hover{color:#0f172a;background:#e2e8f0}
-  .auth-btn{width:100%;justify-content:center;padding:11px 16px;font-size:14.5px;border-radius:10px;box-shadow:0 8px 20px rgba(79,70,229,.26)}
-  .auth-link{background:transparent;border:0;color:var(--primary);cursor:pointer;font-size:13px;font-weight:600;padding:6px 10px;border-radius:8px;transition:background .16s ease}
-  .auth-link:hover{background:#eef2ff}
+  .auth-eye:hover{color:#0f172a;background:#f1f5f9}
+  .auth-btn{width:100%;justify-content:center;padding:10px 16px;font-size:14px;border-radius:9px}
+  .auth-link{background:transparent;border:0;color:var(--muted);cursor:pointer;font-size:12.5px;font-weight:500;padding:6px 10px;border-radius:8px;transition:color .16s ease,background .16s ease}
+  .auth-link:hover{color:var(--primary);background:#f1f5f9}
   pre{background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;overflow:auto;font-size:12px;line-height:1.5;max-width:100%}
   .preview-box img,.preview-box video{max-width:100%;max-height:62vh;border-radius:8px;display:block;margin:0 auto}
   .preview-box iframe{width:100%;height:62vh;border:1px solid var(--border);border-radius:8px}
   .muted{color:var(--muted);font-size:12.5px}
   @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms !important;transition-duration:.01ms !important}}
   @media(max-width:768px){
-    .auth-split{grid-template-columns:1fr;max-width:440px}
-    .auth-aside{padding:22px 20px}
-    .auth-feats{display:none}
-    .auth-aside h1{font-size:20px;margin:10px 0 4px}
-    .auth-main{padding:24px 20px 22px}
     .mob-more{display:inline-flex}
   }
   @media(max-width:720px){
@@ -203,6 +189,7 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
     .modal-bg{padding:10px}
     .modal{padding:16px 14px;max-height:92vh}
     .toast{left:12px;right:12px;bottom:12px;text-align:center}
+    .auth-card{padding:26px 20px 22px;border-radius:14px}
     .drive-toolbar{gap:6px !important}
     .drive-toolbar #chanSel{width:100% !important;max-width:none !important;flex:1 1 140px}
     .drive-toolbar #searchBox{max-width:none !important;flex:1 1 130px}
@@ -430,37 +417,26 @@ window.previewRemote = async function(name, mime, url) {
 function renderLogin() {
   $('#app').innerHTML = \`
     <div class="auth-stage">
-      <div class="auth-dots"></div>
-      <div class="auth-split">
-        <div class="auth-aside">
-          <div>
-            <div class="auth-badge">☁️ PRIVATE CLOUD DRIVE</div>
-            <h1>\${esc(S.siteTitle)}</h1>
-            <p>基于 Cloudflare 边缘网络构建的多渠道私有云盘，兼顾极速直链与全端安全管理。</p>
-          </div>
-          <div class="auth-feats">
-            <div class="auth-feat"><span>☁️</span><span>19+ 对象存储与主流网盘统一挂载</span></div>
-            <div class="auth-feat"><span>⚡</span><span>大文件分片断点续传与云端跨渠道复制</span></div>
-            <div class="auth-feat"><span>🔐</span><span>加密目录分享、邮箱找回与完整数据备份</span></div>
-          </div>
+      <div class="auth-card">
+        <div class="auth-brand">
+          <div class="auth-mark">☁️</div>
+          <div class="auth-brand-title">\${esc(S.siteTitle)}</div>
         </div>
-        <div class="auth-main">
-          <h2>欢迎回来</h2>
-          <p class="auth-sub">支持使用用户名或已绑定的邮箱地址登录</p>
-          <form id="loginForm">
-            <div id="loginErr" style="display:none;background:#fee2e2;border:1px solid #fecaca;color:#b91c1c;padding:9px 12px;border-radius:10px;font-size:13px;margin-bottom:10px"></div>
-            <label>用户名 / 绑定邮箱</label>
-            <input id="lu" required autocomplete="username" placeholder="输入用户名或邮箱">
-            <label>登录密码</label>
-            <div class="auth-field">
-              <input id="lp" type="password" required autocomplete="current-password" placeholder="输入登录密码" style="padding-right:40px">
-              <button type="button" class="auth-eye" id="lpToggle" title="显示/隐藏密码">👁️</button>
-            </div>
-            <div style="margin-top:18px"><button id="loginBtn" class="btn auth-btn" type="submit">立即登录 →</button></div>
-          </form>
-          <div style="text-align:center;margin-top:14px">
-            <button type="button" class="auth-link" onclick="renderForgotPassword()">忘记密码？通过绑定邮箱找回</button>
+        <h2>登录</h2>
+        <p class="auth-sub">请输入用户名或已绑定的邮箱</p>
+        <form id="loginForm">
+          <div id="loginErr" style="display:none;background:#fee2e2;color:#b91c1c;padding:9px 12px;border-radius:9px;font-size:13px;margin-bottom:10px"></div>
+          <label>用户名 / 邮箱</label>
+          <input id="lu" required autocomplete="username" placeholder="用户名或邮箱">
+          <label>密码</label>
+          <div class="auth-field">
+            <input id="lp" type="password" required autocomplete="current-password" placeholder="密码" style="padding-right:40px">
+            <button type="button" class="auth-eye" id="lpToggle" title="显示/隐藏密码">👁️</button>
           </div>
+          <div style="margin-top:18px"><button id="loginBtn" class="btn auth-btn" type="submit">登录</button></div>
+        </form>
+        <div style="text-align:center;margin-top:12px">
+          <button type="button" class="auth-link" onclick="renderForgotPassword()">忘记密码？</button>
         </div>
       </div>
     </div>\`;
@@ -473,7 +449,7 @@ function renderLogin() {
     const btn = $('#loginBtn'), errEl = $('#loginErr');
     errEl.style.display = 'none';
     btn.disabled = true;
-    btn.textContent = '登录验证中...';
+    btn.textContent = '登录中...';
     try {
       await api('/api/auth/login', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
@@ -485,7 +461,7 @@ function renderLogin() {
       errEl.style.display = 'block';
       toast(err.message);
       btn.disabled = false;
-      btn.textContent = '立即登录 →';
+      btn.textContent = '登录';
     }
   };
 }
@@ -511,30 +487,30 @@ function startCountdown(btn, seconds = 60, idleText = '发送验证码') {
 window.renderForgotPassword = function() {
   $('#app').innerHTML = \`
     <div class="auth-stage">
-      <div class="auth-dots"></div>
-      <div class="auth-split single">
-        <div class="auth-main">
-          <div style="font-size:12px;font-weight:700;color:var(--primary);margin-bottom:6px">🔐 账号安全恢复</div>
-          <h2>找回登录密码</h2>
-          <p class="auth-sub">通过账号已绑定的邮箱接收验证码重置密码；若未绑定邮箱，请联系管理员重置。</p>
-          <form id="fpForm">
-            <div id="fpMsg" style="display:none;padding:9px 12px;border-radius:10px;font-size:13px;margin-bottom:10px"></div>
-            <label>用户名或已绑定邮箱</label>
-            <div class="row" style="gap:8px">
-              <input id="fpAcc" required placeholder="输入用户名或邮箱" style="flex:1;min-width:150px">
-              <button type="button" class="btn btn-ghost" id="fpSendBtn" style="flex-shrink:0">发送验证码</button>
-            </div>
-            <label>邮箱验证码（6 位数字）</label>
-            <input id="fpCode" required maxlength="6" placeholder="输入收到的 6 位验证码">
-            <label>新密码（至少 6 位）</label>
-            <input id="fpPwd" type="password" required minlength="6" autocomplete="new-password">
-            <label>确认新密码</label>
-            <input id="fpPwd2" type="password" required minlength="6" autocomplete="new-password">
-            <div style="margin-top:18px"><button id="fpSubmit" class="btn auth-btn" type="submit">验证并重置密码</button></div>
-          </form>
-          <div style="text-align:center;margin-top:14px">
-            <button type="button" class="auth-link" onclick="renderLogin()">← 返回登录</button>
+      <div class="auth-card" style="max-width:410px">
+        <div class="auth-brand">
+          <div class="auth-mark">☁️</div>
+          <div class="auth-brand-title">\${esc(S.siteTitle)}</div>
+        </div>
+        <h2>找回密码</h2>
+        <p class="auth-sub">通过已绑定邮箱接收验证码重置密码</p>
+        <form id="fpForm">
+          <div id="fpMsg" style="display:none;padding:9px 12px;border-radius:9px;font-size:13px;margin-bottom:10px"></div>
+          <label>用户名 / 绑定邮箱</label>
+          <div class="row" style="gap:8px">
+            <input id="fpAcc" required placeholder="输入用户名或邮箱" style="flex:1;min-width:140px">
+            <button type="button" class="btn btn-ghost" id="fpSendBtn" style="flex-shrink:0">发送验证码</button>
           </div>
+          <label>验证码</label>
+          <input id="fpCode" required maxlength="6" placeholder="6 位数字验证码">
+          <label>新密码</label>
+          <input id="fpPwd" type="password" required minlength="6" autocomplete="new-password" placeholder="至少 6 位">
+          <label>确认新密码</label>
+          <input id="fpPwd2" type="password" required minlength="6" autocomplete="new-password" placeholder="再次输入新密码">
+          <div style="margin-top:18px"><button id="fpSubmit" class="btn auth-btn" type="submit">重置密码</button></div>
+        </form>
+        <div style="text-align:center;margin-top:12px">
+          <button type="button" class="auth-link" onclick="renderLogin()">← 返回登录</button>
         </div>
       </div>
     </div>\`;
@@ -584,28 +560,28 @@ window.renderForgotPassword = function() {
 };
 
 async function renderResetEmailPage(token) {
-  $('#app').innerHTML = '<div class="auth-stage"><div class="auth-dots"></div><div class="auth-split single"><div class="auth-main">正在验证重置邮箱链接...</div></div></div>';
+  $('#app').innerHTML = '<div class="auth-stage"><div class="auth-card">正在验证重置邮箱链接...</div></div>';
   try {
     const info = await api('/api/auth/email-reset/' + encodeURIComponent(token));
     $('#app').innerHTML = \`
       <div class="auth-stage">
-        <div class="auth-dots"></div>
-        <div class="auth-split single">
-          <div class="auth-main" id="reCard">
-            <div style="font-size:12px;font-weight:700;color:var(--primary);margin-bottom:6px">📧 账号邮箱安全重置</div>
-            <h2>重置绑定邮箱</h2>
-            <p class="auth-sub">账号：<strong>\${esc(info.username)}</strong> · 原邮箱：\${esc(info.masked_email)}<br>链接有效期至：\${esc(info.expires_at)} (UTC)</p>
-            <form id="reForm">
-              <div id="reMsg" style="display:none;padding:9px 12px;border-radius:10px;font-size:13px;margin-bottom:10px"></div>
-              <label>当前登录密码（验证本人身份）</label>
-              <input id="rePwd" type="password" required autocomplete="current-password" placeholder="请输入您的当前登录密码">
-              <label>新邮箱地址</label>
-              <input id="reEmail" type="email" required placeholder="例如：new@example.com">
-              <div style="margin-top:18px"><button id="reSubmit" class="btn auth-btn" type="submit">验证密码并更换邮箱</button></div>
-            </form>
-            <div style="text-align:center;margin-top:12px">
-              <a class="auth-link" href="/" style="text-decoration:none;display:inline-block">← 返回云盘首页</a>
-            </div>
+        <div class="auth-card" style="max-width:410px" id="reCard">
+          <div class="auth-brand">
+            <div class="auth-mark">☁️</div>
+            <div class="auth-brand-title">\${esc(S.siteTitle)}</div>
+          </div>
+          <h2>重置绑定邮箱</h2>
+          <p class="auth-sub">账号：<strong>\${esc(info.username)}</strong> · 原邮箱：\${esc(info.masked_email)}<br>有效期至：\${esc(info.expires_at)} (UTC)</p>
+          <form id="reForm">
+            <div id="reMsg" style="display:none;padding:9px 12px;border-radius:9px;font-size:13px;margin-bottom:10px"></div>
+            <label>当前登录密码</label>
+            <input id="rePwd" type="password" required autocomplete="current-password" placeholder="验证当前密码">
+            <label>新邮箱地址</label>
+            <input id="reEmail" type="email" required placeholder="new@example.com">
+            <div style="margin-top:18px"><button id="reSubmit" class="btn auth-btn" type="submit">确认更换邮箱</button></div>
+          </form>
+          <div style="text-align:center;margin-top:12px">
+            <a class="auth-link" href="/" style="text-decoration:none;display:inline-block">← 返回首页</a>
           </div>
         </div>
       </div>\`;
@@ -632,10 +608,10 @@ async function renderResetEmailPage(token) {
     };
   } catch (err) {
     $('#app').innerHTML = \`
-      <div class="auth-stage"><div class="auth-dots"></div><div class="auth-split single"><div class="auth-main">
+      <div class="auth-stage"><div class="auth-card">
         <h3 style="margin:0 0 8px">无法使用重置链接</h3><p class="muted">\${esc(err.message)}</p>
         <a class="btn auth-btn" href="/" style="text-decoration:none;margin-top:10px">返回登录</a>
-      </div></div></div>\`;
+      </div></div>\`;
   }
 }
 
