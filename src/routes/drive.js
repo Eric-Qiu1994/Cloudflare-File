@@ -932,10 +932,51 @@ export async function handleApiRoute(request, env, url) {
     if (user.role !== 'admin' && Number(folder.owner_id) !== user.id) {
       return jsonResponse({ ok: false, error: '无权删除此文件夹' }, 403);
     }
-    await db.prepare('UPDATE files SET folder_id = ? WHERE folder_id = ?').bind(folder.parent_id, id).run();
-    await db.prepare('DELETE FROM shares WHERE folder_id = ?').bind(id).run();
-    await db.prepare('DELETE FROM folders WHERE id = ?').bind(id).run();
-    return jsonResponse({ ok: true });
+
+    // Collect the target folder and all descendant subfolders
+    const { results: allFolders } = await db.prepare('SELECT id, parent_id FROM folders').all();
+    const childrenByParent = new Map();
+    for (const fo of allFolders || []) {
+      const pid = fo.parent_id ? Number(fo.parent_id) : 0;
+      if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
+      childrenByParent.get(pid).push(Number(fo.id));
+    }
+    const folderIds = [];
+    const seen = new Set([id]);
+    const queue = [id];
+    while (queue.length) {
+      const cur = queue.shift();
+      folderIds.push(cur);
+      for (const ch of childrenByParent.get(cur) || []) {
+        if (!seen.has(ch)) {
+          seen.add(ch);
+          queue.push(ch);
+        }
+      }
+    }
+
+    let deletedFiles = 0;
+    for (const fid of folderIds) {
+      const { results: filesInFolder } = await db.prepare('SELECT * FROM files WHERE folder_id = ?').bind(fid).all();
+      for (const fileRow of filesInFolder || []) {
+        try {
+          const channel = await resolveFileChannel(db, env, fileRow);
+          await removeFromChannel({ env, channel, fileRow });
+        } catch {
+          // Ignore remote deletion error so DB metadata can still be cleaned up
+        }
+        await db.prepare('DELETE FROM shares WHERE file_id = ?').bind(Number(fileRow.id)).run();
+        await db.prepare('DELETE FROM files WHERE id = ?').bind(Number(fileRow.id)).run();
+        deletedFiles++;
+      }
+    }
+
+    for (let i = folderIds.length - 1; i >= 0; i--) {
+      const fid = folderIds[i];
+      await db.prepare('DELETE FROM shares WHERE folder_id = ?').bind(fid).run();
+      await db.prepare('DELETE FROM folders WHERE id = ?').bind(fid).run();
+    }
+    return jsonResponse({ ok: true, deleted_folders: folderIds.length, deleted_files: deletedFiles });
   }
 
   // List files & folders

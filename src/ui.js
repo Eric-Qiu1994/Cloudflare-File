@@ -1941,8 +1941,8 @@ window.createFolderPrompt = async () => {
   } catch (e) { toast(e.message); }
 };
 window.delFolder = async (id) => {
-  if (!confirm('确认删除该文件夹？（其中文件将移回上级目录）')) return;
-  try { await api('/api/folders/' + id, { method: 'DELETE' }); toast('已删除'); loadDrive(); } catch (e) { toast(e.message); }
+  if (!confirm('确认永久删除该文件夹及其内部所有子文件夹和文件？此操作不可恢复！')) return;
+  try { await api('/api/folders/' + id, { method: 'DELETE' }); toast('文件夹及内部文件已删除'); loadDrive(); } catch (e) { toast(e.message); }
 };
 window.delFile = async (id) => {
   if (!confirm('确认永久删除该文件？')) return;

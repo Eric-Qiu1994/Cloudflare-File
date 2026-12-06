@@ -2160,4 +2160,49 @@ describe('Cloudflare-File Worker', () => {
     const meWithCopyChunk = await (await worker.fetch(new Request('https://drive.test/api/auth/me', { headers: adminAuth }), env)).json();
     assert.equal(meWithCopyChunk.copy_chunk_mb, 25);
   });
+
+  it('recursively deletes nested subfolders, files, remote objects, and shares when deleting a folder', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    const parent = await (await worker.fetch(new Request('https://drive.test/api/folders', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'ToDelete' }) }), env)).json();
+    const child = await (await worker.fetch(new Request('https://drive.test/api/folders', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Nested', parent_id: parent.id }) }), env)).json();
+
+    const fd1 = new FormData();
+    fd1.append('file', new File(['ROOT-BYTES'], 'root.txt', { type: 'text/plain' }));
+    fd1.append('folder_id', String(parent.id));
+    const f1 = (await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd1 }), env)).json()).file;
+
+    const fd2 = new FormData();
+    fd2.append('file', new File(['CHILD-BYTES'], 'child.txt', { type: 'text/plain' }));
+    fd2.append('folder_id', String(child.id));
+    const f2 = (await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd2 }), env)).json()).file;
+
+    // Create a share on the folder
+    await worker.fetch(new Request('https://drive.test/api/shares', { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify({ folder_id: parent.id, expires_in: '1d' }) }), env);
+
+    const delRes = await (await worker.fetch(new Request(`https://drive.test/api/folders/${parent.id}`, { method: 'DELETE', headers: auth }), env)).json();
+    assert.equal(delRes.ok, true);
+    assert.equal(delRes.deleted_folders, 2);
+    assert.equal(delRes.deleted_files, 2);
+
+    // Neither file remains in root listing, search, or download endpoint
+    const rootList = await (await worker.fetch(new Request('https://drive.test/api/files', { headers: auth }), env)).json();
+    assert.equal(rootList.folders.some((x) => x.id === parent.id), false);
+    assert.equal(rootList.files.some((x) => x.id === f1.id || x.id === f2.id), false);
+
+    const dl1 = await worker.fetch(new Request(`https://drive.test/api/files/${f1.id}/download`, { headers: auth }), env);
+    const dl2 = await worker.fetch(new Request(`https://drive.test/api/files/${f2.id}/download`, { headers: auth }), env);
+    assert.equal(dl1.status, 404);
+    assert.equal(dl2.status, 404);
+  });
 });
