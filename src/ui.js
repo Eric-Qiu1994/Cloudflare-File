@@ -836,11 +836,12 @@ async function resolveConflict(filename, folderId, batchPolicy) {
   return { action: 'upload', filename: choice.newName, overwriteId: 0 };
 }
 
-function xhrUpload(url, { method = 'POST', body, headers, withCredentials = true, onProgress, onRegisterAbort }) {
+function xhrUpload(url, { method = 'POST', body, headers, withCredentials = true, timeoutMs = 120000, onProgress, onRegisterAbort }) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open(method, url, true);
     xhr.withCredentials = withCredentials;
+    if (timeoutMs > 0) xhr.timeout = timeoutMs;
     if (headers) {
       for (const [k, v] of Object.entries(headers)) xhr.setRequestHeader(k, v);
     }
@@ -893,7 +894,7 @@ function abortAllTxRequests(tx) {
   }
 }
 
-async function xhrUploadWithRetry(tx, url, opts, maxRetries = 5) {
+async function xhrUploadWithRetry(tx, url, opts, maxRetries = 6) {
   let attempt = 0;
   while (true) {
     if (tx.status !== 'uploading') throw Object.assign(new Error('ABORTED'), { aborted: true });
@@ -909,8 +910,9 @@ async function xhrUploadWithRetry(tx, url, opts, maxRetries = 5) {
       if (myAbort) unregisterTxAbort(tx, myAbort);
       if (!isRetryableErr(err) || attempt >= maxRetries) throw err;
       attempt++;
-      const delaySec = Math.min(10, Math.pow(2, attempt - 1));
-      tx.statusText = \`网络波动，\${delaySec}s 后自动重试 (\${attempt}/\${maxRetries})...\`;
+      const delaySec = [1, 2, 3, 5, 8, 10][attempt - 1] || 10;
+      const reason = err?.message ? ('（' + err.message.slice(0, 48) + '）') : '';
+      tx.statusText = \`网络波动\${reason}，\${delaySec}s 后自动重试 (\${attempt}/\${maxRetries})...\`;
       updateTransferDom(tx);
       await sleepAbortable(delaySec * 1000, tx);
     }
@@ -1201,7 +1203,8 @@ async function runChunkedCopyTransfer(tx) {
     CHUNK_SIZE = Math.min(64 * 1024 * 1024, Math.max(u, Math.round(CHUNK_SIZE / u) * u));
   }
   const seqOnly = ['onedrive', 'gdrive', 'gdrive_shared'].includes(tx.channelType);
-  const concurrency = seqOnly ? 1 : 3;
+  // Keep copy concurrency conservative (max 2 for <=15MB, 1 for >15MB) to avoid Worker 128MB OOM & upstream 429/502
+  const concurrency = seqOnly ? 1 : (copyMb > 15 ? 1 : 2);
   const fp = \`copy:\${tx.srcFileId}:\${tx.channelId || 0}:\${tx.baseFolderId || 0}:\${tx.size}\`;
 
   for (let restartTry = 0; restartTry < 2; restartTry++) {

@@ -2033,53 +2033,99 @@ export async function handleApiRoute(request, env, url) {
       }
 
       let chunkBytes;
-      try {
-        const srcChannel = await resolveFileChannel(db, env, row);
-        const rangeReq = new Request(request.url, { headers: { Range: `bytes=${start}-${end}` } });
-        const dl = await downloadFromChannel({ env, channel: srcChannel, fileRow: row, request: rangeReq });
-        if (!dl) return jsonResponse({ ok: false, error: '原存储渠道中未找到该文件' }, 404);
-        const buf = new Uint8Array(await new Response(dl.body).arrayBuffer());
-        if (dl.status !== 206 && buf.byteLength > expectedLen && start + expectedLen <= buf.byteLength) {
-          chunkBytes = buf.subarray(start, start + expectedLen);
-        } else {
-          chunkBytes = buf;
+      let lastSrcErr;
+      for (let srcTry = 0; srcTry < 2; srcTry++) {
+        try {
+          const srcChannel = await resolveFileChannel(db, env, row);
+          const rangeReq = new Request(request.url, { headers: { Range: `bytes=${start}-${end}` } });
+          const dl = await downloadFromChannel({ env, channel: srcChannel, fileRow: row, request: rangeReq });
+          if (!dl) return jsonResponse({ ok: false, error: '原存储渠道中未找到该文件' }, 404);
+          if (dl.status === 206) {
+            chunkBytes = new Uint8Array(await new Response(dl.body).arrayBuffer());
+          } else {
+            // Source ignored Range header: stream only up to `end + 1` bytes and cancel to avoid Worker OOM
+            const stream = new Response(dl.body).body;
+            const reader = stream.getReader();
+            const out = new Uint8Array(expectedLen);
+            let offset = 0;
+            let written = 0;
+            try {
+              while (written < expectedLen) {
+                const { value, done } = await reader.read();
+                if (done || !value) break;
+                const chunkEnd = offset + value.byteLength;
+                if (chunkEnd > start) {
+                  const sliceStart = Math.max(0, start - offset);
+                  const sliceEnd = Math.min(value.byteLength, end + 1 - offset);
+                  if (sliceEnd > sliceStart) {
+                    const partSlice = value.subarray(sliceStart, sliceEnd);
+                    out.set(partSlice, written);
+                    written += partSlice.byteLength;
+                  }
+                }
+                offset = chunkEnd;
+                if (offset > end) break;
+              }
+            } finally {
+              await reader.cancel().catch(() => {});
+            }
+            chunkBytes = written === expectedLen ? out : out.subarray(0, written);
+          }
+          lastSrcErr = null;
+          break;
+        } catch (err) {
+          lastSrcErr = err;
+          if (srcTry === 0) await new Promise((r) => setTimeout(r, 350));
         }
-      } catch (err) {
-        return jsonResponse({ ok: false, error: `读取源分片失败: ${err.message || ''}` }, 502);
+      }
+      if (lastSrcErr) {
+        return jsonResponse({ ok: false, error: `读取源分片失败: ${lastSrcErr.message || ''}` }, 502);
       }
 
       let part;
-      try {
-        if (sess.channel_type === 'r2') {
-          if (!env.R2_BUCKET) return jsonResponse({ ok: false, error: 'R2_BUCKET 未绑定' }, 400);
-          part = await env.R2_BUCKET.resumeMultipartUpload(sess.storage_key, sess.upload_id).uploadPart(partNumber, chunkBytes);
-        } else if (sess.channel_type === 'onedrive') {
-          part = await uploadOneDrivePart({
-            uploadUrl: sess.upload_id,
-            partNumber,
-            start,
-            end: start + chunkBytes.byteLength - 1,
-            totalSize,
-            body: chunkBytes,
-            contentLength: chunkBytes.byteLength,
-          });
-        } else if (sess.channel_type === 'gdrive' || sess.channel_type === 'gdrive_shared') {
-          part = await uploadGDrivePart({
-            uploadUrl: sess.upload_id,
-            partNumber,
-            start,
-            end: start + chunkBytes.byteLength - 1,
-            totalSize,
-            body: chunkBytes,
-            contentLength: chunkBytes.byteLength,
-          });
-        } else {
-          const targetCh = await resolveUploadChannel(db, env, sess.channel_id);
-          part = await uploadS3Part({ channel: targetCh, storageKey: sess.storage_key, uploadId: sess.upload_id, partNumber, bytes: chunkBytes });
+      let lastDstErr;
+      for (let dstTry = 0; dstTry < 2; dstTry++) {
+        try {
+          if (sess.channel_type === 'r2') {
+            if (!env.R2_BUCKET) return jsonResponse({ ok: false, error: 'R2_BUCKET 未绑定' }, 400);
+            part = await env.R2_BUCKET.resumeMultipartUpload(sess.storage_key, sess.upload_id).uploadPart(partNumber, chunkBytes);
+          } else if (sess.channel_type === 'onedrive') {
+            part = await uploadOneDrivePart({
+              uploadUrl: sess.upload_id,
+              partNumber,
+              start,
+              end: start + chunkBytes.byteLength - 1,
+              totalSize,
+              body: chunkBytes,
+              contentLength: chunkBytes.byteLength,
+            });
+          } else if (sess.channel_type === 'gdrive' || sess.channel_type === 'gdrive_shared') {
+            part = await uploadGDrivePart({
+              uploadUrl: sess.upload_id,
+              partNumber,
+              start,
+              end: start + chunkBytes.byteLength - 1,
+              totalSize,
+              body: chunkBytes,
+              contentLength: chunkBytes.byteLength,
+            });
+          } else {
+            const targetCh = await resolveUploadChannel(db, env, sess.channel_id);
+            part = await uploadS3Part({ channel: targetCh, storageKey: sess.storage_key, uploadId: sess.upload_id, partNumber, bytes: chunkBytes });
+          }
+          lastDstErr = null;
+          break;
+        } catch (err) {
+          lastDstErr = err;
+          const msg = err?.message || '';
+          const expired = Boolean(err?.expired) || /NoSuchUpload|not found|expired/i.test(msg);
+          if (expired || dstTry > 0) break;
+          await new Promise((r) => setTimeout(r, 350));
         }
-      } catch (err) {
-        const msg = err?.message || '目标分片写入失败';
-        const expired = Boolean(err?.expired) || /NoSuchUpload|not found|expired/i.test(msg);
+      }
+      if (lastDstErr) {
+        const msg = lastDstErr?.message || '目标分片写入失败';
+        const expired = Boolean(lastDstErr?.expired) || /NoSuchUpload|not found|expired/i.test(msg);
         if (expired) {
           await db.prepare('DELETE FROM upload_parts WHERE session_id = ?').bind(sess.id).run();
           await db.prepare('DELETE FROM upload_sessions WHERE id = ?').bind(sess.id).run();
