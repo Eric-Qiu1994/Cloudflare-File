@@ -108,16 +108,25 @@ export async function upload({ channel, key, bytes, mimeType }) {
 
 export async function download({ channel, storageKey, request }) {
   const cfg = channel.config;
-  const res = await fetch(`${API_BASE}/file/download?pr=ucpro&fr=pc&uc_param_str=`, {
-    method: 'POST',
-    headers: { ...quarkHeaders(cfg), 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fids: [storageKey] }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (res.status === 404 || data.code === 41008) return null;
-  const item = Array.isArray(data.data) ? data.data[0] : null;
-  const dlUrl = item?.download_url || '';
+  const reqHeaders = { ...quarkHeaders(cfg), 'Content-Type': 'application/json' };
+  let res, data = {}, item = null, dlUrl = '';
+  for (const fr of ['pc', 'android', 'ios']) {
+    res = await fetch(`${API_BASE}/file/download?pr=ucpro&fr=${fr}&uc_param_str=`, {
+      method: 'POST',
+      headers: reqHeaders,
+      body: JSON.stringify({ fids: [storageKey] }),
+    });
+    data = await res.json().catch(() => ({}));
+    if (res.status === 404 || data.code === 41008) return null;
+    item = Array.isArray(data.data) ? data.data[0] : null;
+    dlUrl = item?.download_url || '';
+    if (res.ok && dlUrl) break;
+    if (data.code !== 23018 && !/download file size limit/i.test(data.message || '')) break;
+  }
   if (!res.ok || !dlUrl) {
+    if (data.code === 23018 || /download file size limit/i.test(data.message || '')) {
+      throw new Error('夸克网盘限制该文件通过网页接口直接下载 (23018: download file size limit)，大文件需使用夸克官方客户端下载，或改用 OpenList 挂载夸克后接入本云盘');
+    }
     throw new Error(`夸克网盘获取下载链接失败 (${data.code || data.status || res.status}): ${data.message || '请更新夸克 Cookie 后重试'}`);
   }
 

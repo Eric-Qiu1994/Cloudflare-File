@@ -79,9 +79,9 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .badge-drive{background:#ede9fe;color:#6d28d9}
   .badge-gh{background:#e2e8f0;color:#0f172a}
   .badge-on{background:#dcfce7;color:#15803d;margin-left:6px}
-  .file-row[draggable="true"]{cursor:grab;user-select:none}
-  .file-row.selected td{background:#eef2ff !important}
-  .file-row.selected td:first-child{box-shadow:inset 3px 0 0 var(--primary)}
+  .file-row[draggable="true"],.folder-row[draggable="true"]{cursor:grab;user-select:none}
+  .file-row.selected td,.folder-row.selected td{background:#eef2ff !important}
+  .file-row.selected td:first-child,.folder-row.selected td:first-child{box-shadow:inset 3px 0 0 var(--primary)}
   .drop-target.drag-over,.drop-target.drag-over td{background:#e0e7ff !important;outline:2px dashed var(--primary)}
   .user-menu{position:relative}
   .user-trigger{background:rgba(255,255,255,.18);color:#fff;border:0;padding:5px 12px 5px 6px;border-radius:999px;cursor:pointer;font-size:13px;font-weight:600;display:inline-flex;align-items:center;gap:8px;transition:background .18s var(--ease),transform .14s var(--ease)}
@@ -220,8 +220,9 @@ const S = {
   settingsTab: 'api', // api | basic | smtp | backup | about
   showChangeEmail: false,
   selectedFileIds: [],
-  lastSelectedFileId: null,
-  _dragFileIds: [],
+  selectedFolderIds: [],
+  lastSelectedItemKey: null,
+  _dragItems: { folderIds: [], fileIds: [] },
   profileStats: { files: 0, total_size: 0, shares: 0 },
   folderId: null,
   breadcrumbs: [],
@@ -672,7 +673,9 @@ async function loadDrive() {
   S.folders = data.folders || [];
   S.files = data.files || [];
   const validIds = new Set(S.files.map((f) => f.id));
+  const validFolderIds = new Set(S.folders.map((f) => f.id));
   S.selectedFileIds = (S.selectedFileIds || []).filter((id) => validIds.has(id));
+  S.selectedFolderIds = (S.selectedFolderIds || []).filter((id) => validFolderIds.has(id));
   renderDrive();
 }
 
@@ -682,12 +685,13 @@ function renderDrive() {
     S.breadcrumbs.map((b) => \` / <a class="drop-target" style="padding:2px 6px;border-radius:6px" onclick="goFolder(\${b.id})" ondragover="dragOverTarget(event)" ondragleave="dragLeaveTarget(event)" ondrop="dropToFolder(event, \${b.id})">\${esc(b.name)}</a>\`)
   ).join('');
   const selSet = new Set(S.selectedFileIds || []);
+  const selFolderSet = new Set(S.selectedFolderIds || []);
 
   const rows = [
-    ...S.folders.map((f) => \`<tr class="drop-target" oncontextmenu="openCtxMenu(event, 'folder', \${f.id})" ondragover="dragOverTarget(event)" ondragleave="dragLeaveTarget(event)" ondrop="dropToFolder(event, \${f.id})">
+    ...S.folders.map((f) => \`<tr class="drop-target folder-row \${selFolderSet.has(f.id) ? 'selected' : ''}" data-did="\${f.id}" draggable="true" onclick="onItemRowClick(event, 'folder', \${f.id})" ondblclick="goFolder(\${f.id})" oncontextmenu="openCtxMenu(event, 'folder', \${f.id})" ondragstart="dragItemStart(event, 'folder', \${f.id})" ondragover="dragOverTarget(event)" ondragleave="dragLeaveTarget(event)" ondrop="dropToFolder(event, \${f.id})">
       <td>
         <div class="row" style="gap:6px;flex-wrap:nowrap">
-          <a style="cursor:pointer;font-weight:600;color:var(--primary);flex:1;min-width:0;word-break:break-all" onclick="goFolder(\${f.id})">📁 \${esc(f.name)}</a>
+          <span style="font-weight:600;color:var(--primary);flex:1;min-width:0;word-break:break-all">📁 \${esc(f.name)}</span>
           <button type="button" class="mob-more" onclick="openBtnCtxMenu(event, 'folder', \${f.id})" title="操作菜单">⋮</button>
         </div>
       </td>
@@ -696,7 +700,7 @@ function renderDrive() {
       <td class="hide-sm muted">\${esc(f.created_at)}</td>
       <td class="muted">-</td>
     </tr>\`),
-    ...S.files.map((f) => \`<tr class="file-row \${selSet.has(f.id) ? 'selected' : ''}" data-fid="\${f.id}" draggable="true" onclick="onFileRowClick(event, \${f.id})" oncontextmenu="openCtxMenu(event, 'file', \${f.id})" ondragstart="dragFileStart(event, \${f.id})">
+    ...S.files.map((f) => \`<tr class="file-row \${selSet.has(f.id) ? 'selected' : ''}" data-fid="\${f.id}" draggable="true" onclick="onItemRowClick(event, 'file', \${f.id})" oncontextmenu="openCtxMenu(event, 'file', \${f.id})" ondragstart="dragItemStart(event, 'file', \${f.id})">
       <td>
         <div class="row" style="gap:6px;flex-wrap:nowrap;align-items:flex-start">
           <div style="flex:1;min-width:0">
@@ -1931,8 +1935,8 @@ window.delOfflineTask = async (id) => {
   try { await api('/api/offline-tasks/' + id, { method: 'DELETE' }); toast('任务已删除'); openOfflineTasksModal(); } catch (e) { toast(e.message); }
 };
 
-window.goFolder = (id) => { S.folderId = id; S.search = ''; S.selectedFileIds = []; S.lastSelectedFileId = null; loadDrive(); };
-window.doSearch = () => { S.search = $('#searchBox').value.trim(); S.selectedFileIds = []; S.lastSelectedFileId = null; loadDrive(); };
+window.goFolder = (id) => { S.folderId = id; S.search = ''; S.selectedFileIds = []; S.selectedFolderIds = []; S.lastSelectedItemKey = null; loadDrive(); };
+window.doSearch = () => { S.search = $('#searchBox').value.trim(); S.selectedFileIds = []; S.selectedFolderIds = []; S.lastSelectedItemKey = null; loadDrive(); };
 window.copyText = (t) => { navigator.clipboard?.writeText(t); toast('已复制到剪贴板'); };
 window.createFolderPrompt = async () => {
   const name = prompt('请输入新文件夹名称：');
@@ -2018,56 +2022,91 @@ window.toggleDirect = async (id, enabled) => {
 };
 
 function syncSelectionUi() {
-  const selSet = new Set(S.selectedFileIds || []);
+  const selFileSet = new Set(S.selectedFileIds || []);
+  const selFolderSet = new Set(S.selectedFolderIds || []);
   document.querySelectorAll('tr.file-row[data-fid]').forEach((tr) => {
     const id = Number(tr.getAttribute('data-fid'));
-    tr.classList.toggle('selected', selSet.has(id));
+    tr.classList.toggle('selected', selFileSet.has(id));
   });
+  document.querySelectorAll('tr.folder-row[data-did]').forEach((tr) => {
+    const id = Number(tr.getAttribute('data-did'));
+    tr.classList.toggle('selected', selFolderSet.has(id));
+  });
+}
+
+function getOrderedItemKeys() {
+  return [
+    ...(S.folders || []).map((f) => 'd:' + f.id),
+    ...(S.files || []).map((f) => 'f:' + f.id),
+  ];
+}
+
+function getSelectedKeySet() {
+  return new Set([
+    ...(S.selectedFolderIds || []).map((id) => 'd:' + id),
+    ...(S.selectedFileIds || []).map((id) => 'f:' + id),
+  ]);
+}
+
+function setSelectedFromKeys(keys) {
+  const folderIds = [], fileIds = [];
+  for (const k of keys) {
+    if (k.startsWith('d:')) folderIds.push(Number(k.slice(2)));
+    else if (k.startsWith('f:')) fileIds.push(Number(k.slice(2)));
+  }
+  S.selectedFolderIds = folderIds;
+  S.selectedFileIds = fileIds;
 }
 
 window.clearFileSelection = () => {
   S.selectedFileIds = [];
-  S.lastSelectedFileId = null;
+  S.selectedFolderIds = [];
+  S.lastSelectedItemKey = null;
   syncSelectionUi();
 };
 
 window.selectAllFiles = () => {
+  S.selectedFolderIds = (S.folders || []).map((f) => f.id);
   S.selectedFileIds = (S.files || []).map((f) => f.id);
-  S.lastSelectedFileId = S.selectedFileIds[S.selectedFileIds.length - 1] || null;
+  const all = getOrderedItemKeys();
+  S.lastSelectedItemKey = all[all.length - 1] || null;
   syncSelectionUi();
 };
 
-window.onFileRowClick = (e, fileId) => {
+window.onItemRowClick = (e, kind, id) => {
   if (e.target.closest('button,a,input,select')) return;
-  const ids = (S.files || []).map((f) => f.id);
+  const key = (kind === 'folder' ? 'd:' : 'f:') + id;
+  const allKeys = getOrderedItemKeys();
+  const selKeys = getSelectedKeySet();
   if (e.ctrlKey || e.metaKey) {
     e.preventDefault();
-    const idx = S.selectedFileIds.indexOf(fileId);
-    if (idx >= 0) S.selectedFileIds.splice(idx, 1);
-    else S.selectedFileIds.push(fileId);
-    S.lastSelectedFileId = fileId;
-  } else if (e.shiftKey && S.lastSelectedFileId) {
+    if (selKeys.has(key)) selKeys.delete(key);
+    else selKeys.add(key);
+    setSelectedFromKeys(selKeys);
+    S.lastSelectedItemKey = key;
+  } else if (e.shiftKey && S.lastSelectedItemKey) {
     e.preventDefault();
-    const a = ids.indexOf(S.lastSelectedFileId);
-    const b = ids.indexOf(fileId);
+    const a = allKeys.indexOf(S.lastSelectedItemKey);
+    const b = allKeys.indexOf(key);
     if (a >= 0 && b >= 0) {
       const [lo, hi] = a <= b ? [a, b] : [b, a];
-      const range = ids.slice(lo, hi + 1);
-      S.selectedFileIds = Array.from(new Set([...S.selectedFileIds, ...range]));
+      for (const k of allKeys.slice(lo, hi + 1)) selKeys.add(k);
+      setSelectedFromKeys(selKeys);
     } else {
-      S.selectedFileIds = [fileId];
+      setSelectedFromKeys([key]);
     }
   } else {
-    if (S.selectedFileIds.length === 1 && S.selectedFileIds[0] === fileId) {
-      S.selectedFileIds = [];
-      S.lastSelectedFileId = null;
+    if (selKeys.size === 1 && selKeys.has(key)) {
+      setSelectedFromKeys([]);
+      S.lastSelectedItemKey = null;
     } else {
-      S.selectedFileIds = [fileId];
-      S.lastSelectedFileId = fileId;
+      setSelectedFromKeys([key]);
+      S.lastSelectedItemKey = key;
     }
   }
   syncSelectionUi();
 };
+window.onFileRowClick = (e, fileId) => window.onItemRowClick(e, 'file', fileId);
 
 window.batchDownloadSelected = () => {
   const selected = (S.files || []).filter((f) => (S.selectedFileIds || []).includes(f.id));
@@ -2087,24 +2126,44 @@ window.batchDownloadSelected = () => {
 };
 
 window.batchDeleteSelected = async () => {
-  const ids = [...(S.selectedFileIds || [])];
-  if (!ids.length) return toast('请先选择文件');
-  if (!confirm('确认永久删除已选中的 ' + ids.length + ' 个文件？')) return;
+  const folderIds = [...(S.selectedFolderIds || [])];
+  const fileIds = [...(S.selectedFileIds || [])];
+  const total = folderIds.length + fileIds.length;
+  if (!total) return toast('请先选择文件或文件夹');
+  const tip = folderIds.length && fileIds.length
+    ? (folderIds.length + ' 个文件夹和 ' + fileIds.length + ' 个文件')
+    : (folderIds.length ? (folderIds.length + ' 个文件夹及其内容') : (fileIds.length + ' 个文件'));
+  if (!confirm('确认永久删除已选中的 ' + tip + '？')) return;
   let ok = 0, fail = 0;
-  for (const id of ids) {
+  for (const id of folderIds) {
+    try { await api('/api/folders/' + id, { method: 'DELETE' }); ok++; } catch { fail++; }
+  }
+  for (const id of fileIds) {
     try { await api('/api/files/' + id, { method: 'DELETE' }); ok++; } catch { fail++; }
   }
+  S.selectedFolderIds = [];
   S.selectedFileIds = [];
-  S.lastSelectedFileId = null;
-  toast(fail ? ('已删除 ' + ok + ' 个，失败 ' + fail + ' 个') : ('已删除 ' + ok + ' 个文件'));
+  S.lastSelectedItemKey = null;
+  toast(fail ? ('已删除 ' + ok + ' 项，失败 ' + fail + ' 项') : ('已删除 ' + ok + ' 项'));
   loadDrive();
 };
 
-window.moveFilesTo = async (fileIds, targetFolderId) => {
-  const ids = (fileIds || []).filter((n) => Number(n) > 0);
-  if (!ids.length) return;
+window.moveItemsTo = async (folderIds, fileIds, targetFolderId) => {
+  const dIds = (folderIds || []).map(Number).filter((n) => n > 0 && n !== targetFolderId);
+  const fIds = (fileIds || []).map(Number).filter((n) => n > 0);
+  const total = dIds.length + fIds.length;
+  if (!total) return;
   let ok = 0, fail = 0;
-  for (const fid of ids) {
+  for (const did of dIds) {
+    try {
+      await api('/api/folders/' + did, {
+        method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ parent_id: targetFolderId })
+      });
+      ok++;
+    } catch { fail++; }
+  }
+  for (const fid of fIds) {
     try {
       await api('/api/files/' + fid, {
         method: 'PATCH', headers: { 'Content-Type': 'application/json' },
@@ -2113,18 +2172,23 @@ window.moveFilesTo = async (fileIds, targetFolderId) => {
       ok++;
     } catch { fail++; }
   }
+  S.selectedFolderIds = [];
   S.selectedFileIds = [];
-  S.lastSelectedFileId = null;
-  if (ids.length === 1 && ok === 1) toast('文件已移动');
-  else toast(fail ? ('已移动 ' + ok + ' 个文件，失败 ' + fail + ' 个') : ('已移动 ' + ok + ' 个文件'));
+  S.lastSelectedItemKey = null;
+  if (total === 1 && ok === 1) toast('已移动');
+  else toast(fail ? ('已移动 ' + ok + ' 项，失败 ' + fail + ' 项') : ('已移动 ' + ok + ' 项'));
   loadDrive();
 };
 
-window.moveFileTo = async (fileId, targetFolderId) => moveFilesTo([fileId], targetFolderId);
+window.moveFilesTo = async (fileIds, targetFolderId) => moveItemsTo([], fileIds, targetFolderId);
+
+window.moveFileTo = async (fileId, targetFolderId) => moveItemsTo([], [fileId], targetFolderId);
 
 window.openBatchMoveModal = async () => {
-  const ids = [...(S.selectedFileIds || [])];
-  if (!ids.length) return toast('请先选择文件');
+  const folderIds = [...(S.selectedFolderIds || [])];
+  const fileIds = [...(S.selectedFileIds || [])];
+  const total = folderIds.length + fileIds.length;
+  if (!total) return toast('请先选择文件或文件夹');
   try {
     const data = await api('/api/folders/all');
     const all = data.folders || [];
@@ -2139,12 +2203,13 @@ window.openBatchMoveModal = async () => {
       }
       return parts.join(' / ');
     };
+    const skipSet = new Set(folderIds);
     const opts = ['<option value="">/ 根目录</option>'].concat(
-      all.map((f) => \`<option value="\${f.id}" \${S.folderId===f.id?'selected':''}>📁 \${esc(fullPath(f))}</option>\`)
+      all.filter((f) => !skipSet.has(f.id)).map((f) => \`<option value="\${f.id}" \${S.folderId===f.id?'selected':''}>📁 \${esc(fullPath(f))}</option>\`)
     ).join('');
     openModal(\`
-      <h3 style="margin:0 0 10px">📦 批量移动 \${ids.length} 个文件</h3>
-      <label>选择目标文件夹（也可直接按住任意已选文件拖到文件夹或面包屑上）</label>
+      <h3 style="margin:0 0 10px">📦 批量移动 \${total} 项</h3>
+      <label>选择目标文件夹（也可直接按住任意已选项拖到文件夹或面包屑上）</label>
       <select id="bMoveTarget">\${opts}</select>
       <div class="row" style="margin-top:16px;justify-content:flex-end">
         <button class="btn btn-ghost" onclick="closeModal()">取消</button>
@@ -2154,14 +2219,16 @@ window.openBatchMoveModal = async () => {
     $('#bMoveSaveBtn').onclick = async () => {
       const v = $('#bMoveTarget').value;
       closeModal();
-      await moveFilesTo(ids, v ? Number(v) : null);
+      await moveItemsTo(folderIds, fileIds, v ? Number(v) : null);
     };
   } catch (e) { toast(e.message); }
 };
 
 window.openBatchCopyModal = async () => {
+  const selectedFolders = (S.folders || []).filter((f) => (S.selectedFolderIds || []).includes(f.id));
   const selected = (S.files || []).filter((f) => (S.selectedFileIds || []).includes(f.id));
-  if (!selected.length) return toast('请先选择文件');
+  const total = selectedFolders.length + selected.length;
+  if (!total) return toast('请先选择文件或文件夹');
   try {
     const data = await api('/api/folders/all');
     const all = data.folders || [];
@@ -2181,7 +2248,7 @@ window.openBatchCopyModal = async () => {
     ).join('');
     const chanOpts = (S.channels || []).map((c) => \`<option value="\${c.id}" \${c.is_default?'selected':''}>\${esc(c.name)} [\${c.type.toUpperCase()}]\${c.is_default?' (默认)':''}</option>\`).join('');
     openModal(\`
-      <h3 style="margin:0 0 10px">📋 批量复制 \${selected.length} 个文件</h3>
+      <h3 style="margin:0 0 10px">📋 批量复制 \${total} 项</h3>
       <label>选择目标存储渠道（可跨网盘/对象存储复制）</label>
       <select id="bCopyChannel">\${chanOpts || '<option value="">默认存储渠道</option>'}</select>
       <label>选择目标目录</label>
@@ -2212,6 +2279,15 @@ window.openBatchCopyModal = async () => {
 
       btn.disabled = true; btn.textContent = '复制中...';
       let ok = 0, fail = 0;
+      for (const d of selectedFolders) {
+        try {
+          await api('/api/folders/' + d.id + '/copy', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ channel_id: chVal ? Number(chVal) : null, folder_id: targetFolderId })
+          });
+          ok++;
+        } catch { fail++; }
+      }
       for (const f of smallItems) {
         try {
           await api('/api/files/' + f.id + '/copy', {
@@ -2222,35 +2298,41 @@ window.openBatchCopyModal = async () => {
         } catch { fail++; }
       }
       closeModal();
+      S.selectedFolderIds = [];
       S.selectedFileIds = [];
-      S.lastSelectedFileId = null;
+      S.lastSelectedItemKey = null;
       if (largeItems.length) {
-        toast((ok ? ('已复制 ' + ok + ' 个小文件，') : '') + largeItems.length + ' 个大文件已加入传输列表分片复制');
+        toast((ok ? ('已复制 ' + ok + ' 项，') : '') + largeItems.length + ' 个大文件已加入传输列表分片复制');
         enqueueCopyTasks(largeItems, targetChan);
       } else {
-        toast(fail ? ('已复制 ' + ok + ' 个文件，失败 ' + fail + ' 个') : ('已复制 ' + ok + ' 个文件到「' + targetChan.name + '」'));
+        toast(fail ? ('已复制 ' + ok + ' 项，失败 ' + fail + ' 项') : ('已复制 ' + ok + ' 项到「' + targetChan.name + '」'));
         loadDrive();
       }
     };
   } catch (e) { toast(e.message); }
 };
 
-window.dragFileStart = (e, fileId) => {
-  const ids = (S.selectedFileIds || []).includes(fileId) && S.selectedFileIds.length > 1
-    ? [...S.selectedFileIds]
-    : [fileId];
-  S._dragFileIds = ids;
-  e.dataTransfer.setData('text/plain', JSON.stringify(ids));
+window.dragItemStart = (e, kind, id) => {
+  const isFolder = kind === 'folder';
+  const curSelected = isFolder ? (S.selectedFolderIds || []).includes(id) : (S.selectedFileIds || []).includes(id);
+  const totalSel = (S.selectedFolderIds || []).length + (S.selectedFileIds || []).length;
+  const items = curSelected && totalSel > 1
+    ? { folderIds: [...(S.selectedFolderIds || [])], fileIds: [...(S.selectedFileIds || [])] }
+    : { folderIds: isFolder ? [id] : [], fileIds: isFolder ? [] : [id] };
+  S._dragItems = items;
+  e.dataTransfer.setData('text/plain', JSON.stringify(items));
   e.dataTransfer.effectAllowed = 'move';
-  if (ids.length > 1 && e.dataTransfer.setDragImage) {
+  const count = items.folderIds.length + items.fileIds.length;
+  if (count > 1 && e.dataTransfer.setDragImage) {
     const badge = document.createElement('div');
-    badge.textContent = '📦 移动 ' + ids.length + ' 个文件';
+    badge.textContent = '📦 移动 ' + count + ' 项';
     badge.style.cssText = 'position:fixed;top:-999px;left:-999px;background:#4f46e5;color:#fff;padding:6px 12px;border-radius:8px;font-size:13px;font-weight:600;box-shadow:0 6px 18px rgba(79,70,229,.35)';
     document.body.appendChild(badge);
     e.dataTransfer.setDragImage(badge, 12, 12);
     setTimeout(() => badge.remove(), 0);
   }
 };
+window.dragFileStart = (e, fileId) => window.dragItemStart(e, 'file', fileId);
 window.dragOverTarget = (e) => {
   e.preventDefault();
   e.dataTransfer.dropEffect = 'move';
@@ -2262,19 +2344,26 @@ window.dragLeaveTarget = (e) => {
 window.dropToFolder = (e, folderId) => {
   e.preventDefault();
   e.currentTarget.classList.remove('drag-over');
-  let ids = Array.isArray(S._dragFileIds) && S._dragFileIds.length ? [...S._dragFileIds] : [];
-  S._dragFileIds = [];
-  if (!ids.length) {
+  let items = S._dragItems && ((S._dragItems.folderIds || []).length || (S._dragItems.fileIds || []).length)
+    ? { folderIds: [...(S._dragItems.folderIds || [])], fileIds: [...(S._dragItems.fileIds || [])] }
+    : { folderIds: [], fileIds: [] };
+  S._dragItems = { folderIds: [], fileIds: [] };
+  if (!items.folderIds.length && !items.fileIds.length) {
     const raw = e.dataTransfer.getData('text/plain') || '';
     try {
       const parsed = JSON.parse(raw);
-      ids = Array.isArray(parsed) ? parsed.map(Number).filter((n) => n > 0) : (Number(parsed) > 0 ? [Number(parsed)] : []);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        items.folderIds = (parsed.folderIds || []).map(Number).filter((n) => n > 0);
+        items.fileIds = (parsed.fileIds || []).map(Number).filter((n) => n > 0);
+      } else {
+        items.fileIds = Array.isArray(parsed) ? parsed.map(Number).filter((n) => n > 0) : (Number(parsed) > 0 ? [Number(parsed)] : []);
+      }
     } catch {
       const n = Number(raw);
-      if (n > 0) ids = [n];
+      if (n > 0) items.fileIds = [n];
     }
   }
-  if (ids.length) moveFilesTo(ids, folderId);
+  if (items.folderIds.length || items.fileIds.length) moveItemsTo(items.folderIds, items.fileIds, folderId);
 };
 
 window.openMoveModal = async (fileId, name, currentFolderId) => {
@@ -2402,11 +2491,11 @@ document.addEventListener('click', closeCtxMenu);
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     closeCtxMenu();
-    if (S.view === 'drive' && (S.selectedFileIds || []).length) clearFileSelection();
+    if (S.view === 'drive' && ((S.selectedFileIds || []).length || (S.selectedFolderIds || []).length)) clearFileSelection();
   }
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'a' && S.view === 'drive' && !$('#modalBg')?.classList.contains('open')) {
     const tag = (document.activeElement?.tagName || '').toLowerCase();
-    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select' && (S.files || []).length) {
+    if (tag !== 'input' && tag !== 'textarea' && tag !== 'select' && ((S.files || []).length || (S.folders || []).length)) {
       e.preventDefault();
       selectAllFiles();
     }
@@ -2433,7 +2522,18 @@ window.openCtxMenu = (e, kind, id) => {
   const menu = $('#ctxMenu');
   if (!menu) return;
   let items = [];
-  if (kind === 'folder') {
+  const totalSel = (S.selectedFolderIds || []).length + (S.selectedFileIds || []).length;
+  const isSel = kind === 'folder' ? (S.selectedFolderIds || []).includes(id) : (S.selectedFileIds || []).includes(id);
+  if (totalSel > 1 && isSel) {
+    if ((S.selectedFileIds || []).length) items.push({ label: '⬇️ 批量下载 (' + S.selectedFileIds.length + ')', run: () => batchDownloadSelected() });
+    items.push(
+      { label: '📋 批量复制 (' + totalSel + ')', run: () => openBatchCopyModal() },
+      { label: '📦 批量移动 (' + totalSel + ')', run: () => openBatchMoveModal() },
+      { sep: true },
+      { label: '🗑️ 批量删除 (' + totalSel + ')', danger: true, run: () => batchDeleteSelected() },
+      { label: '✖️ 取消选择', run: () => clearFileSelection() }
+    );
+  } else if (kind === 'folder') {
     const f = (S.folders || []).find((x) => x.id === id);
     if (!f) return;
     items = [
@@ -2448,17 +2548,7 @@ window.openCtxMenu = (e, kind, id) => {
   } else {
     const f = (S.files || []).find((x) => x.id === id);
     if (!f) return;
-    if ((S.selectedFileIds || []).length > 1 && S.selectedFileIds.includes(id)) {
-      const n = S.selectedFileIds.length;
-      items = [
-        { label: '⬇️ 批量下载 (' + n + ')', run: () => batchDownloadSelected() },
-        { label: '📋 批量复制 (' + n + ')', run: () => openBatchCopyModal() },
-        { label: '📦 批量移动 (' + n + ')', run: () => openBatchMoveModal() },
-        { sep: true },
-        { label: '🗑️ 批量删除 (' + n + ')', danger: true, run: () => batchDeleteSelected() },
-        { label: '✖️ 取消选择', run: () => clearFileSelection() },
-      ];
-    } else {
+    {
       items.push({ label: '👁️ 预览', run: () => previewRemote(f.original_name, f.mime_type, '/api/files/' + f.id + '/download?inline=1') });
       if (isEditableFile(f.original_name)) {
         items.push({ label: '✏️ 编辑', run: () => openEditFileModal(f.id, f.original_name) });

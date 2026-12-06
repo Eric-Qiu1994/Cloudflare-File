@@ -2350,6 +2350,7 @@ describe('Cloudflare-File Worker', () => {
     const origFetch = globalThis.fetch;
     let putUrlSeen = '';
     let putHeadersSeen = null;
+    let dlMode = 'verify';
     globalThis.fetch = async (url, init = {}) => {
       const u = String(url);
       if (u.includes('/clouddrive/file/upload/pre')) {
@@ -2379,6 +2380,9 @@ describe('Cloudflare-File Worker', () => {
         return new Response(JSON.stringify({ status: 200, data: { fid: 'fid_real_1' } }));
       }
       if (u.includes('/clouddrive/file/download')) {
+        if (dlMode === 'size_limit') {
+          return new Response(JSON.stringify({ status: 400, code: 23018, message: 'download file size limit[x]' }), { status: 400 });
+        }
         return new Response(JSON.stringify({ status: 403, code: 23012, message: 'need verify' }), { status: 403 });
       }
       throw new Error(`Unexpected Quark fetch: ${u}`);
@@ -2396,6 +2400,12 @@ describe('Cloudflare-File Worker', () => {
       assert.equal(dl.status, 502);
       const dlBody = await dl.json();
       assert.match(dlBody.error, /夸克网盘获取下载链接失败/);
+
+      dlMode = 'size_limit';
+      const dl2 = await worker.fetch(new Request(`https://drive.test/api/files/${up.file.id}/download`, { headers: auth }), env);
+      assert.equal(dl2.status, 502);
+      const dlBody2 = await dl2.json();
+      assert.match(dlBody2.error, /23018.*OpenList/);
     } finally {
       globalThis.fetch = origFetch;
     }
