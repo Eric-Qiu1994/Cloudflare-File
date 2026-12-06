@@ -162,3 +162,54 @@ export async function test({ channel }) {
   }
   return { ok: true, message: `百度网盘 (${data.baidu_name || data.netdisk_name || 'OK'}) 连接正常` };
 }
+
+export async function listFiles({ channel, maxItems = 1000 }) {
+  const cfg = channel.config;
+  const token = await getAccessToken(cfg);
+  const rootDir = buildRemotePath(cfg, '').replace(/\/+$/, '') || '/';
+  const out = [];
+  const queue = [{ dir: rootDir, relPrefix: '' }];
+
+  while (queue.length && out.length < maxItems) {
+    const { dir, relPrefix } = queue.shift();
+    let start = 0;
+    const limit = 200;
+    while (out.length < maxItems) {
+      const qs = new URLSearchParams({
+        method: 'list',
+        access_token: token,
+        dir,
+        start: String(start),
+        limit: String(limit),
+      });
+      const res = await fetch(`${PAN_API}/file?${qs.toString()}`);
+      const data = await res.json().catch(() => ({}));
+      if (data.errno === -9) break;
+      if (!res.ok || (data.errno && data.errno !== 0)) {
+        throw new Error(`百度网盘扫描失败 (${data.errno || res.status}): ${data.errmsg || ''}`);
+      }
+      const list = data.list || [];
+      for (const item of list) {
+        const name = item.server_filename;
+        if (!name) continue;
+        const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+        if (Number(item.isdir) === 1) {
+          queue.push({ dir: item.path, relPrefix: relPath });
+        } else {
+          out.push({
+            path: relPath,
+            name,
+            size: Number(item.size || 0),
+            mimeType: '',
+            storageKey: String(item.fs_id),
+            meta: { path: item.path },
+          });
+          if (out.length >= maxItems) break;
+        }
+      }
+      if (list.length < limit) break;
+      start += list.length;
+    }
+  }
+  return out;
+}

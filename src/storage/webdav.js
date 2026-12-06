@@ -73,3 +73,72 @@ export async function test({ channel }) {
   }
   return { ok: true, message: 'WebDAV 连接正常' };
 }
+
+function decodeXmlStr(s) {
+  return String(s || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+export async function listFiles({ channel, maxItems = 1000 }) {
+  const cfg = channel.config;
+  if (!cfg.url) throw new Error('WebDAV 渠道缺少 URL');
+  const rootUrl = targetUrl(cfg, '');
+  const rootPath = new URL(rootUrl).pathname.replace(/\/+$/, '') || '/';
+  const out = [];
+  const queue = [{ url: rootUrl.replace(/\/+$/, '') + '/', relPrefix: '' }];
+  const visited = new Set([rootPath]);
+
+  while (queue.length && out.length < maxItems) {
+    const cur = queue.shift();
+    const res = await fetch(cur.url, {
+      method: 'PROPFIND',
+      headers: { ...authHeader(cfg), Depth: '1', 'Content-Type': 'application/xml' },
+    });
+    if (!res.ok && res.status !== 207) {
+      throw new Error(`WebDAV 扫描失败 (${res.status})`);
+    }
+    const xml = await res.text();
+    const blocks = xml.match(/<(?:[a-zA-Z0-9_-]+:)?response\b[\s\S]*?<\/(?:[a-zA-Z0-9_-]+:)?response>/gi) || [];
+    for (const blk of blocks) {
+      const hrefM = blk.match(/<(?:[a-zA-Z0-9_-]+:)?href>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?href>/i);
+      if (!hrefM) continue;
+      let hrefPath;
+      try {
+        const rawHref = decodeXmlStr(hrefM[1].trim());
+        hrefPath = rawHref.startsWith('http') ? new URL(rawHref).pathname : rawHref;
+      } catch {
+        continue;
+      }
+      const normPath = hrefPath.replace(/\/+$/, '') || '/';
+      if (visited.has(normPath)) continue;
+      visited.add(normPath);
+
+      const isDir = /<(?:[a-zA-Z0-9_-]+:)?collection\b/i.test(blk) || hrefPath.endsWith('/');
+      const decodedSeg = decodeURIComponent(normPath.split('/').pop() || '');
+      if (!decodedSeg) continue;
+      const relPath = cur.relPrefix ? `${cur.relPrefix}/${decodedSeg}` : decodedSeg;
+      if (isDir) {
+        const dirUrl = new URL(cur.url);
+        dirUrl.pathname = normPath + '/';
+        queue.push({ url: dirUrl.toString(), relPrefix: relPath });
+      } else {
+        const lenM = blk.match(/<(?:[a-zA-Z0-9_-]+:)?getcontentlength>(\d+)<\/(?:[a-zA-Z0-9_-]+:)?getcontentlength>/i);
+        const typeM = blk.match(/<(?:[a-zA-Z0-9_-]+:)?getcontenttype>([\s\S]*?)<\/(?:[a-zA-Z0-9_-]+:)?getcontenttype>/i);
+        out.push({
+          path: relPath,
+          name: decodedSeg,
+          size: lenM ? Number(lenM[1]) : 0,
+          mimeType: typeM ? decodeXmlStr(typeM[1].trim()) : '',
+          storageKey: relPath,
+          meta: {},
+        });
+        if (out.length >= maxItems) break;
+      }
+    }
+  }
+  return out;
+}

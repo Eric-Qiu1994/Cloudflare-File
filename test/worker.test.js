@@ -2205,4 +2205,121 @@ describe('Cloudflare-File Worker', () => {
     assert.equal(dl1.status, 404);
     assert.equal(dl2.status, 404);
   });
+
+  it('supports syncing existing remote files into a target folder and unimporting without deleting remote objects', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    // Pre-populate existing remote objects in R2 under prefix "legacy"
+    await env.R2_BUCKET.put('legacy/photo.png', new Uint8Array([1, 2, 3]), { httpMetadata: { contentType: 'image/png' } });
+    await env.R2_BUCKET.put('legacy/docs/readme.txt', new TextEncoder().encode('HELLO-LEGACY'), { httpMetadata: { contentType: 'text/plain' } });
+
+    const r2Chan = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Legacy R2', type: 'r2', config: { prefix: 'legacy' } }),
+        }),
+        env
+      )
+    ).json();
+
+    const targetDir = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/folders', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'ImportedTarget' }),
+        }),
+        env
+      )
+    ).json();
+
+    // 1. Sync existing files into TargetImport
+    const sync1 = await (
+      await worker.fetch(
+        new Request(`https://drive.test/api/admin/channels/${r2Chan.id}/sync`, {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ folder_id: targetDir.id }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(sync1.ok, true);
+    assert.equal(sync1.imported_files, 2);
+    assert.equal(sync1.created_folders, 1);
+
+    // 2. Re-sync deduplicates already imported files
+    const sync2 = await (
+      await worker.fetch(
+        new Request(`https://drive.test/api/admin/channels/${r2Chan.id}/sync`, {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ folder_id: targetDir.id }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(sync2.imported_files, 0);
+    assert.equal(sync2.skipped_files, 2);
+
+    // 3. Imported files are accessible inside targetDir & nested docs folder
+    const dirList = await (await worker.fetch(new Request(`https://drive.test/api/files?folder_id=${targetDir.id}`, { headers: auth }), env)).json();
+    assert.equal(dirList.files.some((f) => f.original_name === 'photo.png'), true);
+    const docsFolder = dirList.folders.find((f) => f.name === 'docs');
+    assert.ok(docsFolder);
+    const docsList = await (await worker.fetch(new Request(`https://drive.test/api/files?folder_id=${docsFolder.id}`, { headers: auth }), env)).json();
+    const readme = docsList.files.find((f) => f.original_name === 'readme.txt');
+    assert.ok(readme);
+    const dlReadme = await worker.fetch(new Request(`https://drive.test/api/files/${readme.id}/download`, { headers: auth }), env);
+    assert.equal(await dlReadme.text(), 'HELLO-LEGACY');
+
+    // Channel list reports imported_count = 2
+    const chans = await (await worker.fetch(new Request('https://drive.test/api/admin/channels', { headers: auth }), env)).json();
+    assert.equal(chans.channels.find((c) => c.id === r2Chan.id).imported_count, 2);
+
+    // 4. Unimport removes DB records and empty imported folders, while keeping targetDir and remote R2 objects intact
+    const unimp = await (
+      await worker.fetch(
+        new Request(`https://drive.test/api/admin/channels/${r2Chan.id}/unimport`, { method: 'POST', headers: auth }),
+        env
+      )
+    ).json();
+    assert.equal(unimp.ok, true);
+    assert.equal(unimp.removed_files, 2);
+    assert.equal(unimp.removed_folders, 1);
+
+    const afterList = await (await worker.fetch(new Request(`https://drive.test/api/files?folder_id=${targetDir.id}`, { headers: auth }), env)).json();
+    assert.equal(afterList.files.length, 0);
+    assert.equal(afterList.folders.length, 0);
+    assert.ok(await env.R2_BUCKET.get('legacy/docs/readme.txt'), 'Remote R2 object must NOT be deleted by unimport');
+
+    // 5. Telegram returns clear 400 error explaining Bot API limitation
+    const tgChan = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'TG', type: 'telegram', config: { botToken: '123:abc', chatId: '-1001' } }),
+        }),
+        env
+      )
+    ).json();
+    const tgSync = await worker.fetch(
+      new Request(`https://drive.test/api/admin/channels/${tgChan.id}/sync`, { method: 'POST', headers: auth }),
+      env
+    );
+    assert.equal(tgSync.status, 400);
+  });
 });

@@ -115,3 +115,52 @@ export async function test({ channel }) {
   }
   return { ok: true, message: `OpenList 路径 ${mount} 连接正常` };
 }
+
+export async function listFiles({ channel, maxItems = 1000 }) {
+  const cfg = channel.config;
+  const base = getBase(cfg);
+  if (!base) throw new Error('请填写 OpenList / AList 服务地址');
+  const token = await getToken(cfg);
+  const mount = '/' + String(cfg.mountPath || '').replace(/^\/+|\/+$/g, '');
+  const out = [];
+  const queue = [{ dir: mount, relPrefix: '' }];
+
+  while (queue.length && out.length < maxItems) {
+    const { dir, relPrefix } = queue.shift();
+    let page = 1;
+    const perPage = 100;
+    while (out.length < maxItems) {
+      const res = await fetch(`${base}/api/fs/list`, {
+        method: 'POST',
+        headers: { Authorization: token, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: dir, page, per_page: perPage, password: cfg.dirPassword || '' }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.code !== 200) {
+        throw new Error(`OpenList 扫描失败 (${res.status}): ${data.message || ''}`);
+      }
+      const content = data.data?.content || [];
+      for (const item of content) {
+        if (!item.name) continue;
+        const relPath = relPrefix ? `${relPrefix}/${item.name}` : item.name;
+        const full = dir === '/' ? `/${item.name}` : `${dir}/${item.name}`;
+        if (item.is_dir) {
+          queue.push({ dir: full, relPrefix: relPath });
+        } else {
+          out.push({
+            path: relPath,
+            name: item.name,
+            size: Number(item.size || 0),
+            mimeType: '',
+            storageKey: full,
+            meta: {},
+          });
+          if (out.length >= maxItems) break;
+        }
+      }
+      if (content.length < perPage) break;
+      page++;
+    }
+  }
+  return out;
+}

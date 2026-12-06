@@ -203,3 +203,55 @@ export async function test({ channel }) {
   if (!res.ok) return { ok: false, message: `Google Drive 连接失败 (${res.status}): ${data.error?.message || ''}` };
   return { ok: true, message: `Google Drive (${data.user?.emailAddress || 'OK'}) 连接正常` };
 }
+
+export async function listFiles({ channel, maxItems = 1000 }) {
+  const cfg = channel.config;
+  const token = await getAccessToken(cfg);
+  const rootId = String(cfg.folderId || cfg.driveId || 'root').trim() || 'root';
+  const out = [];
+  const queue = [{ parentId: rootId, relPrefix: '' }];
+
+  while (queue.length && out.length < maxItems) {
+    const { parentId, relPrefix } = queue.shift();
+    let pageToken = '';
+    do {
+      const q = `'${parentId.replace(/'/g, "\\'")}' in parents and trashed = false`;
+      const qs = new URLSearchParams({
+        q,
+        supportsAllDrives: 'true',
+        includeItemsFromAllDrives: 'true',
+        pageSize: '200',
+        fields: 'nextPageToken,files(id,name,mimeType,size)',
+      });
+      if (channel.type === 'gdrive_shared' && cfg.driveId) {
+        qs.set('corpora', 'drive');
+        qs.set('driveId', String(cfg.driveId).trim());
+      }
+      if (pageToken) qs.set('pageToken', pageToken);
+      const res = await fetch(`https://www.googleapis.com/drive/v3/files?${qs.toString()}`, {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(`Google Drive 扫描失败 (${res.status}): ${data.error?.message || ''}`);
+      for (const f of data.files || []) {
+        if (!f.id || !f.name) continue;
+        const relPath = relPrefix ? `${relPrefix}/${f.name}` : f.name;
+        if (f.mimeType === 'application/vnd.google-apps.folder') {
+          queue.push({ parentId: f.id, relPrefix: relPath });
+        } else {
+          out.push({
+            path: relPath,
+            name: f.name,
+            size: Number(f.size || 0),
+            mimeType: f.mimeType || '',
+            storageKey: f.id,
+            meta: { name: f.name },
+          });
+          if (out.length >= maxItems) break;
+        }
+      }
+      pageToken = data.nextPageToken || '';
+    } while (pageToken && out.length < maxItems);
+  }
+  return out;
+}

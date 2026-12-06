@@ -128,3 +128,50 @@ export async function test({ channel }) {
   const driveId = await getDriveId(token, cfg);
   return { ok: true, message: `阿里云盘 Open 连接正常 (drive_id: ${driveId})` };
 }
+
+export async function listFiles({ channel, maxItems = 1000 }) {
+  const cfg = channel.config;
+  const token = await getAccessToken(cfg);
+  const driveId = await getDriveId(token, cfg);
+  const rootId = String(cfg.rootFolderId || 'root').trim() || 'root';
+  const out = [];
+  const queue = [{ parentId: rootId, relPrefix: '' }];
+
+  while (queue.length && out.length < maxItems) {
+    const { parentId, relPrefix } = queue.shift();
+    let marker = '';
+    do {
+      const res = await fetch(`${API_BASE}/adrive/v1.0/openFile/list`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          drive_id: driveId,
+          parent_file_id: parentId,
+          limit: 100,
+          marker: marker || undefined,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(`阿里云盘扫描失败 (${res.status}): ${data.message || ''}`);
+      for (const item of data.items || []) {
+        if (!item.file_id || !item.name) continue;
+        const relPath = relPrefix ? `${relPrefix}/${item.name}` : item.name;
+        if (item.type === 'folder') {
+          queue.push({ parentId: item.file_id, relPrefix: relPath });
+        } else {
+          out.push({
+            path: relPath,
+            name: item.name,
+            size: Number(item.size || 0),
+            mimeType: item.mime_type || '',
+            storageKey: item.file_id,
+            meta: { driveId },
+          });
+          if (out.length >= maxItems) break;
+        }
+      }
+      marker = data.next_marker || '';
+    } while (marker && out.length < maxItems);
+  }
+  return out;
+}

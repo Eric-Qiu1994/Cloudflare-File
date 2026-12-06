@@ -92,3 +92,47 @@ export async function test({ channel }) {
   const usedGb = data.used_space ? (data.used_space / (1024 ** 3)).toFixed(2) : '0';
   return { ok: true, message: `Yandex 云盘连接正常（已用 ${usedGb} GB / 共 ${totalGb} GB）` };
 }
+
+export async function listFiles({ channel, maxItems = 1000 }) {
+  const cfg = channel.config;
+  if (!cfg.token) throw new Error('Yandex Disk 缺少 OAuth Token');
+  const rootPath = buildDiskPath(cfg, '');
+  const out = [];
+  const queue = [{ path: rootPath, relPrefix: '' }];
+
+  while (queue.length && out.length < maxItems) {
+    const { path: curPath, relPrefix } = queue.shift();
+    let offset = 0;
+    const limit = 100;
+    while (out.length < maxItems) {
+      const res = await fetch(
+        `${API_BASE}/resources?path=${encodeURIComponent(curPath)}&limit=${limit}&offset=${offset}`,
+        { headers: authHeaders(cfg) }
+      );
+      if (res.status === 404) break;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(`Yandex 扫描失败 (${res.status}): ${data.message || ''}`);
+      const items = data._embedded?.items || [];
+      for (const item of items) {
+        if (!item.name || !item.path) continue;
+        const relPath = relPrefix ? `${relPrefix}/${item.name}` : item.name;
+        if (item.type === 'dir') {
+          queue.push({ path: item.path, relPrefix: relPath });
+        } else if (item.type === 'file') {
+          out.push({
+            path: relPath,
+            name: item.name,
+            size: Number(item.size || 0),
+            mimeType: item.mime_type || '',
+            storageKey: item.path,
+            meta: {},
+          });
+          if (out.length >= maxItems) break;
+        }
+      }
+      if (items.length < limit) break;
+      offset += items.length;
+    }
+  }
+  return out;
+}

@@ -244,3 +244,49 @@ export async function test({ channel }) {
   if (!res.ok) return { ok: false, message: `OneDrive 连接失败 (${res.status}): ${data.error?.message || ''}` };
   return { ok: true, message: `OneDrive (${data.owner?.user?.displayName || data.driveType || 'OK'}) 连接正常` };
 }
+
+export async function listFiles({ channel, maxItems = 1000 }) {
+  const cfg = channel.config;
+  const token = await getAccessToken(cfg);
+  const { graph } = endpoints(cfg);
+  const root = String(cfg.rootPath || 'CloudflareFile').replace(/^\/+|\/+$/g, '');
+  const rootUrl = root
+    ? `${graph}/me/drive/root:/${encodeGraphPath(root)}:/children?$top=200`
+    : `${graph}/me/drive/root/children?$top=200`;
+
+  const out = [];
+  const queue = [{ url: rootUrl, relPrefix: '' }];
+  while (queue.length && out.length < maxItems) {
+    const { url, relPrefix } = queue.shift();
+    let nextUrl = url;
+    while (nextUrl && out.length < maxItems) {
+      const res = await fetch(nextUrl, { headers: { Authorization: `Bearer ${token}` } });
+      if (res.status === 404) break;
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(`OneDrive 扫描失败 (${res.status}): ${data.error?.message || ''}`);
+      for (const item of data.value || []) {
+        const name = item.name;
+        if (!name) continue;
+        const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+        if (item.folder) {
+          queue.push({
+            url: `${graph}/me/drive/items/${encodeURIComponent(item.id)}/children?$top=200`,
+            relPrefix: relPath,
+          });
+        } else if (item.file) {
+          out.push({
+            path: relPath,
+            name,
+            size: Number(item.size || 0),
+            mimeType: item.file.mimeType || '',
+            storageKey: fullPath(cfg, relPath),
+            meta: { itemId: item.id || '' },
+          });
+          if (out.length >= maxItems) break;
+        }
+      }
+      nextUrl = data['@odata.nextLink'] || '';
+    }
+  }
+  return out;
+}

@@ -2819,6 +2819,7 @@ function renderProfile() {
     const rows = (S.adminChannels || []).map((c) => {
       const used = Number(c.used_bytes || 0);
       const filesCnt = Number(c.file_count || 0);
+      const impCnt = Number(c.imported_count || 0);
       const quotaGb = Number(c.quota_gb || 0);
       let capHtml = \`<div><strong>\${fmtSize(used)}</strong> <span class="muted">/ 不限</span></div>\`;
       if (quotaGb > 0) {
@@ -2829,12 +2830,14 @@ function renderProfile() {
       return \`<tr>
       <td><strong>\${esc(c.name)}</strong> \${c.is_default?'<span class="badge">默认</span>':''} \${c.config?.keepOriginalName?'<span class="badge" style="background:#e0f2fe;color:#0369a1">存原名</span>':''} \${c.config?.hideFiles?'<span class="badge" style="background:#fee2e2;color:#b91c1c">已隐藏</span>':''}</td>
       <td><span class="\${badgeClass(c.type)}">\${esc(c.type)}</span></td>
-      <td><strong>\${filesCnt}</strong></td>
+      <td><strong>\${filesCnt}</strong>\${impCnt > 0 ? \` <span class="muted" style="font-size:11px">(含导入 \${impCnt})</span>\` : ''}</td>
       <td>\${capHtml}</td>
       <td>\${c.enabled ? '✅ 启用' : '⛔ 禁用'}</td>
       <td>
         <div class="row" style="gap:6px">
           <button class="btn btn-sm btn-ghost" onclick="testChan(\${c.id})">测试</button>
+          <button class="btn btn-sm btn-ghost" onclick="openSyncChannelModal(\${c.id}, '\${esc(c.name)}', '\${esc(c.type)}')">🔄 同步导入</button>
+          \${impCnt > 0 ? \`<button class="btn btn-sm btn-ghost" style="color:#b45309" onclick="unimportChan(\${c.id}, '\${esc(c.name)}', \${impCnt})">↩️ 取消导入</button>\` : ''}
           <button class="btn btn-sm btn-ghost" onclick="openEditChannelModal(\${c.id})">编辑</button>
           \${!c.is_default ? \`<button class="btn btn-sm btn-ghost" onclick="setDefaultChan(\${c.id})">设为默认</button>\` : ''}
           <button class="btn btn-sm btn-ghost" onclick="toggleChan(\${c.id}, \${!c.enabled})">\${c.enabled?'禁用':'启用'}</button>
@@ -3469,6 +3472,65 @@ window.toggleChan = async (id, enabled) => {
 window.delChan = async (id) => {
   if (!confirm('确认删除此存储渠道？')) return;
   try { await api('/api/admin/channels/' + id, { method: 'DELETE' }); toast('已删除'); await boot(false); loadAdmin(); } catch (e) { toast(e.message); }
+};
+window.openSyncChannelModal = async (id, name, type) => {
+  try {
+    const data = await api('/api/folders/all');
+    const all = data.folders || [];
+    const byId = new Map(all.map((f) => [f.id, f]));
+    const fullPath = (f) => {
+      const parts = [f.name];
+      let p = f.parent_id, g = 0;
+      while (p && byId.has(p) && g++ < 20) {
+        const pf = byId.get(p);
+        parts.unshift(pf.name);
+        p = pf.parent_id;
+      }
+      return parts.join(' / ');
+    };
+    const opts = ['<option value="">/ 根目录</option>'].concat(
+      all.map((f) => \`<option value="\${f.id}">📁 \${esc(fullPath(f))}</option>\`)
+    ).join('');
+    openModal(\`
+      <h3 style="margin:0 0 10px">🔄 同步导入原有文件：\${esc(name)}</h3>
+      <p class="muted" style="margin:0 0 12px">扫描「\${esc(name)}」[\${esc(type.toUpperCase())}] 中已有的文件并导入本云盘（保留原目录结构，已导入的文件会自动跳过，不改动远端文件）。</p>
+      <label>导入到目标文件夹</label>
+      <select id="syncTargetFolder">\${opts}</select>
+      <div id="syncMsg" class="muted" style="margin-top:10px"></div>
+      <div class="row" style="margin-top:16px;justify-content:flex-end">
+        <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+        <button class="btn" id="syncRunBtn">开始同步导入</button>
+      </div>
+    \`);
+    $('#syncRunBtn').onclick = async () => {
+      const btn = $('#syncRunBtn');
+      const msgEl = $('#syncMsg');
+      const fv = $('#syncTargetFolder').value;
+      btn.disabled = true; btn.textContent = '扫描导入中...';
+      if (msgEl) msgEl.textContent = '正在扫描远端目录，请稍候...';
+      try {
+        const r = await api('/api/admin/channels/' + id + '/sync', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ folder_id: fv ? Number(fv) : null })
+        });
+        closeModal();
+        toast(\`同步完成：新增 \${r.imported_files} 个文件、\${r.created_folders} 个目录，跳过 \${r.skipped_files} 个\`);
+        loadProfile();
+      } catch (e) {
+        if (msgEl) msgEl.textContent = '同步失败：' + e.message;
+        toast(e.message);
+        btn.disabled = false; btn.textContent = '开始同步导入';
+      }
+    };
+  } catch (e) { toast(e.message); }
+};
+window.unimportChan = async (id, name, count) => {
+  if (!confirm(\`确认取消导入「\${name}」的 \${count} 个原有文件？\\n（仅移除本云盘中的文件记录及空导入目录，不会删除网盘/存储中的原文件！）\`)) return;
+  try {
+    const r = await api('/api/admin/channels/' + id + '/unimport', { method: 'POST' });
+    toast(\`已取消导入 \${r.removed_files} 个文件、清理 \${r.removed_folders} 个空目录\`);
+    loadProfile();
+  } catch (e) { toast(e.message); }
 };
 
 window.openAddUserModal = () => {

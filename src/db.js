@@ -31,6 +31,7 @@ const SCHEMA_STATEMENTS = [
     name TEXT NOT NULL,
     parent_id INTEGER,
     owner_id INTEGER,
+    imported INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS files (
@@ -46,6 +47,7 @@ const SCHEMA_STATEMENTS = [
     storage_key TEXT NOT NULL,
     storage_meta TEXT NOT NULL DEFAULT '{}',
     direct_enabled INTEGER NOT NULL DEFAULT 0,
+    imported INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL
   )`,
   `CREATE TABLE IF NOT EXISTS shares (
@@ -132,6 +134,8 @@ export async function ensureInitialized(env) {
     "ALTER TABLE users ADD COLUMN nickname TEXT NOT NULL DEFAULT ''",
     "ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''",
     'ALTER TABLE files ADD COLUMN direct_enabled INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE files ADD COLUMN imported INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE folders ADD COLUMN imported INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE shares ADD COLUMN folder_id INTEGER',
   ]) {
     try {

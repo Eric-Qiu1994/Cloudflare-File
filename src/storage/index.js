@@ -130,3 +130,11 @@ export async function testChannel({ env, channel }) {
     return { ok: false, message: err.message || '连接测试失败' };
   }
 }
+
+export async function listChannelFiles({ env, channel, maxItems = 1000 }) {
+  const adapter = ADAPTERS[channel.type];
+  if (!adapter || typeof adapter.listFiles !== 'function') {
+    throw new Error(`渠道类型 ${channel.type} 暂不支持扫描原有文件`);
+  }
+  return adapter.listFiles({ env, channel, maxItems });
+}

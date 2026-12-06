@@ -88,3 +88,7 @@ export async function test({ channel }) {
   }
   return { ok: true, message: `Telegram Bot @${data.result.username} 连接正常` };
 }
+
+export async function listFiles() {
+  throw new Error('Telegram Bot API 受平台限制，无法列举频道历史消息中的旧文件');
+}

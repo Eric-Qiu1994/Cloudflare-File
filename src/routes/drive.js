@@ -20,6 +20,7 @@ import {
 import {
   SUPPORTED_CHANNEL_TYPES,
   downloadFromChannel,
+  listChannelFiles,
   parseChannelRow,
   removeFromChannel,
   resolveFileChannel,
@@ -2518,16 +2519,18 @@ export async function handleApiRoute(request, env, url) {
       }
     }
 
-    // Channels CRUD + Test
+    // Channels CRUD + Test + Sync/Unimport
     if (path === '/api/admin/channels' && method === 'GET') {
       const { results } = await db.prepare('SELECT * FROM channels ORDER BY is_default DESC, id ASC').all();
       const { results: usageRows } = await db
-        .prepare('SELECT channel_id, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_size FROM files GROUP BY channel_id')
+        .prepare(
+          'SELECT channel_id, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_size, SUM(CASE WHEN imported = 1 THEN 1 ELSE 0 END) AS imported_cnt FROM files GROUP BY channel_id'
+        )
         .all();
       const usageMap = new Map(
         (usageRows || []).map((u) => [
           u.channel_id ? Number(u.channel_id) : 0,
-          { file_count: Number(u.cnt || 0), used_bytes: Number(u.total_size || 0) },
+          { file_count: Number(u.cnt || 0), used_bytes: Number(u.total_size || 0), imported_count: Number(u.imported_cnt || 0) },
         ])
       );
       return jsonResponse({
@@ -2535,13 +2538,14 @@ export async function handleApiRoute(request, env, url) {
         supported_types: SUPPORTED_CHANNEL_TYPES,
         channels: (results || []).map((r) => {
           const parsed = parseChannelRow(r);
-          const usage = usageMap.get(parsed.id) || { file_count: 0, used_bytes: 0 };
+          const usage = usageMap.get(parsed.id) || { file_count: 0, used_bytes: 0, imported_count: 0 };
           const quotaGb = Math.max(0, Number(parsed.config?.quotaGb || 0) || 0);
           return {
             ...parsed,
             config: maskChannelConfig(parsed.type, parsed.config),
             file_count: usage.file_count,
             used_bytes: usage.used_bytes,
+            imported_count: usage.imported_count,
             quota_gb: quotaGb,
           };
         }),
@@ -2576,6 +2580,155 @@ export async function handleApiRoute(request, env, url) {
         result.ok ? result : { ...result, error: result.message || '连接测试失败' },
         result.ok ? 200 : 400
       );
+    }
+
+    const chanSyncMatch = path.match(/^\/api\/admin\/channels\/(\d+)\/(sync|unimport)$/);
+    if (chanSyncMatch && method === 'POST') {
+      const cid = Number(chanSyncMatch[1]);
+      const action = chanSyncMatch[2];
+      const row = await db.prepare('SELECT * FROM channels WHERE id = ?').bind(cid).first();
+      if (!row) return jsonResponse({ ok: false, error: '存储渠道不存在' }, 404);
+      const channel = parseChannelRow(row);
+
+      if (action === 'unimport') {
+        const { results: impFiles } = await db
+          .prepare('SELECT id FROM files WHERE channel_id = ? AND imported = 1')
+          .bind(cid)
+          .all();
+        const fileIds = (impFiles || []).map((f) => Number(f.id));
+        for (const fid of fileIds) {
+          await db.prepare('DELETE FROM shares WHERE file_id = ?').bind(fid).run();
+        }
+        const delFilesRes = await db.prepare('DELETE FROM files WHERE channel_id = ? AND imported = 1').bind(cid).run();
+        const removedFiles = Number(delFilesRes.meta?.changes ?? fileIds.length);
+
+        // Clean up empty folders that were created during import (leave any non-empty folders intact)
+        let removedFolders = 0;
+        for (let pass = 0; pass < 30; pass++) {
+          const { results: emptyImp } = await db
+            .prepare(
+              `SELECT fo.id FROM folders fo
+               WHERE fo.imported = 1
+                 AND NOT EXISTS (SELECT 1 FROM files fi WHERE fi.folder_id = fo.id)
+                 AND NOT EXISTS (SELECT 1 FROM folders ch WHERE ch.parent_id = fo.id)`
+            )
+            .all();
+          if (!emptyImp || emptyImp.length === 0) break;
+          for (const ef of emptyImp) {
+            await db.prepare('DELETE FROM shares WHERE folder_id = ?').bind(Number(ef.id)).run();
+            await db.prepare('DELETE FROM folders WHERE id = ?').bind(Number(ef.id)).run();
+            removedFolders++;
+          }
+        }
+        return jsonResponse({ ok: true, removed_files: removedFiles, removed_folders: removedFolders });
+      }
+
+      const body = await readJson(request);
+      const targetFolderId = body?.folder_id ? Number(body.folder_id) || null : null;
+      if (targetFolderId) {
+        const tf = await db.prepare('SELECT id FROM folders WHERE id = ?').bind(targetFolderId).first();
+        if (!tf) return jsonResponse({ ok: false, error: '目标文件夹不存在' }, 404);
+      }
+
+      let remoteEntries;
+      try {
+        remoteEntries = await listChannelFiles({ env, channel, maxItems: 1000 });
+      } catch (err) {
+        return jsonResponse({ ok: false, error: err.message || '扫描存储渠道失败' }, 400);
+      }
+
+      const { results: existingRows } = await db
+        .prepare('SELECT storage_key FROM files WHERE channel_id = ?')
+        .bind(cid)
+        .all();
+      const existingKeys = new Set((existingRows || []).map((r) => String(r.storage_key || '')));
+
+      const { results: allFolders } = await db.prepare('SELECT id, name, parent_id FROM folders').all();
+      const folderMap = new Map();
+      for (const fo of allFolders || []) {
+        folderMap.set(`${fo.parent_id ? Number(fo.parent_id) : 0}:${fo.name}`, Number(fo.id));
+      }
+
+      let createdFolders = 0;
+      const ensureImportDir = async (dirParts) => {
+        let parentId = targetFolderId;
+        for (const rawPart of dirParts) {
+          const part = String(rawPart || '').trim().slice(0, 120);
+          if (!part || part === '.' || part === '..') continue;
+          const mapKey = `${parentId || 0}:${part}`;
+          if (folderMap.has(mapKey)) {
+            parentId = folderMap.get(mapKey);
+            continue;
+          }
+          const ins = await db
+            .prepare('INSERT INTO folders (name, parent_id, owner_id, imported, created_at) VALUES (?, ?, ?, 1, ?)')
+            .bind(part, parentId, user.id, nowIso())
+            .run();
+          const newFid = Number(ins.meta?.last_row_id || 0);
+          folderMap.set(mapKey, newFid);
+          parentId = newFid;
+          createdFolders++;
+        }
+        return parentId;
+      };
+
+      let importedFiles = 0;
+      let skippedFiles = 0;
+      const now = nowIso();
+      for (const entry of remoteEntries || []) {
+        const storageKey = String(entry?.storageKey || '');
+        if (!storageKey || existingKeys.has(storageKey)) {
+          skippedFiles++;
+          continue;
+        }
+        const relParts = String(entry.path || entry.name || '').split('/').filter(Boolean);
+        const origName = safeBaseName(entry.name || relParts[relParts.length - 1] || 'file');
+        if (!origName || origName === '.' || origName === '..') {
+          skippedFiles++;
+          continue;
+        }
+        const ext = getExtension(origName);
+        if (ext && BLOCKED_EXTENSIONS.has(ext)) {
+          skippedFiles++;
+          continue;
+        }
+        const dirParts = relParts.length > 1 ? relParts.slice(0, -1) : [];
+        const destFolderId = dirParts.length ? await ensureImportDir(dirParts) : targetFolderId;
+        const savedName = generateSavedName(origName);
+        const mime = guessMimeType(origName, entry.mimeType || '');
+        const metaJson = JSON.stringify({ ...(entry.meta || {}), imported: true });
+
+        await db
+          .prepare(
+            `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, imported, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?)`
+          )
+          .bind(
+            origName,
+            savedName,
+            Math.max(0, Number(entry.size || 0)),
+            mime,
+            destFolderId,
+            user.id,
+            channel.id,
+            channel.type,
+            storageKey,
+            metaJson,
+            now
+          )
+          .run();
+
+        existingKeys.add(storageKey);
+        importedFiles++;
+      }
+
+      return jsonResponse({
+        ok: true,
+        total_scanned: (remoteEntries || []).length,
+        imported_files: importedFiles,
+        skipped_files: skippedFiles,
+        created_folders: createdFolders,
+      });
     }
 
     const chanMatch = path.match(/^\/api\/admin\/channels\/(\d+)$/);

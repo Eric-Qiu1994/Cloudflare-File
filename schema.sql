@@ -31,6 +31,7 @@ CREATE TABLE IF NOT EXISTS folders (
   name TEXT NOT NULL,
   parent_id INTEGER,
   owner_id INTEGER,
+  imported INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   FOREIGN KEY (parent_id) REFERENCES folders(id) ON DELETE CASCADE
 );
@@ -48,6 +49,7 @@ CREATE TABLE IF NOT EXISTS files (
   storage_key TEXT NOT NULL,
   storage_meta TEXT NOT NULL DEFAULT '{}',
   direct_enabled INTEGER NOT NULL DEFAULT 0,
+  imported INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   FOREIGN KEY (folder_id) REFERENCES folders(id) ON DELETE SET NULL,
   FOREIGN KEY (channel_id) REFERENCES channels(id) ON DELETE SET NULL

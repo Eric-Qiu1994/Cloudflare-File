@@ -127,3 +127,49 @@ export async function test({ channel }) {
   }
   return { ok: true, message: `夸克网盘连接正常 (目录 ${pdirFid})` };
 }
+
+export async function listFiles({ channel, maxItems = 1000 }) {
+  const cfg = channel.config;
+  if (!cfg.cookie) throw new Error('夸克网盘缺少 Cookie');
+  const rootId = String(cfg.rootFolderId || '0').trim() || '0';
+  const out = [];
+  const queue = [{ parentId: rootId, relPrefix: '' }];
+
+  while (queue.length && out.length < maxItems) {
+    const { parentId, relPrefix } = queue.shift();
+    let page = 1;
+    const size = 100;
+    while (out.length < maxItems) {
+      const res = await fetch(
+        `${API_BASE}/file/sort?pr=ucpro&fr=pc&pdir_fid=${encodeURIComponent(parentId)}&_page=${page}&_size=${size}`,
+        { headers: quarkHeaders(cfg) }
+      );
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || (data.status !== undefined && data.status !== 200)) {
+        throw new Error(`夸克网盘扫描失败 (${res.status}): ${data.message || ''}`);
+      }
+      const list = data.data?.list || [];
+      for (const item of list) {
+        const name = item.file_name;
+        if (!item.fid || !name) continue;
+        const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+        if (item.dir) {
+          queue.push({ parentId: item.fid, relPrefix: relPath });
+        } else {
+          out.push({
+            path: relPath,
+            name,
+            size: Number(item.size || 0),
+            mimeType: item.format_type || '',
+            storageKey: item.fid,
+            meta: { name },
+          });
+          if (out.length >= maxItems) break;
+        }
+      }
+      if (list.length < size) break;
+      page++;
+    }
+  }
+  return out;
+}

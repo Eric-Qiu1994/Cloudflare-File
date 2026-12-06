@@ -403,3 +403,42 @@ export async function test({ channel }) {
   const detail = errJson?.error || errJson?.message || `HTTP ${res.status}`;
   return { ok: false, message: `Hugging Face 连接失败 (${res.status}): ${detail}（请检查仓库类型 ${repoType}、仓库名 ${repo} 及 Token 权限）` };
 }
+
+export async function listFiles({ channel, maxItems = 1000 }) {
+  const cfg = channel.config;
+  const token = cleanToken(cfg);
+  const base = getBase(cfg);
+  const { repo, repoType, plural } = await resolveFullRepo(base, token, cfg);
+  if (!token || !repo || !repo.includes('/')) {
+    throw new Error('Hugging Face 渠道缺少有效的 Token 或仓库名');
+  }
+  const branch = String(cfg.branch || 'main').trim() || 'main';
+  const prefix = String(cfg.prefix || '').replace(/^\/+|\/+$/g, '');
+  const treePath = prefix ? `/${encodePath(prefix)}` : '';
+  const url = `${base}/api/${plural}/${repo}/tree/${encodeURIComponent(branch)}${treePath}?recursive=true`;
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 404) return [];
+  const data = await res.json().catch(() => null);
+  if (!res.ok || !Array.isArray(data)) {
+    throw new Error(`Hugging Face 扫描失败 (${res.status})`);
+  }
+  const out = [];
+  const stripPrefix = prefix ? `${prefix}/` : '';
+  for (const item of data) {
+    if (item.type !== 'file' || !item.path) continue;
+    const rel = stripPrefix && item.path.startsWith(stripPrefix) ? item.path.slice(stripPrefix.length) : item.path;
+    const parts = rel.split('/').filter(Boolean);
+    const name = parts[parts.length - 1];
+    if (!name || name === '.gitattributes') continue;
+    out.push({
+      path: rel,
+      name,
+      size: Number(item.size || 0),
+      mimeType: '',
+      storageKey: item.path,
+      meta: { uploadMode: item.lfs ? 'lfs' : 'api', repo, repoType },
+    });
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}

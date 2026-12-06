@@ -297,3 +297,69 @@ export async function test({ channel }) {
   if (!res.ok) return { ok: false, message: `${label} 连接失败 (${res.status})` };
   return { ok: true, message: `${label} 存储桶 ${cfg.bucket} 连接正常` };
 }
+
+function decodeXmlEntities(str) {
+  return String(str || '')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+export async function listFiles({ channel, maxItems = 1000 }) {
+  const cfg = channel.config;
+  if (!cfg.endpoint || !cfg.bucket || !cfg.accessKeyId || !cfg.secretAccessKey) {
+    throw new Error('S3 渠道配置不完整');
+  }
+  const prefix = (cfg.prefix || '').replace(/^\/+|\/+$/g, '');
+  const listPrefix = prefix ? `${prefix}/` : '';
+  const out = [];
+  let token = '';
+  const emptyHash = await sha256Hex('');
+
+  while (out.length < maxItems) {
+    const url = buildS3Url(cfg, '', channel.type);
+    url.searchParams.set('list-type', '2');
+    url.searchParams.set('max-keys', String(Math.min(1000, maxItems - out.length)));
+    if (listPrefix) url.searchParams.set('prefix', listPrefix);
+    if (token) url.searchParams.set('continuation-token', token);
+    const headers = await signS3Request({
+      method: 'GET',
+      url,
+      region: cfg.region || 'auto',
+      accessKeyId: cfg.accessKeyId,
+      secretAccessKey: cfg.secretAccessKey,
+      payloadHash: emptyHash,
+    });
+    const res = await fetch(url.toString(), { method: 'GET', headers });
+    if (!res.ok) throw new Error(`S3 列举文件失败 (${res.status})`);
+    const xml = await res.text();
+    const blocks = xml.match(/<Contents>[\s\S]*?<\/Contents>/g) || [];
+    for (const blk of blocks) {
+      const kMatch = blk.match(/<Key>([\s\S]*?)<\/Key>/);
+      if (!kMatch) continue;
+      const key = decodeXmlEntities(kMatch[1]);
+      if (!key || key.endsWith('/')) continue;
+      const sMatch = blk.match(/<Size>(\d+)<\/Size>/);
+      const size = sMatch ? Number(sMatch[1]) : 0;
+      const rel = listPrefix && key.startsWith(listPrefix) ? key.slice(listPrefix.length) : key;
+      if (!rel) continue;
+      const parts = rel.split('/').filter(Boolean);
+      out.push({
+        path: rel,
+        name: parts[parts.length - 1],
+        size,
+        mimeType: '',
+        storageKey: key,
+        meta: {},
+      });
+      if (out.length >= maxItems) break;
+    }
+    const trunc = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
+    const nextMatch = xml.match(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/);
+    if (!trunc || !nextMatch) break;
+    token = decodeXmlEntities(nextMatch[1]);
+  }
+  return out;
+}

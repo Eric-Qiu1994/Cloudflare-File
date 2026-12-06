@@ -117,3 +117,41 @@ export async function test({ channel }) {
   }
   return { ok: true, message: `GitHub 仓库 ${repo} 连接正常` };
 }
+
+export async function listFiles({ channel, maxItems = 1000 }) {
+  const cfg = channel.config;
+  const repo = cleanRepo(cfg.repo);
+  if (!cfg.token || !repo || !repo.includes('/')) {
+    throw new Error('GitHub 渠道缺少 Token 或仓库名');
+  }
+  const branch = String(cfg.branch || 'main').trim() || 'main';
+  const prefix = String(cfg.prefix || '').replace(/^\/+|\/+$/g, '');
+  const apiBase = String(cfg.apiBase || 'https://api.github.com').replace(/\/+$/, '');
+  const res = await fetch(
+    `${apiBase}/repos/${repo}/git/trees/${encodeURIComponent(branch)}?recursive=1`,
+    { headers: ghHeaders(cfg.token) }
+  );
+  if (res.status === 404) return [];
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`GitHub 扫描失败 (${res.status}): ${data.message || ''}`);
+  const stripPrefix = prefix ? `${prefix}/` : '';
+  const out = [];
+  for (const item of data.tree || []) {
+    if (item.type !== 'blob' || !item.path) continue;
+    if (stripPrefix && !item.path.startsWith(stripPrefix)) continue;
+    const rel = stripPrefix ? item.path.slice(stripPrefix.length) : item.path;
+    const parts = rel.split('/').filter(Boolean);
+    const name = parts[parts.length - 1];
+    if (!name) continue;
+    out.push({
+      path: rel,
+      name,
+      size: Number(item.size || 0),
+      mimeType: '',
+      storageKey: item.path,
+      meta: { sha: item.sha || '', branch, repo },
+    });
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
