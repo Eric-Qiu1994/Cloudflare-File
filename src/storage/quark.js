@@ -7,7 +7,28 @@ function quarkHeaders(cfg) {
     Cookie: String(cfg.cookie || '').trim(),
     Referer: 'https://pan.quark.cn/',
     Origin: 'https://pan.quark.cn',
-    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+    Accept: 'application/json, text/plain, */*',
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; WOW64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/108.0.5359.128 Safari/537.36 ucpro/2.5.4.120 quark/2.5.4.120',
+  };
+}
+
+function buildQuarkOssPutUrl(d, partNumber = 1) {
+  const rawBase = String(d.upload_url || '').trim().replace(/\/+$/, '');
+  const objKey = String(d.obj_key || '').replace(/^\/+/, '');
+  const canonicalResource = `/${d.bucket}/${objKey}${d.upload_id ? `?partNumber=${partNumber}&uploadId=${d.upload_id}` : ''}`;
+  if (/^https?:\/\/[^/]+\/.+/i.test(rawBase)) {
+    const sep = rawBase.includes('?') ? '&' : '?';
+    const url = d.upload_id && !rawBase.includes('uploadId=')
+      ? `${rawBase}${sep}partNumber=${partNumber}&uploadId=${encodeURIComponent(d.upload_id)}`
+      : rawBase;
+    return { url, canonicalResource };
+  }
+  const host = rawBase.replace(/^https?:\/\//i, '').split('/')[0];
+  const bucketHost = d.bucket && !host.startsWith(`${d.bucket}.`) ? `${d.bucket}.${host}` : host;
+  const qs = d.upload_id ? `?partNumber=${partNumber}&uploadId=${encodeURIComponent(d.upload_id)}` : '';
+  return {
+    url: `https://${bucketHost}/${objKey}${qs}`,
+    canonicalResource,
   };
 }
 
@@ -41,30 +62,39 @@ export async function upload({ channel, key, bytes, mimeType }) {
     return { storageKey: d.fid, meta: { name: key } };
   }
 
-  const uploadUrl = d.upload_url
-    ? (d.upload_url.startsWith('http') ? d.upload_url : `https://${d.bucket}.${d.upload_url.replace(/^https?:\/\//, '')}/${d.obj_key}`)
-    : '';
-  if (uploadUrl) {
+  if (d.upload_url && d.bucket && d.obj_key) {
     const mime = mimeType || 'application/octet-stream';
     const xOssDate = new Date().toUTCString();
-    const authRes = await fetch(`${API_BASE}/file/upload/auth?pr=ucpro&fr=pc`, {
+    const ossUa = 'aliyun-sdk-js/6.6.1 Chrome 98.0.4758.102 on Windows 10 64-bit';
+    const { url: uploadUrl, canonicalResource } = buildQuarkOssPutUrl(d, 1);
+    const authRes = await fetch(`${API_BASE}/file/upload/auth?pr=ucpro&fr=pc&uc_param_str=`, {
       method: 'POST',
       headers: baseHeaders,
       body: JSON.stringify({
         auth_info: d.auth_info,
-        auth_meta: `PUT\n\n${mime}\n${xOssDate}\nx-oss-date:${xOssDate}\n/${d.bucket}/${d.obj_key}`,
+        auth_meta: `PUT\n\n${mime}\n${xOssDate}\nx-oss-date:${xOssDate}\nx-oss-user-agent:${ossUa}\n${canonicalResource}`,
         task_id: d.task_id,
       }),
     });
     const authData = await authRes.json().catch(() => ({}));
+    if (!authRes.ok || (authData.status !== undefined && authData.status !== 200)) {
+      throw new Error(`夸克网盘获取上传签名失败 (${authRes.status}): ${authData.message || ''}`);
+    }
     const authKey = authData.data?.auth_key || '';
-    const putHeaders = { 'Content-Type': mime, 'x-oss-date': xOssDate };
+    const putHeaders = {
+      'Content-Type': mime,
+      'x-oss-date': xOssDate,
+      'x-oss-user-agent': ossUa,
+    };
     if (authKey) putHeaders.Authorization = authKey;
     const putRes = await fetch(uploadUrl, { method: 'PUT', headers: putHeaders, body: bytes });
-    if (!putRes.ok) throw new Error(`夸克网盘写入分片失败 (${putRes.status})`);
+    if (!putRes.ok) {
+      const errTxt = (await putRes.text().catch(() => '')).slice(0, 160);
+      throw new Error(`夸克网盘写入分片失败 (${putRes.status})${errTxt ? ': ' + errTxt : ''}`);
+    }
   }
 
-  const finRes = await fetch(`${API_BASE}/file/upload/finish?pr=ucpro&fr=pc`, {
+  const finRes = await fetch(`${API_BASE}/file/upload/finish?pr=ucpro&fr=pc&uc_param_str=`, {
     method: 'POST',
     headers: baseHeaders,
     body: JSON.stringify({ obj_key: d.obj_key, task_id: d.task_id }),
@@ -78,14 +108,18 @@ export async function upload({ channel, key, bytes, mimeType }) {
 
 export async function download({ channel, storageKey, request }) {
   const cfg = channel.config;
-  const res = await fetch(`${API_BASE}/file/download?pr=ucpro&fr=pc`, {
+  const res = await fetch(`${API_BASE}/file/download?pr=ucpro&fr=pc&uc_param_str=`, {
     method: 'POST',
     headers: { ...quarkHeaders(cfg), 'Content-Type': 'application/json' },
     body: JSON.stringify({ fids: [storageKey] }),
   });
   const data = await res.json().catch(() => ({}));
-  const dlUrl = data.data?.[0]?.download_url;
-  if (!res.ok || !dlUrl) return null;
+  if (res.status === 404 || data.code === 41008) return null;
+  const item = Array.isArray(data.data) ? data.data[0] : null;
+  const dlUrl = item?.download_url || '';
+  if (!res.ok || !dlUrl) {
+    throw new Error(`夸克网盘获取下载链接失败 (${data.code || data.status || res.status}): ${data.message || '请更新夸克 Cookie 后重试'}`);
+  }
 
   const headers = quarkHeaders(cfg);
   const range = request?.headers?.get('Range');
@@ -96,7 +130,7 @@ export async function download({ channel, storageKey, request }) {
   if (fileRes.headers.get('Content-Range')) outHeaders['Content-Range'] = fileRes.headers.get('Content-Range');
   return {
     body: fileRes.body,
-    size: Number(fileRes.headers.get('Content-Length') || data.data?.[0]?.size || 0) || undefined,
+    size: Number(fileRes.headers.get('Content-Length') || item?.size || 0) || undefined,
     mimeType: fileRes.headers.get('Content-Type') || 'application/octet-stream',
     status: fileRes.status,
     headers: outHeaders,

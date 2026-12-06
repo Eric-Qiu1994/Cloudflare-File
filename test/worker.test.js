@@ -2322,4 +2322,82 @@ describe('Cloudflare-File Worker', () => {
     );
     assert.equal(tgSync.status, 400);
   });
+
+  it('builds proper Quark OSS bucket/partNumber/uploadId PUT URLs and surfaces download errors', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    const qkChan = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Quark RealFmt', type: 'quark', config: { cookie: '__pus=test' } }),
+        }),
+        env
+      )
+    ).json();
+
+    const origFetch = globalThis.fetch;
+    let putUrlSeen = '';
+    let putHeadersSeen = null;
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.includes('/clouddrive/file/upload/pre')) {
+        return new Response(
+          JSON.stringify({
+            status: 200,
+            data: {
+              task_id: 'qt_real',
+              obj_key: 'path/obj1',
+              bucket: 'pds-b',
+              upload_url: 'https://oss-cn-hangzhou.aliyuncs.com',
+              upload_id: 'uid-99',
+              auth_info: 'ai',
+            },
+          })
+        );
+      }
+      if (u.includes('/clouddrive/file/upload/auth')) {
+        return new Response(JSON.stringify({ status: 200, data: { auth_key: 'OSS sign' } }));
+      }
+      if (u.startsWith('https://pds-b.oss-cn-hangzhou.aliyuncs.com/')) {
+        putUrlSeen = u;
+        putHeadersSeen = init.headers;
+        return new Response('', { status: 200 });
+      }
+      if (u.includes('/clouddrive/file/upload/finish')) {
+        return new Response(JSON.stringify({ status: 200, data: { fid: 'fid_real_1' } }));
+      }
+      if (u.includes('/clouddrive/file/download')) {
+        return new Response(JSON.stringify({ status: 403, code: 23012, message: 'need verify' }), { status: 403 });
+      }
+      throw new Error(`Unexpected Quark fetch: ${u}`);
+    };
+    try {
+      const fd = new FormData();
+      fd.append('file', new File(['QK-DATA'], 'q.txt', { type: 'text/plain' }));
+      fd.append('channel_id', String(qkChan.id));
+      const up = await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd }), env)).json();
+      assert.equal(up.ok, true);
+      assert.equal(putUrlSeen, 'https://pds-b.oss-cn-hangzhou.aliyuncs.com/path/obj1?partNumber=1&uploadId=uid-99');
+      assert.ok(putHeadersSeen['x-oss-user-agent']);
+
+      const dl = await worker.fetch(new Request(`https://drive.test/api/files/${up.file.id}/download`, { headers: auth }), env);
+      assert.equal(dl.status, 502);
+      const dlBody = await dl.json();
+      assert.match(dlBody.error, /夸克网盘获取下载链接失败/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
