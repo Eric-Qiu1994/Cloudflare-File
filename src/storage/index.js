@@ -138,3 +138,32 @@ export async function listChannelFiles({ env, channel, maxItems = 1000 }) {
   }
   return adapter.listFiles({ env, channel, maxItems });
 }
+
+function parseMeta(fileRow) {
+  try {
+    return JSON.parse(fileRow.storage_meta || '{}');
+  } catch {
+    return {};
+  }
+}
+
+export async function renameFileInChannel({ env, channel, fileRow, newName }) {
+  const adapter = ADAPTERS[channel?.type];
+  if (!adapter || typeof adapter.renameFile !== 'function') return null;
+  const meta = parseMeta(fileRow);
+  return adapter.renameFile({ env, channel, storageKey: fileRow.storage_key, meta, newName });
+}
+
+export async function moveFileInChannel({ env, channel, fileRow, targetRelParts = [] }) {
+  const adapter = ADAPTERS[channel?.type];
+  if (!adapter || typeof adapter.moveFile !== 'function') return null;
+  const meta = parseMeta(fileRow);
+  return adapter.moveFile({
+    env,
+    channel,
+    storageKey: fileRow.storage_key,
+    meta,
+    fileName: fileRow.original_name,
+    targetRelParts,
+  });
+}

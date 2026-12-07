@@ -21,8 +21,10 @@ import {
   SUPPORTED_CHANNEL_TYPES,
   downloadFromChannel,
   listChannelFiles,
+  moveFileInChannel,
   parseChannelRow,
   removeFromChannel,
+  renameFileInChannel,
   resolveFileChannel,
   resolveUploadChannel,
   testChannel,
@@ -123,6 +125,21 @@ function maskAdminSettings(settings) {
     ...settings,
     smtp_pass: settings.smtp_pass ? '********' : '',
   };
+}
+
+async function getSyncedRelParts(db, folderId) {
+  if (!folderId) return [];
+  const chain = [];
+  let cur = Number(folderId);
+  let guard = 0;
+  while (cur && guard++ < 30) {
+    const f = await db.prepare('SELECT id, name, parent_id, imported FROM folders WHERE id = ?').bind(cur).first();
+    if (!f) break;
+    chain.unshift(f);
+    cur = f.parent_id ? Number(f.parent_id) : 0;
+  }
+  const idx = chain.findIndex((f) => Number(f.imported) === 1);
+  return idx >= 0 ? chain.slice(idx).map((f) => f.name) : [];
 }
 
 async function getFolderBreadcrumbs(db, folderId) {
@@ -923,6 +940,47 @@ export async function handleApiRoute(request, env, url) {
       }
     }
     await db.prepare('UPDATE folders SET name = ?, parent_id = ? WHERE id = ?').bind(nextName, nextParentId, id).run();
+    if (nextName !== folder.name || nextParentId !== (folder.parent_id ? Number(folder.parent_id) : null)) {
+      const { results: allFolders } = await db.prepare('SELECT id, parent_id FROM folders').all();
+      const childrenByParent = new Map();
+      for (const fo of allFolders || []) {
+        const pid = fo.parent_id ? Number(fo.parent_id) : 0;
+        if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
+        childrenByParent.get(pid).push(Number(fo.id));
+      }
+      const subIds = [];
+      const seen = new Set([id]);
+      const q = [id];
+      while (q.length) {
+        const cur = q.shift();
+        subIds.push(cur);
+        for (const ch of childrenByParent.get(cur) || []) {
+          if (!seen.has(ch)) { seen.add(ch); q.push(ch); }
+        }
+      }
+      const relCache = new Map();
+      for (const fid of subIds) {
+        const { results: subFiles } = await db.prepare('SELECT * FROM files WHERE folder_id = ? AND imported = 1').bind(fid).all();
+        if (!subFiles?.length) continue;
+        let targetRelParts = relCache.get(fid);
+        if (!targetRelParts) {
+          targetRelParts = await getSyncedRelParts(db, fid);
+          relCache.set(fid, targetRelParts);
+        }
+        for (const fileRow of subFiles) {
+          try {
+            const channel = await resolveFileChannel(db, env, fileRow);
+            const moved = await moveFileInChannel({ env, channel, fileRow, targetRelParts });
+            if (moved) {
+              await db
+                .prepare('UPDATE files SET storage_key = ?, storage_meta = ? WHERE id = ?')
+                .bind(moved.storageKey || fileRow.storage_key, JSON.stringify(moved.meta || {}), fileRow.id)
+                .run();
+            }
+          } catch {}
+        }
+      }
+    }
     return jsonResponse({ ok: true, folder: { id, name: nextName, parent_id: nextParentId } });
   }
 
@@ -2259,9 +2317,36 @@ export async function handleApiRoute(request, env, url) {
         }
         nextOrigName = candidate;
       }
+      let curStorageKey = row.storage_key;
+      let curStorageMeta = row.storage_meta || '{}';
+      const prevFolderId = row.folder_id ? Number(row.folder_id) : null;
+      const nextFidNum = nextFolderId ? Number(nextFolderId) : null;
+      const needRemoteSync = Number(row.imported) === 1;
+      if (needRemoteSync && (nextOrigName !== row.original_name || nextFidNum !== prevFolderId)) {
+        const channel = await resolveFileChannel(db, env, row).catch(() => null);
+        if (channel) {
+          let workingRow = { ...row, storage_key: curStorageKey, storage_meta: curStorageMeta };
+          if (nextOrigName !== row.original_name) {
+            const renamed = await renameFileInChannel({ env, channel, fileRow: workingRow, newName: nextOrigName }).catch(() => null);
+            if (renamed) {
+              curStorageKey = renamed.storageKey || curStorageKey;
+              curStorageMeta = JSON.stringify(renamed.meta || {});
+              workingRow = { ...workingRow, original_name: nextOrigName, storage_key: curStorageKey, storage_meta: curStorageMeta };
+            }
+          }
+          if (nextFidNum !== prevFolderId) {
+            const targetRelParts = await getSyncedRelParts(db, nextFidNum);
+            const moved = await moveFileInChannel({ env, channel, fileRow: workingRow, targetRelParts }).catch(() => null);
+            if (moved) {
+              curStorageKey = moved.storageKey || curStorageKey;
+              curStorageMeta = JSON.stringify(moved.meta || {});
+            }
+          }
+        }
+      }
       await db
-        .prepare('UPDATE files SET original_name = ?, folder_id = ?, direct_enabled = ? WHERE id = ?')
-        .bind(nextOrigName, nextFolderId, nextDirect, id)
+        .prepare('UPDATE files SET original_name = ?, folder_id = ?, direct_enabled = ?, storage_key = ?, storage_meta = ? WHERE id = ?')
+        .bind(nextOrigName, nextFolderId, nextDirect, curStorageKey, curStorageMeta, id)
         .run();
       return jsonResponse({
         ok: true,

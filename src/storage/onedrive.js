@@ -290,3 +290,47 @@ export async function listFiles({ channel, maxItems = 1000 }) {
   }
   return out;
 }
+
+export async function renameFile({ channel, storageKey, meta, newName }) {
+  const cfg = channel.config;
+  if (!cfg.refreshToken || !storageKey) return null;
+  const token = await getAccessToken(cfg);
+  const { graph } = endpoints(cfg);
+  const itemUrl = meta?.itemId
+    ? `${graph}/me/drive/items/${encodeURIComponent(meta.itemId)}`
+    : `${graph}/me/drive/root:/${encodeGraphPath(storageKey)}`;
+  const res = await fetch(itemUrl, {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: newName }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`OneDrive 重命名失败 (${res.status}): ${data.error?.message || ''}`);
+  const idx = storageKey.lastIndexOf('/');
+  const dir = idx > 0 ? storageKey.slice(0, idx) : '';
+  return { storageKey: dir ? `${dir}/${newName}` : newName, meta: { ...(meta || {}), itemId: data.id || meta?.itemId || '' } };
+}
+
+export async function moveFile({ channel, storageKey, meta, fileName, targetRelParts = [] }) {
+  const cfg = channel.config;
+  if (!cfg.refreshToken || !storageKey) return null;
+  const token = await getAccessToken(cfg);
+  const { graph } = endpoints(cfg);
+  const dstDir = fullPath(cfg, targetRelParts.join('/'));
+  const idx = storageKey.lastIndexOf('/');
+  const curName = idx >= 0 ? storageKey.slice(idx + 1) : fileName;
+  const newKey = dstDir ? `${dstDir}/${curName}` : curName;
+  if (newKey === storageKey) return null;
+  const itemUrl = meta?.itemId
+    ? `${graph}/me/drive/items/${encodeURIComponent(meta.itemId)}`
+    : `${graph}/me/drive/root:/${encodeGraphPath(storageKey)}`;
+  const parentPath = dstDir ? `/drive/root:/${encodeGraphPath(dstDir)}` : '/drive/root';
+  const res = await fetch(itemUrl, {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ parentReference: { path: parentPath } }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`OneDrive 移动失败 (${res.status}): ${data.error?.message || ''}`);
+  return { storageKey: newKey, meta: { ...(meta || {}), itemId: data.id || meta?.itemId || '' } };
+}

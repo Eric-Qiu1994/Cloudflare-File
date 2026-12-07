@@ -2410,4 +2410,108 @@ describe('Cloudflare-File Worker', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('syncs rename, move, and delete operations inside synced folders back to remote storage', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    const chan = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'OLSync', type: 'openlist', config: { url: 'https://ol-sync.mock', mountPath: '/qk', token: 'tok' } }),
+        }),
+        env
+      )
+    ).json();
+    const syncRoot = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/folders', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: '挂载根目录' }),
+        }),
+        env
+      )
+    ).json();
+
+    const ops = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      const body = init.body ? JSON.parse(init.body) : {};
+      if (u === 'https://ol-sync.mock/api/fs/list') {
+        if (body.path === '/qk') {
+          return new Response(JSON.stringify({ code: 200, data: { content: [{ name: 'docs', is_dir: true, size: 0 }] } }));
+        }
+        if (body.path === '/qk/docs') {
+          return new Response(JSON.stringify({ code: 200, data: { content: [{ name: 'a.txt', is_dir: false, size: 12 }] } }));
+        }
+      }
+      if (u === 'https://ol-sync.mock/api/fs/rename') { ops.push(['rename', body]); return new Response(JSON.stringify({ code: 200 })); }
+      if (u === 'https://ol-sync.mock/api/fs/mkdir') { ops.push(['mkdir', body]); return new Response(JSON.stringify({ code: 200 })); }
+      if (u === 'https://ol-sync.mock/api/fs/move') { ops.push(['move', body]); return new Response(JSON.stringify({ code: 200 })); }
+      if (u === 'https://ol-sync.mock/api/fs/remove') { ops.push(['remove', body]); return new Response(JSON.stringify({ code: 200 })); }
+      throw new Error(`Unexpected OpenList sync fetch: ${u}`);
+    };
+    try {
+      const sy = await (
+        await worker.fetch(
+          new Request(`https://drive.test/api/admin/channels/${chan.id}/sync`, {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ folder_id: syncRoot.id }),
+          }),
+          env
+        )
+      ).json();
+      assert.equal(sy.imported_files, 1);
+
+      const rootList = await (await worker.fetch(new Request(`https://drive.test/api/files?folder_id=${syncRoot.id}`, { headers: auth }), env)).json();
+      const docsFolder = rootList.folders[0];
+      const docsList = await (await worker.fetch(new Request(`https://drive.test/api/files?folder_id=${docsFolder.id}`, { headers: auth }), env)).json();
+      const file = docsList.files[0];
+
+      // 1. Rename file -> syncs to /api/fs/rename
+      const rnRes = await worker.fetch(
+        new Request(`https://drive.test/api/files/${file.id}`, {
+          method: 'PATCH',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ original_name: 'b.txt' }),
+        }),
+        env
+      );
+      assert.equal(rnRes.status, 200);
+      assert.deepEqual(ops[0], ['rename', { path: '/qk/docs/a.txt', name: 'b.txt' }]);
+
+      // 2. Rename synced folder -> moves files to /qk/notes
+      const rfRes = await worker.fetch(
+        new Request(`https://drive.test/api/folders/${docsFolder.id}`, {
+          method: 'PATCH',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'notes' }),
+        }),
+        env
+      );
+      assert.equal(rfRes.status, 200);
+      assert.ok(ops.some(([t, b]) => t === 'move' && b.src_dir === '/qk/docs' && b.dst_dir === '/qk/notes' && b.names[0] === 'b.txt'));
+
+      // 3. Delete file -> removes /qk/notes/b.txt
+      const delRes = await worker.fetch(new Request(`https://drive.test/api/files/${file.id}`, { method: 'DELETE', headers: auth }), env);
+      assert.equal(delRes.status, 200);
+      assert.ok(ops.some(([t, b]) => t === 'remove' && b.dir === '/qk/notes' && b.names[0] === 'b.txt'));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

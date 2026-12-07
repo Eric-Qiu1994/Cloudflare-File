@@ -217,3 +217,58 @@ export async function listFiles({ channel, maxItems = 1000 }) {
   }
   return out;
 }
+
+export async function renameFile({ channel, storageKey, meta, newName }) {
+  const cfg = channel.config;
+  if (!cfg.cookie || !storageKey) return null;
+  const res = await fetch(`${API_BASE}/file/rename?pr=ucpro&fr=pc&uc_param_str=`, {
+    method: 'POST',
+    headers: { ...quarkHeaders(cfg), 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fid: storageKey, file_name: newName }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || (data.status !== undefined && data.status !== 200)) {
+    throw new Error(`夸克网盘重命名失败 (${res.status}): ${data.message || ''}`);
+  }
+  return { storageKey, meta: { ...(meta || {}), name: newName } };
+}
+
+export async function moveFile({ channel, storageKey, meta, targetRelParts = [] }) {
+  const cfg = channel.config;
+  if (!cfg.cookie || !storageKey) return null;
+  let pdir = String(cfg.rootFolderId || '0').trim() || '0';
+  const hdrs = { ...quarkHeaders(cfg), 'Content-Type': 'application/json' };
+  for (const part of targetRelParts) {
+    if (!part) continue;
+    const listRes = await fetch(
+      `${API_BASE}/file/sort?pr=ucpro&fr=pc&pdir_fid=${encodeURIComponent(pdir)}&_page=1&_size=200`,
+      { headers: quarkHeaders(cfg) }
+    );
+    const listData = await listRes.json().catch(() => ({}));
+    const existing = (listData.data?.list || []).find((x) => x.dir && x.file_name === part);
+    if (existing?.fid) {
+      pdir = existing.fid;
+      continue;
+    }
+    const mkRes = await fetch(`${API_BASE}/file?pr=ucpro&fr=pc&uc_param_str=`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({ pdir_fid: pdir, file_name: part, dir_init_lock: false, dir_path: '' }),
+    });
+    const mkData = await mkRes.json().catch(() => ({}));
+    if (!mkRes.ok || !mkData.data?.fid) {
+      throw new Error(`夸克网盘创建目录失败 (${mkRes.status}): ${mkData.message || ''}`);
+    }
+    pdir = mkData.data.fid;
+  }
+  const mvRes = await fetch(`${API_BASE}/file/move?pr=ucpro&fr=pc&uc_param_str=`, {
+    method: 'POST',
+    headers: hdrs,
+    body: JSON.stringify({ action_type: 1, to_pdir_fid: pdir, filelist: [storageKey], exclude_fids: [] }),
+  });
+  const mvData = await mvRes.json().catch(() => ({}));
+  if (!mvRes.ok || (mvData.status !== undefined && mvData.status !== 200)) {
+    throw new Error(`夸克网盘移动失败 (${mvRes.status}): ${mvData.message || ''}`);
+  }
+  return { storageKey, meta };
+}

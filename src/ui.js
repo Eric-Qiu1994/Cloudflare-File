@@ -2810,15 +2810,18 @@ async function loadProfile() {
 window.setProfileTab = (tab) => {
   S.profileTab = tab;
   S.showChangeEmail = false;
-  renderProfile();
+  if ($('#profileTabContent')) renderProfileContent();
+  else renderProfile();
 };
 window.setSettingsTab = (tab) => {
   S.settingsTab = tab;
-  renderProfile();
+  if ($('#profileTabContent')) renderProfileContent();
+  else renderProfile();
 };
 window.toggleChangeEmail = (show) => {
   S.showChangeEmail = Boolean(show);
-  renderProfile();
+  if ($('#profileTabContent')) renderProfileContent();
+  else renderProfile();
 };
 
 function renderProfile() {
@@ -2848,8 +2851,40 @@ function renderProfile() {
   }
 
   const tabBar = tabs
-    .map(([id, label]) => \`<button class="tab-btn \${S.profileTab===id?'active':''}" onclick="setProfileTab('\${id}')">\${label}</button>\`)
+    .map(([id, label]) => \`<button type="button" class="tab-btn \${S.profileTab===id?'active':''}" data-ptab="\${id}" onclick="setProfileTab('\${id}')">\${label}</button>\`)
     .join('');
+
+  renderShell(\`
+    <div class="profile-hero grad">
+      <div class="row" style="gap:14px">
+        <div class="avatar-lg">\${esc(initial)}</div>
+        <div>
+          <div style="font-size:20px;font-weight:700">\${esc(displayName)}</div>
+          <div style="font-size:12.5px;opacity:.88;margin-top:3px">\${isAdmin ? '管理员账号' : '普通用户'} · 注册于 \${esc((S.user.created_at || '').slice(0, 10))}</div>
+        </div>
+      </div>
+      <div class="hero-pills">
+        <div class="hero-pill"><div class="pv">\${ps.files}</div><div class="pk">我的文件</div></div>
+        <div class="hero-pill"><div class="pv">\${fmtSize(ps.total_size)}</div><div class="pk">我的占用</div></div>
+        <div class="hero-pill"><div class="pv">\${ps.shares}</div><div class="pk">我的分享</div></div>
+      </div>
+    </div>
+    <div class="card">
+      <div class="tabs" id="profileTabs">\${tabBar}</div>
+      <div id="profileTabContent"></div>
+    </div>
+  \`);
+  renderProfileContent();
+}
+
+function renderProfileContent() {
+  const isAdmin = S.user.role === 'admin';
+  const box = $('#profileTabContent');
+  if (!box) return renderProfile();
+  if (!isAdmin && !['info', 'password'].includes(S.profileTab)) S.profileTab = 'info';
+  document.querySelectorAll('#profileTabs .tab-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.getAttribute('data-ptab') === S.profileTab);
+  });
 
   let tabContent = '';
   if (S.profileTab === 'info') {
@@ -3007,7 +3042,7 @@ function renderProfile() {
     ];
     if (!subTabs.some(([id]) => id === S.settingsTab)) S.settingsTab = 'api';
     const vNav = subTabs
-      .map(([id, label]) => \`<button class="vtab-btn \${S.settingsTab===id?'active':''}" onclick="setSettingsTab('\${id}')">\${label}</button>\`)
+      .map(([id, label]) => \`<button type="button" class="vtab-btn \${S.settingsTab===id?'active':''}" onclick="setSettingsTab('\${id}')">\${label}</button>\`)
       .join('');
 
     let panelHtml = '';
@@ -3115,26 +3150,7 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
     tabContent = \`<div class="settings-layout"><div class="vtabs">\${vNav}</div><div class="settings-panel">\${panelHtml}</div></div>\`;
   }
 
-  renderShell(\`
-    <div class="profile-hero grad">
-      <div class="row" style="gap:14px">
-        <div class="avatar-lg">\${esc(initial)}</div>
-        <div>
-          <div style="font-size:20px;font-weight:700">\${esc(displayName)}</div>
-          <div style="font-size:12.5px;opacity:.88;margin-top:3px">\${isAdmin ? '管理员账号' : '普通用户'} · 注册于 \${esc((S.user.created_at || '').slice(0, 10))}</div>
-        </div>
-      </div>
-      <div class="hero-pills">
-        <div class="hero-pill"><div class="pv">\${ps.files}</div><div class="pk">我的文件</div></div>
-        <div class="hero-pill"><div class="pv">\${fmtSize(ps.total_size)}</div><div class="pk">我的占用</div></div>
-        <div class="hero-pill"><div class="pv">\${ps.shares}</div><div class="pk">我的分享</div></div>
-      </div>
-    </div>
-    <div class="card">
-      <div class="tabs">\${tabBar}</div>
-      \${tabContent}
-    </div>
-  \`);
+  box.innerHTML = tabContent;
 
   if (S.profileTab === 'info') {
     $('#nickForm').onsubmit = async (e) => {

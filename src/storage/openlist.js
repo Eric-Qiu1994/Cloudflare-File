@@ -170,3 +170,45 @@ export async function listFiles({ channel, maxItems = 1000 }) {
   }
   return out;
 }
+
+export async function renameFile({ channel, storageKey, meta, newName }) {
+  const cfg = channel.config;
+  const base = getBase(cfg);
+  if (!base || !storageKey) return null;
+  const token = await getToken(cfg);
+  const res = await fetch(`${base}/api/fs/rename`, {
+    method: 'POST',
+    headers: { Authorization: token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: storageKey, name: newName }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.code !== 200) throw new Error(`OpenList 重命名失败: ${data.message || res.status}`);
+  const idx = storageKey.lastIndexOf('/');
+  const dir = idx > 0 ? storageKey.slice(0, idx) : '';
+  return { storageKey: `${dir}/${newName}`, meta };
+}
+
+export async function moveFile({ channel, storageKey, meta, targetRelParts = [] }) {
+  const cfg = channel.config;
+  const base = getBase(cfg);
+  if (!base || !storageKey) return null;
+  const token = await getToken(cfg);
+  const idx = storageKey.lastIndexOf('/');
+  const srcDir = idx > 0 ? storageKey.slice(0, idx) : '/';
+  const curName = storageKey.slice(idx + 1);
+  const dstDir = buildRemotePath(cfg, targetRelParts.join('/')).replace(/\/+$/, '') || '/';
+  if (srcDir === dstDir) return null;
+  await fetch(`${base}/api/fs/mkdir`, {
+    method: 'POST',
+    headers: { Authorization: token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path: dstDir }),
+  }).catch(() => {});
+  const res = await fetch(`${base}/api/fs/move`, {
+    method: 'POST',
+    headers: { Authorization: token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ src_dir: srcDir, dst_dir: dstDir, names: [curName] }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.code !== 200) throw new Error(`OpenList 移动失败: ${data.message || res.status}`);
+  return { storageKey: dstDir === '/' ? `/${curName}` : `${dstDir}/${curName}`, meta };
+}

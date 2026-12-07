@@ -142,3 +142,36 @@ export async function listFiles({ channel, maxItems = 1000 }) {
   }
   return out;
 }
+
+export async function renameFile({ channel, storageKey, meta, newName }) {
+  const cfg = channel.config;
+  if (!cfg.url || !storageKey) return null;
+  const idx = storageKey.lastIndexOf('/');
+  const newKey = idx >= 0 ? `${storageKey.slice(0, idx)}/${newName}` : newName;
+  const res = await fetch(targetUrl(cfg, storageKey), {
+    method: 'MOVE',
+    headers: { ...authHeader(cfg), Destination: targetUrl(cfg, newKey), Overwrite: 'T' },
+  });
+  if (!res.ok && res.status !== 201 && res.status !== 204) throw new Error(`WebDAV 重命名失败 (${res.status})`);
+  return { storageKey: newKey, meta };
+}
+
+export async function moveFile({ channel, storageKey, meta, fileName, targetRelParts = [] }) {
+  const cfg = channel.config;
+  if (!cfg.url || !storageKey) return null;
+  const idx = storageKey.lastIndexOf('/');
+  const curName = idx >= 0 ? storageKey.slice(idx + 1) : fileName;
+  const newKey = [...targetRelParts.filter(Boolean), curName].join('/');
+  if (newKey === storageKey) return null;
+  let acc = '';
+  for (const part of targetRelParts.filter(Boolean)) {
+    acc = acc ? `${acc}/${part}` : part;
+    await fetch(targetUrl(cfg, acc) + '/', { method: 'MKCOL', headers: authHeader(cfg) }).catch(() => {});
+  }
+  const res = await fetch(targetUrl(cfg, storageKey), {
+    method: 'MOVE',
+    headers: { ...authHeader(cfg), Destination: targetUrl(cfg, newKey), Overwrite: 'T' },
+  });
+  if (!res.ok && res.status !== 201 && res.status !== 204) throw new Error(`WebDAV 移动失败 (${res.status})`);
+  return { storageKey: newKey, meta };
+}

@@ -136,3 +136,37 @@ export async function listFiles({ channel, maxItems = 1000 }) {
   }
   return out;
 }
+
+export async function renameFile({ channel, storageKey, meta, newName }) {
+  const cfg = channel.config;
+  if (!cfg.token || !storageKey) return null;
+  const idx = storageKey.lastIndexOf('/');
+  const dir = idx > 0 ? storageKey.slice(0, idx) : 'disk:';
+  const newPath = `${dir}/${newName}`;
+  const res = await fetch(
+    `${API_BASE}/resources/move?from=${encodeURIComponent(storageKey)}&path=${encodeURIComponent(newPath)}&overwrite=true`,
+    { method: 'POST', headers: authHeaders(cfg) }
+  );
+  if (!res.ok) throw new Error(`Yandex 重命名失败 (${res.status})`);
+  return { storageKey: newPath, meta };
+}
+
+export async function moveFile({ channel, storageKey, meta, fileName, targetRelParts = [] }) {
+  const cfg = channel.config;
+  if (!cfg.token || !storageKey) return null;
+  const idx = storageKey.lastIndexOf('/');
+  const curName = idx >= 0 ? storageKey.slice(idx + 1) : fileName;
+  const dstDir = buildDiskPath(cfg, targetRelParts.join('/'));
+  const newPath = `${dstDir}/${curName}`;
+  if (newPath === storageKey) return null;
+  await fetch(`${API_BASE}/resources?path=${encodeURIComponent(dstDir)}`, {
+    method: 'PUT',
+    headers: authHeaders(cfg),
+  }).catch(() => {});
+  const res = await fetch(
+    `${API_BASE}/resources/move?from=${encodeURIComponent(storageKey)}&path=${encodeURIComponent(newPath)}&overwrite=true`,
+    { method: 'POST', headers: authHeaders(cfg) }
+  );
+  if (!res.ok) throw new Error(`Yandex 移动失败 (${res.status})`);
+  return { storageKey: newPath, meta };
+}

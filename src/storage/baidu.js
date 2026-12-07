@@ -223,3 +223,45 @@ export async function listFiles({ channel, maxItems = 1000 }) {
   }
   return out;
 }
+
+export async function renameFile({ channel, storageKey, meta, newName }) {
+  const cfg = channel.config;
+  if (!meta?.path) return null;
+  const token = await getAccessToken(cfg);
+  const res = await fetch(`${PAN_API}/file?method=filemanager&access_token=${encodeURIComponent(token)}&opera=rename`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({ async: '2', filelist: JSON.stringify([{ path: meta.path, newname: newName }]) }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || (data.errno && data.errno !== 0)) {
+    throw new Error(`百度网盘重命名失败 (${data.errno || res.status}): ${data.errmsg || ''}`);
+  }
+  const idx = meta.path.lastIndexOf('/');
+  const dir = idx > 0 ? meta.path.slice(0, idx) : '';
+  return { storageKey, meta: { ...(meta || {}), path: `${dir}/${newName}` } };
+}
+
+export async function moveFile({ channel, storageKey, meta, fileName, targetRelParts = [] }) {
+  const cfg = channel.config;
+  if (!meta?.path) return null;
+  const token = await getAccessToken(cfg);
+  const dstDir = buildRemotePath(cfg, targetRelParts.join('/')).replace(/\/+$/, '') || '/';
+  const idx = meta.path.lastIndexOf('/');
+  const srcDir = idx > 0 ? meta.path.slice(0, idx) : '/';
+  const curName = meta.path.slice(idx + 1) || fileName;
+  if (srcDir === dstDir) return null;
+  const res = await fetch(`${PAN_API}/file?method=filemanager&access_token=${encodeURIComponent(token)}&opera=move`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      async: '2',
+      filelist: JSON.stringify([{ path: meta.path, dest: dstDir, newname: curName, ondup: 'overwrite' }]),
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || (data.errno && data.errno !== 0)) {
+    throw new Error(`百度网盘移动失败 (${data.errno || res.status}): ${data.errmsg || ''}`);
+  }
+  return { storageKey, meta: { ...(meta || {}), path: dstDir === '/' ? `/${curName}` : `${dstDir}/${curName}` } };
+}
