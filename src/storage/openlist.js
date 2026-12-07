@@ -66,6 +66,12 @@ export async function download({ channel, storageKey, request }) {
   if (info.code !== 200 || !info.data?.raw_url) return null;
 
   const headers = {};
+  if (info.data.header && typeof info.data.header === 'object') {
+    for (const [hk, hv] of Object.entries(info.data.header)) {
+      if (Array.isArray(hv) && hv[0]) headers[hk] = String(hv[0]);
+      else if (typeof hv === 'string' && hv) headers[hk] = hv;
+    }
+  }
   const range = request?.headers?.get('Range');
   if (range) headers.Range = range;
   const fileRes = await fetch(info.data.raw_url, { method: 'GET', headers, redirect: 'follow' });

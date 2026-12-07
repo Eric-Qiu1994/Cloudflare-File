@@ -157,6 +157,20 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
   .preview-box img,.preview-box video{max-width:100%;max-height:62vh;border-radius:8px;display:block;margin:0 auto}
   .preview-box iframe{width:100%;height:62vh;border:1px solid var(--border);border-radius:8px}
   .muted{color:var(--muted);font-size:12.5px}
+  .chan-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(350px,1fr));gap:14px}
+  .chan-card{background:#fff;border:1px solid var(--border);border-radius:12px;padding:14px 16px;display:flex;flex-direction:column;gap:10px;transition:border-color .18s var(--ease),box-shadow .18s var(--ease)}
+  .chan-card:hover{border-color:#c7d2fe;box-shadow:0 4px 14px rgba(15,23,42,.05)}
+  .chan-card.is-def{border-color:#a5b4fc;background:linear-gradient(180deg,#fafbff 0%,#fff 100%)}
+  .chan-head{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+  .chan-title{display:flex;align-items:center;flex-wrap:wrap;gap:6px;min-width:0}
+  .chan-title strong{font-size:15px;word-break:break-word}
+  .chan-status{font-size:12px;font-weight:600;white-space:nowrap;flex-shrink:0}
+  .chan-stats{display:grid;grid-template-columns:auto 1fr;gap:8px 16px;align-items:center;background:#f8fafc;border-radius:9px;padding:10px 12px;font-size:12.5px}
+  .chan-actions{display:flex;flex-wrap:wrap;gap:6px;padding-top:10px;border-top:1px solid var(--border)}
+  .chan-form-row{display:flex;gap:10px}
+  .chan-opts-box{background:#f8fafc;border:1px solid var(--border);border-radius:10px;padding:10px 12px;margin-top:12px;display:flex;flex-direction:column;gap:8px}
+  .chan-opts-box label{margin:0;display:flex;align-items:center;gap:8px;font-weight:500;cursor:pointer}
+  .chan-opts-box input[type="checkbox"]{width:auto;margin:0;flex-shrink:0}
   @media(prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms !important;transition-duration:.01ms !important}}
   @media(max-width:768px){
     .mob-more{display:inline-flex}
@@ -193,6 +207,11 @@ export function renderAppHtml(siteTitle = 'Cloudflare-File 私有云盘') {
     .drive-toolbar{gap:6px !important}
     .drive-toolbar #chanSel{width:100% !important;max-width:none !important;flex:1 1 140px}
     .drive-toolbar #searchBox{max-width:none !important;flex:1 1 130px}
+    .chan-grid{grid-template-columns:1fr;gap:10px}
+    .chan-card{padding:12px}
+    .chan-stats{grid-template-columns:1fr;gap:6px;padding:8px 10px}
+    .chan-actions .btn{flex:1 1 calc(33.33% - 6px);justify-content:center;text-align:center}
+    .chan-form-row{flex-direction:column;gap:0}
     .crumbs-hint{display:none}
   }
 </style>
@@ -2906,38 +2925,54 @@ function renderProfile() {
         </form>
       </div>\`;
   } else if (S.profileTab === 'channels' && isAdmin) {
-    const rows = (S.adminChannels || []).map((c) => {
+    const chList = S.adminChannels || [];
+    const defChan = chList.find((c) => c.is_default);
+    const cards = chList.map((c) => {
       const used = Number(c.used_bytes || 0);
       const filesCnt = Number(c.file_count || 0);
       const impCnt = Number(c.imported_count || 0);
       const quotaGb = Number(c.quota_gb || 0);
-      let capHtml = \`<div><strong>\${fmtSize(used)}</strong> <span class="muted">/ 不限</span></div>\`;
+      let capHtml = \`<div><span class="muted">容量</span> <strong>\${fmtSize(used)}</strong> <span class="muted">/ 不限</span></div>\`;
       if (quotaGb > 0) {
         const pct = Math.min(100, (used / (quotaGb * 1024 * 1024 * 1024)) * 100);
         const cls = pct >= 95 ? 'full' : (pct >= 80 ? 'warn' : '');
-        capHtml = \`<div><strong>\${fmtSize(used)}</strong> <span class="muted">/ \${quotaGb} GB (\${pct.toFixed(1)}%)</span></div><div class="bar"><span class="\${cls}" style="width:\${Math.max(pct > 0 ? 2 : 0, pct)}%"></span></div>\`;
+        capHtml = \`<div><span class="muted">容量</span> <strong>\${fmtSize(used)}</strong> <span class="muted">/ \${quotaGb} GB (\${pct.toFixed(1)}%)</span></div><div class="bar"><span class="\${cls}" style="width:\${Math.max(pct > 0 ? 2 : 0, pct)}%"></span></div>\`;
       }
-      return \`<tr>
-      <td><strong>\${esc(c.name)}</strong> \${c.is_default?'<span class="badge">默认</span>':''} \${c.config?.keepOriginalName?'<span class="badge" style="background:#e0f2fe;color:#0369a1">存原名</span>':''} \${c.config?.hideFiles?'<span class="badge" style="background:#fee2e2;color:#b91c1c">已隐藏</span>':''}</td>
-      <td><span class="\${badgeClass(c.type)}">\${esc(c.type)}</span></td>
-      <td><strong>\${filesCnt}</strong>\${impCnt > 0 ? \` <span class="muted" style="font-size:11px">(含导入 \${impCnt})</span>\` : ''}</td>
-      <td>\${capHtml}</td>
-      <td>\${c.enabled ? '✅ 启用' : '⛔ 禁用'}</td>
-      <td>
-        <div class="row" style="gap:6px">
+      return \`<div class="chan-card \${c.is_default ? 'is-def' : ''}">
+        <div class="chan-head">
+          <div class="chan-title">
+            <strong>\${esc(c.name)}</strong>
+            <span class="\${badgeClass(c.type)}">\${esc(c.type)}</span>
+            \${c.is_default ? '<span class="badge">默认</span>' : ''}
+            \${c.config?.keepOriginalName ? '<span class="badge" style="background:#e0f2fe;color:#0369a1">存原名</span>' : ''}
+            \${c.config?.hideFiles ? '<span class="badge" style="background:#fee2e2;color:#b91c1c">已隐藏</span>' : ''}
+          </div>
+          <span class="chan-status">\${c.enabled ? '✅ 启用' : '⛔ 禁用'}</span>
+        </div>
+        <div class="chan-stats">
+          <div><span class="muted">文件</span> <strong>\${filesCnt}</strong>\${impCnt > 0 ? \` <span class="muted">(导入 \${impCnt})</span>\` : ''}</div>
+          <div>\${capHtml}</div>
+        </div>
+        <div class="chan-actions">
           <button class="btn btn-sm btn-ghost" onclick="testChan(\${c.id})">测试</button>
+          <button class="btn btn-sm btn-ghost" onclick="openEditChannelModal(\${c.id})">编辑</button>
           <button class="btn btn-sm btn-ghost" onclick="openSyncChannelModal(\${c.id}, '\${esc(c.name)}', '\${esc(c.type)}')">🔄 同步导入</button>
           \${impCnt > 0 ? \`<button class="btn btn-sm btn-ghost" style="color:#b45309" onclick="unimportChan(\${c.id}, '\${esc(c.name)}', \${impCnt})">↩️ 取消导入</button>\` : ''}
-          <button class="btn btn-sm btn-ghost" onclick="openEditChannelModal(\${c.id})">编辑</button>
           \${!c.is_default ? \`<button class="btn btn-sm btn-ghost" onclick="setDefaultChan(\${c.id})">设为默认</button>\` : ''}
-          <button class="btn btn-sm btn-ghost" onclick="toggleChan(\${c.id}, \${!c.enabled})">\${c.enabled?'禁用':'启用'}</button>
+          <button class="btn btn-sm btn-ghost" onclick="toggleChan(\${c.id}, \${!c.enabled})">\${c.enabled ? '禁用' : '启用'}</button>
           <button class="btn btn-sm btn-danger" onclick="delChan(\${c.id})">删除</button>
         </div>
-      </td>
-    </tr>\`;
-    }).join('') || '<tr><td colspan="6" class="muted">暂无存储渠道，请添加</td></tr>';
-    tabContent = \`<div class="row" style="margin-bottom:12px"><h3 style="margin:0">多渠道存储配置</h3><span class="spacer"></span><button class="btn" onclick="openAddChannelModal()">+ 新增存储渠道</button></div>
-      <div class="table-wrap"><table><thead><tr><th>名称</th><th>类型</th><th>文件数</th><th>已用 / 容量</th><th>状态</th><th>操作</th></tr></thead><tbody>\${rows}</tbody></table></div>\`;
+      </div>\`;
+    }).join('') || '<div class="muted" style="padding:18px;text-align:center;background:#f8fafc;border-radius:10px">暂无存储渠道，点击右上角添加</div>';
+    tabContent = \`<div class="row" style="margin-bottom:14px">
+        <div>
+          <h3 style="margin:0">多渠道存储配置</h3>
+          <div class="muted" style="margin-top:2px">共 \${chList.length} 个渠道\${defChan ? ' · 默认：' + esc(defChan.name) : ''}</div>
+        </div>
+        <span class="spacer"></span>
+        <button class="btn" onclick="openAddChannelModal()">+ 新增存储渠道</button>
+      </div>
+      <div class="chan-grid">\${cards}</div>\`;
   } else if (S.profileTab === 'users' && isAdmin) {
     const rows = (S.adminUsers || []).map((u) => \`<tr>
       <td><strong>\${esc(u.username)}</strong>\${u.nickname ? ' <span class="muted">(' + esc(u.nickname) + ')</span>' : ''}</td>
@@ -3413,7 +3448,7 @@ function openChannelModal(existing) {
         <label>根目录 File ID（默认 root）</label><input id="cfAliRoot" value="\${esc(cfg.rootFolderId || 'root')}">
         <label>OAuth 令牌接口（默认 OpenList 公共接口）</label><input id="cfOauthUrl" value="\${esc(cfg.oauthTokenUrl || 'https://api.oplist.org/alist/ali_open/token')}">
         <label>自定义 Client ID / Secret（使用自建应用时可选填）</label>
-        <div class="row"><input id="cfClientId" value="\${esc(cfg.clientId || '')}" placeholder="Client ID (可选)" style="flex:1"><input id="cfClientSecret" type="password" placeholder="\${secretHint || 'Client Secret (可选)'}" style="flex:1"></div>\`;
+        <div class="chan-form-row"><input id="cfClientId" value="\${esc(cfg.clientId || '')}" placeholder="Client ID (可选)" style="flex:1"><input id="cfClientSecret" type="password" placeholder="\${secretHint || 'Client Secret (可选)'}" style="flex:1"></div>\`;
     }
     if (type === 'yandex') {
       return \`<label>Yandex OAuth Token</label><input id="cfYandexTok" type="password" placeholder="\${secretHint || 'y0_...'}">
@@ -3429,14 +3464,14 @@ function openChannelModal(existing) {
         <label>存储目录路径（默认 /apps/CloudflareFile）</label><input id="cfRootPath" value="\${esc(cfg.rootPath || '/apps/CloudflareFile')}" placeholder="/apps/CloudflareFile">
         <label>OAuth 刷新接口（默认 OpenList 公共接口）</label><input id="cfOauthUrl" value="\${esc(cfg.oauthTokenUrl || 'https://api.oplist.org/alist/baidu/token')}">
         <label>自定义 AppKey / SecretKey（自建百度开放平台应用时选填）</label>
-        <div class="row"><input id="cfClientId" value="\${esc(cfg.clientId || '')}" placeholder="Client ID (可选)" style="flex:1"><input id="cfClientSecret" type="password" placeholder="\${secretHint || 'Client Secret (可选)'}" style="flex:1"></div>\`;
+        <div class="chan-form-row"><input id="cfClientId" value="\${esc(cfg.clientId || '')}" placeholder="Client ID (可选)" style="flex:1"><input id="cfClientSecret" type="password" placeholder="\${secretHint || 'Client Secret (可选)'}" style="flex:1"></div>\`;
     }
     if (type === 'openlist') {
       return \`<div class="muted" style="margin-bottom:6px">连接你部署的 OpenList / OpenList-Worker / AList，一键接入百度网盘、夸克、115、123、天翼、PikPak 等 40+ 网盘。</div>
         <label>OpenList / AList 服务地址</label><input id="cfOlUrl" value="\${esc(cfg.url || '')}" placeholder="https://your-openlist.workers.dev">
         <label>挂载路径（对应 OpenList 中的网盘目录）</label><input id="cfOlMount" value="\${esc(cfg.mountPath || '/')}" placeholder="/夸克 或 /百度网盘">
         <label>永久令牌 Token（优先使用，或填下方账密）</label><input id="cfOlToken" type="password" placeholder="\${secretHint || 'OpenList 后台设置中的令牌'}">
-        <div class="row"><div style="flex:1"><label>用户名（无 Token 时填）</label><input id="cfUser" value="\${esc(cfg.username || '')}"></div><div style="flex:1"><label>密码</label><input id="cfPass" type="password" placeholder="\${secretHint}"></div></div>
+        <div class="chan-form-row"><div style="flex:1"><label>用户名（无 Token 时填）</label><input id="cfUser" value="\${esc(cfg.username || '')}"></div><div style="flex:1"><label>密码</label><input id="cfPass" type="password" placeholder="\${secretHint}"></div></div>
         <label>目录访问密码（可选）</label><input id="cfDirPass" type="password" placeholder="\${secretHint}">\`;
     }
     if (type === 'github') {
@@ -3488,9 +3523,11 @@ function openChannelModal(existing) {
     </select>
     <div id="chFields">\${buildFields(initType)}</div>
     <label>容量上限（GB，留空或填 0 表示不限）</label><input id="chQuota" type="number" min="0" step="0.1" value="\${esc(initQuota)}" placeholder="例如 R2 免费版 10，HF 100，0 为不限">
-    <label style="display:flex;align-items:center;gap:8px;margin-top:12px"><input id="chKeepOrigName" type="checkbox" style="width:auto" \${cfg.keepOriginalName?'checked':''}> 存储文件原名（远端存储直接使用原文件名，而非时间戳随机名）</label>
-    <label style="display:flex;align-items:center;gap:8px;margin-top:8px"><input id="chHideFiles" type="checkbox" style="width:auto" \${cfg.hideFiles?'checked':''}> 隐藏所有文件（勾选后该存储渠道的文件不在「我的文件」列表中显示）</label>
-    <label style="display:flex;align-items:center;gap:8px;margin-top:8px"><input id="chDef" type="checkbox" style="width:auto" \${existing?.is_default?'checked':''}> 设为默认上传渠道</label>
+    <div class="chan-opts-box">
+      <label><input id="chKeepOrigName" type="checkbox" \${cfg.keepOriginalName?'checked':''}> 存储文件原名（远端存储直接使用原文件名，而非时间戳随机名）</label>
+      <label><input id="chHideFiles" type="checkbox" \${cfg.hideFiles?'checked':''}> 隐藏所有文件（勾选后该存储渠道的文件不在「我的文件」列表中显示）</label>
+      <label><input id="chDef" type="checkbox" \${existing?.is_default?'checked':''}> 设为默认上传渠道</label>
+    </div>
     <div class="row" style="margin-top:16px;justify-content:flex-end">
       <button class="btn btn-ghost" onclick="closeModal()">取消</button>
       <button class="btn" id="chSave">保存</button>

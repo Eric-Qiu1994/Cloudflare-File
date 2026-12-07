@@ -45,7 +45,10 @@ export async function upload({ channel, key, bytes, mimeType }) {
   const token = await getAccessToken(cfg);
   const remotePath = buildRemotePath(cfg, key);
 
-  // 1. Precreate
+  // 1. Precreate (split into 4 MB slices for Baidu PCS superfile2 limits)
+  const SLICE_SIZE = 4 * 1024 * 1024;
+  const totalSlices = Math.max(1, Math.ceil(bytes.byteLength / SLICE_SIZE));
+  const preBlockList = Array.from({ length: totalSlices }, () => '5910a591dd8fc18c32a8f3df4fdc1761');
   const preRes = await fetch(`${PAN_API}/file?method=precreate&access_token=${encodeURIComponent(token)}`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -55,7 +58,7 @@ export async function upload({ channel, key, bytes, mimeType }) {
       isdir: '0',
       autoinit: '1',
       rtype: '3',
-      block_list: JSON.stringify(['5910a591dd8fc18c32a8f3df4fdc1761']),
+      block_list: JSON.stringify(preBlockList),
     }),
   });
   const pre = await preRes.json().catch(() => ({}));
@@ -63,21 +66,28 @@ export async function upload({ channel, key, bytes, mimeType }) {
     throw new Error(`百度网盘预创建失败 (${pre.errno || preRes.status}): ${pre.errmsg || ''}`);
   }
 
-  // 2. Upload slice via superfile2
-  const fd = new FormData();
-  fd.append('file', new Blob([bytes], { type: mimeType || 'application/octet-stream' }), key);
-  const upQs = new URLSearchParams({
-    method: 'upload',
-    access_token: token,
-    type: 'tmpfile',
-    path: remotePath,
-    uploadid: pre.uploadid || '',
-    partseq: '0',
-  });
-  const upRes = await fetch(`${PCS_API}/superfile2?${upQs.toString()}`, { method: 'POST', body: fd });
-  const upData = await upRes.json().catch(() => ({}));
-  if (!upRes.ok || !upData.md5) {
-    throw new Error(`百度网盘分片上传失败 (${upData.error_code || upRes.status}): ${upData.error_msg || ''}`);
+  // 2. Upload slices via superfile2
+  const uploadedMd5s = [];
+  for (let seq = 0; seq < totalSlices; seq++) {
+    const start = seq * SLICE_SIZE;
+    const end = Math.min(bytes.byteLength, start + SLICE_SIZE);
+    const slice = bytes.subarray(start, end);
+    const fd = new FormData();
+    fd.append('file', new Blob([slice], { type: mimeType || 'application/octet-stream' }), key);
+    const upQs = new URLSearchParams({
+      method: 'upload',
+      access_token: token,
+      type: 'tmpfile',
+      path: remotePath,
+      uploadid: pre.uploadid || '',
+      partseq: String(seq),
+    });
+    const upRes = await fetch(`${PCS_API}/superfile2?${upQs.toString()}`, { method: 'POST', body: fd });
+    const upData = await upRes.json().catch(() => ({}));
+    if (!upRes.ok || !upData.md5) {
+      throw new Error(`百度网盘分片上传失败 (${upData.error_code || upRes.status}): ${upData.error_msg || ''}`);
+    }
+    uploadedMd5s.push(upData.md5);
   }
 
   // 3. Create (finalize)
@@ -90,7 +100,7 @@ export async function upload({ channel, key, bytes, mimeType }) {
       isdir: '0',
       uploadid: pre.uploadid || '',
       rtype: '3',
-      block_list: JSON.stringify([upData.md5]),
+      block_list: JSON.stringify(uploadedMd5s),
     }),
   });
   const created = await createRes.json().catch(() => ({}));
