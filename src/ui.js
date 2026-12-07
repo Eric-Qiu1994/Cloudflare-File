@@ -773,7 +773,7 @@ function renderDrive() {
       <input id="folderInput" type="file" webkitdirectory directory multiple style="display:none">
     </div>
     <div class="card">
-      <div class="crumbs">\${crumbs}<span class="spacer"></span><span class="muted crumbs-hint" style="font-size:12px">按住 Ctrl 点击可多选文件（支持批量拖动）· 右键打开操作菜单</span></div>
+      <div class="crumbs">\${crumbs}</div>
       <div class="table-wrap">
       <table>
         <thead><tr><th>名称</th><th class="hide-sm">存储渠道</th><th class="hide-sm">大小</th><th class="hide-sm">上传时间</th><th>直链</th></tr></thead>
