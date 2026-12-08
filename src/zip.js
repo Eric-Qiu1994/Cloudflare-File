@@ -1,4 +1,20 @@
-// Streaming ZIP (Store method + UTF-8 + Data Descriptor) for Cloudflare Workers
+// Streaming ZIP (Deflate via CompressionStream + Store for already-compressed files + UTF-8 + Data Descriptor)
+
+const INCOMPRESSIBLE_EXT = new Set([
+  'zip', '7z', 'rar', 'gz', 'bz2', 'xz', 'zst', 'tgz',
+  'jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'heic',
+  'mp4', 'mkv', 'avi', 'mov', 'webm', 'flv',
+  'mp3', 'aac', 'flac', 'ogg', 'm4a', 'opus',
+  'pdf', 'apk', 'ipa', 'dmg', 'iso', 'woff', 'woff2', 'docx', 'xlsx', 'pptx', 'epub',
+]);
+
+function shouldDeflate(name, isDir) {
+  if (isDir || typeof CompressionStream !== 'function') return false;
+  const dot = name.lastIndexOf('.');
+  if (dot < 0) return true;
+  const ext = name.slice(dot + 1).toLowerCase();
+  return !INCOMPRESSIBLE_EXT.has(ext);
+}
 
 const CRC_TABLE = (() => {
   const t = new Uint32Array(256);
@@ -48,6 +64,8 @@ export function createZipStream(entries) {
           const zipName = entry.isDir ? (rawName.endsWith('/') ? rawName : `${rawName}/`) : rawName;
           const nameBytes = enc.encode(zipName);
           const localOffset = offset;
+          const useDeflate = shouldDeflate(zipName, Boolean(entry.isDir));
+          const method = useDeflate ? 8 : 0;
 
           // Local File Header (30 + nameBytes.length)
           const lfh = new Uint8Array(30 + nameBytes.length);
@@ -55,7 +73,7 @@ export function createZipStream(entries) {
           lv.setUint32(0, 0x04034b50, true);
           lv.setUint16(4, 20, true);
           lv.setUint16(6, 0x0808, true); // UTF-8 + Data Descriptor
-          lv.setUint16(8, 0, true); // Store
+          lv.setUint16(8, method, true);
           lv.setUint16(10, time, true);
           lv.setUint16(12, date, true);
           lv.setUint16(26, nameBytes.length, true);
@@ -63,13 +81,54 @@ export function createZipStream(entries) {
           push(lfh);
 
           let crc = 0;
-          let size = 0;
+          let uncompSize = 0;
+          let compSize = 0;
           if (!entry.isDir && typeof entry.getStream === 'function') {
             const src = await entry.getStream();
-            if (src instanceof Uint8Array) {
+            if (useDeflate && src) {
+              const cs = new CompressionStream('deflate-raw');
+              const writer = cs.writable.getWriter();
+              const compReader = cs.readable.getReader();
+              const pumpWrite = (async () => {
+                try {
+                  if (src instanceof Uint8Array) {
+                    if (src.byteLength) {
+                      crc = crc32Update(crc, src);
+                      uncompSize += src.byteLength;
+                      await writer.write(src);
+                    }
+                  } else if (typeof src.getReader === 'function') {
+                    const reader = src.getReader();
+                    while (true) {
+                      const { done, value } = await reader.read();
+                      if (done) break;
+                      if (value && value.byteLength) {
+                        crc = crc32Update(crc, value);
+                        uncompSize += value.byteLength;
+                        await writer.write(value);
+                      }
+                    }
+                  }
+                } finally {
+                  await writer.close();
+                }
+              })();
+              const pumpRead = (async () => {
+                while (true) {
+                  const { done, value } = await compReader.read();
+                  if (done) break;
+                  if (value && value.byteLength) {
+                    compSize += value.byteLength;
+                    push(value);
+                  }
+                }
+              })();
+              await Promise.all([pumpWrite, pumpRead]);
+            } else if (src instanceof Uint8Array) {
               if (src.byteLength) {
                 crc = crc32Update(crc, src);
-                size += src.byteLength;
+                uncompSize += src.byteLength;
+                compSize += src.byteLength;
                 push(src);
               }
             } else if (src && typeof src.getReader === 'function') {
@@ -79,7 +138,8 @@ export function createZipStream(entries) {
                 if (done) break;
                 if (value && value.byteLength) {
                   crc = crc32Update(crc, value);
-                  size += value.byteLength;
+                  uncompSize += value.byteLength;
+                  compSize += value.byteLength;
                   push(value);
                 }
               }
@@ -91,11 +151,11 @@ export function createZipStream(entries) {
           const dv = new DataView(dd.buffer);
           dv.setUint32(0, 0x08074b50, true);
           dv.setUint32(4, crc >>> 0, true);
-          dv.setUint32(8, size >>> 0, true);
-          dv.setUint32(12, size >>> 0, true);
+          dv.setUint32(8, compSize >>> 0, true);
+          dv.setUint32(12, uncompSize >>> 0, true);
           push(dd);
 
-          cdRecords.push({ nameBytes, crc, size, localOffset, isDir: Boolean(entry.isDir) });
+          cdRecords.push({ nameBytes, crc, compSize, uncompSize, method, localOffset, isDir: Boolean(entry.isDir) });
         }
 
         const cdOffset = offset;
@@ -106,12 +166,12 @@ export function createZipStream(entries) {
           cv.setUint16(4, 20, true);
           cv.setUint16(6, 20, true);
           cv.setUint16(8, 0x0808, true);
-          cv.setUint16(10, 0, true);
+          cv.setUint16(10, rec.method, true);
           cv.setUint16(12, time, true);
           cv.setUint16(14, date, true);
           cv.setUint32(16, rec.crc >>> 0, true);
-          cv.setUint32(20, rec.size >>> 0, true);
-          cv.setUint32(24, rec.size >>> 0, true);
+          cv.setUint32(20, rec.compSize >>> 0, true);
+          cv.setUint32(24, rec.uncompSize >>> 0, true);
           cv.setUint16(28, rec.nameBytes.length, true);
           cv.setUint32(38, rec.isDir ? 0x10 : 0, true);
           cv.setUint32(42, rec.localOffset >>> 0, true);

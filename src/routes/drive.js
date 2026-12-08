@@ -995,8 +995,9 @@ export async function handleApiRoute(request, env, url) {
     if (!folderIds.length && !fileIds.length) {
       return jsonResponse({ ok: false, error: '请选择要下载的文件或文件夹' }, 400);
     }
-    const total = folderIds.length + fileIds.length;
-    const zipName = `CloudflareFile-打包下载-${total}项.zip`;
+    const rawName = String(url.searchParams.get('name') || '').trim().replace(/\.zip$/i, '');
+    const zipBase = safeBaseName(rawName || '根目录') || '根目录';
+    const zipName = `${zipBase}.zip`;
     return buildZipDownloadResponse({ db, env, user, folderIds, fileIds, zipName });
   }
 
@@ -1154,7 +1155,7 @@ export async function handleApiRoute(request, env, url) {
           `SELECT f.id, f.original_name, f.saved_name, f.size, f.mime_type, f.folder_id, f.owner_id,
                   f.channel_id, f.channel_type, f.direct_enabled, f.created_at, c.name AS channel_name
            FROM files f LEFT JOIN channels c ON c.id = f.channel_id
-           WHERE f.original_name LIKE ?${hideSql} ORDER BY f.id DESC LIMIT 200`
+           WHERE f.original_name LIKE ?${hideSql} ORDER BY f.id DESC LIMIT 5000`
         )
         .bind(like)
         .all();
@@ -1168,7 +1169,7 @@ export async function handleApiRoute(request, env, url) {
           `SELECT f.id, f.original_name, f.saved_name, f.size, f.mime_type, f.folder_id, f.owner_id,
                   f.channel_id, f.channel_type, f.direct_enabled, f.created_at, c.name AS channel_name
            FROM files f LEFT JOIN channels c ON c.id = f.channel_id
-           WHERE f.folder_id = ?${hideSql} ORDER BY f.id DESC LIMIT 200`
+           WHERE f.folder_id = ?${hideSql} ORDER BY f.id DESC LIMIT 5000`
         )
         .bind(folderId)
         .all();
@@ -1181,7 +1182,7 @@ export async function handleApiRoute(request, env, url) {
           `SELECT f.id, f.original_name, f.saved_name, f.size, f.mime_type, f.folder_id, f.owner_id,
                   f.channel_id, f.channel_type, f.direct_enabled, f.created_at, c.name AS channel_name
            FROM files f LEFT JOIN channels c ON c.id = f.channel_id
-           WHERE f.folder_id IS NULL${hideSql} ORDER BY f.id DESC LIMIT 200`
+           WHERE f.folder_id IS NULL${hideSql} ORDER BY f.id DESC LIMIT 5000`
         )
         .bind()
         .all();

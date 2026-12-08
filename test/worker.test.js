@@ -2555,31 +2555,32 @@ describe('Cloudflare-File Worker', () => {
       if (folderId) fd.append('folder_id', String(folderId));
       return (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd }), env)).json();
     };
-    const u1 = await up('hello.txt', 'HELLO-ZIP', subDir.id);
+    const repeated = 'HELLO-ZIP-CONTENT-'.repeat(400); // ~7.2 KB compressible text
+    const u1 = await up('hello.txt', repeated, subDir.id);
     const u2 = await up('root.txt', 'ROOT-ZIP', null);
 
-    // 1. Download folder as ZIP
+    // 1. Download folder as ZIP (Deflate should significantly shrink repeated text)
     const folderZipRes = await worker.fetch(new Request(`https://drive.test/api/folders/${f1Dir.id}/download`, { headers: auth }), env);
     assert.equal(folderZipRes.status, 200);
     assert.equal(folderZipRes.headers.get('content-type'), 'application/zip');
     const folderZipBytes = new Uint8Array(await folderZipRes.arrayBuffer());
     assert.equal(folderZipBytes[0], 0x50); // 'P'
     assert.equal(folderZipBytes[1], 0x4b); // 'K'
+    assert.ok(folderZipBytes.byteLength < repeated.length / 4, `Expected Deflate compression, got ${folderZipBytes.byteLength} bytes`);
     const folderZipText = new TextDecoder().decode(folderZipBytes);
     assert.ok(folderZipText.includes('PackDir/Sub/hello.txt'));
-    assert.ok(folderZipText.includes('HELLO-ZIP'));
 
-    // 2. Download mixed selection (folder + file) as single ZIP
+    // 2. Download mixed selection (folder + file) as single ZIP named after current directory
     const batchZipRes = await worker.fetch(
-      new Request(`https://drive.test/api/download-zip?folders=${f1Dir.id}&files=${u2.file.id}`, { headers: auth }),
+      new Request(`https://drive.test/api/download-zip?folders=${f1Dir.id}&files=${u2.file.id}&name=MyCurrentDir`, { headers: auth }),
       env
     );
     assert.equal(batchZipRes.status, 200);
     assert.equal(batchZipRes.headers.get('content-type'), 'application/zip');
+    assert.match(batchZipRes.headers.get('content-disposition') || '', /MyCurrentDir\.zip/);
     const batchZipText = new TextDecoder().decode(new Uint8Array(await batchZipRes.arrayBuffer()));
     assert.ok(batchZipText.includes('PackDir/Sub/hello.txt'));
     assert.ok(batchZipText.includes('root.txt'));
-    assert.ok(batchZipText.includes('ROOT-ZIP'));
     assert.ok(u1.ok && u2.ok);
   });
 });

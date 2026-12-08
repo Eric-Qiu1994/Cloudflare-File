@@ -247,6 +247,8 @@ const S = {
   breadcrumbs: [],
   folders: [],
   files: [],
+  pageSize: (typeof localStorage !== 'undefined' && ['25', '50', '100', '200', 'all'].includes(localStorage.getItem('cf_page_size'))) ? localStorage.getItem('cf_page_size') : '25',
+  page: 1,
   search: '',
   selectedChannelId: '',
   shares: [],
@@ -705,9 +707,22 @@ function renderDrive() {
   ).join('');
   const selSet = new Set(S.selectedFileIds || []);
   const selFolderSet = new Set(S.selectedFolderIds || []);
+  const allItems = [
+    ...S.folders.map((f) => ({ kind: 'folder', item: f })),
+    ...S.files.map((f) => ({ kind: 'file', item: f })),
+  ];
+  const totalItems = allItems.length;
+  const isAll = S.pageSize === 'all';
+  const pageSizeNum = isAll ? Math.max(1, totalItems) : (Number(S.pageSize) || 25);
+  const totalPages = isAll ? 1 : Math.max(1, Math.ceil(totalItems / pageSizeNum));
+  if (S.page > totalPages) S.page = totalPages;
+  if (S.page < 1) S.page = 1;
+  const startIdx = isAll ? 0 : (S.page - 1) * pageSizeNum;
+  const pageItems = isAll ? allItems : allItems.slice(startIdx, startIdx + pageSizeNum);
 
-  const rows = [
-    ...S.folders.map((f) => \`<tr class="drop-target folder-row \${selFolderSet.has(f.id) ? 'selected' : ''}" data-did="\${f.id}" draggable="true" onclick="onItemRowClick(event, 'folder', \${f.id})" ondblclick="goFolder(\${f.id})" oncontextmenu="openCtxMenu(event, 'folder', \${f.id})" ondragstart="dragItemStart(event, 'folder', \${f.id})" ondragover="dragOverTarget(event)" ondragleave="dragLeaveTarget(event)" ondrop="dropToFolder(event, \${f.id})">
+  const rows = pageItems.map(({ kind, item: f }) => {
+    if (kind === 'folder') {
+      return \`<tr class="drop-target folder-row \${selFolderSet.has(f.id) ? 'selected' : ''}" data-did="\${f.id}" draggable="true" onclick="onItemRowClick(event, 'folder', \${f.id})" ondblclick="goFolder(\${f.id})" oncontextmenu="openCtxMenu(event, 'folder', \${f.id})" ondragstart="dragItemStart(event, 'folder', \${f.id})" ondragover="dragOverTarget(event)" ondragleave="dragLeaveTarget(event)" ondrop="dropToFolder(event, \${f.id})">
       <td>
         <div class="row" style="gap:6px;flex-wrap:nowrap">
           <span style="font-weight:600;color:var(--primary);flex:1;min-width:0;word-break:break-all">📁 \${esc(f.name)}</span>
@@ -718,8 +733,9 @@ function renderDrive() {
       <td class="hide-sm">-</td>
       <td class="hide-sm muted">\${esc(f.created_at)}</td>
       <td class="muted">-</td>
-    </tr>\`),
-    ...S.files.map((f) => \`<tr class="file-row \${selSet.has(f.id) ? 'selected' : ''}" data-fid="\${f.id}" draggable="true" onclick="onItemRowClick(event, 'file', \${f.id})" oncontextmenu="openCtxMenu(event, 'file', \${f.id})" ondragstart="dragItemStart(event, 'file', \${f.id})">
+    </tr>\`;
+    }
+    return \`<tr class="file-row \${selSet.has(f.id) ? 'selected' : ''}" data-fid="\${f.id}" draggable="true" onclick="onItemRowClick(event, 'file', \${f.id})" oncontextmenu="openCtxMenu(event, 'file', \${f.id})" ondragstart="dragItemStart(event, 'file', \${f.id})">
       <td>
         <div class="row" style="gap:6px;flex-wrap:nowrap;align-items:flex-start">
           <div style="flex:1;min-width:0">
@@ -738,8 +754,21 @@ function renderDrive() {
           : \`<span class="muted">未开启</span>\`
         }
       </td>
-    </tr>\`)
-  ].join('') || '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px">当前目录暂无文件</td></tr>';
+    </tr>\`;
+  }).join('') || '<tr><td colspan="5" class="muted" style="text-align:center;padding:24px">当前目录暂无文件</td></tr>';
+
+  const pageSizeOpts = [['25', '25'], ['50', '50'], ['100', '100'], ['200', '200'], ['all', 'all']]
+    .map(([v, l]) => \`<option value="\${v}" \${String(S.pageSize)===v?'selected':''}>\${l}</option>\`)
+    .join('');
+  const pagerHtml = !isAll && totalPages > 1
+    ? \`<div class="row" style="margin-top:12px;justify-content:space-between;padding-top:10px;border-top:1px solid var(--border)">
+        <span class="muted">共 \${totalItems} 项 · 第 \${S.page} / \${totalPages} 页</span>
+        <div class="row" style="gap:6px">
+          <button type="button" class="btn btn-sm btn-ghost" \${S.page<=1?'disabled':''} onclick="setDrivePage(\${S.page - 1})">上一页</button>
+          <button type="button" class="btn btn-sm btn-ghost" \${S.page>=totalPages?'disabled':''} onclick="setDrivePage(\${S.page + 1})">下一页</button>
+        </div>
+      </div>\`
+    : '';
 
   renderShell(\`
     <div class="card toolbar-card" style="padding:14px 16px">
@@ -773,13 +802,14 @@ function renderDrive() {
       <input id="folderInput" type="file" webkitdirectory directory multiple style="display:none">
     </div>
     <div class="card">
-      <div class="crumbs">\${crumbs}</div>
+      <div class="crumbs">\${crumbs}<span class="spacer"></span><label style="display:inline-flex;align-items:center;gap:6px;margin:0;font-size:12px;color:var(--muted);font-weight:500;flex-shrink:0">每页<select id="pageSizeSel" onchange="setPageSize(this.value)" style="width:auto;padding:3px 8px;font-size:12px;border-radius:6px;height:28px">\${pageSizeOpts}</select></label></div>
       <div class="table-wrap">
       <table>
         <thead><tr><th>名称</th><th class="hide-sm">存储渠道</th><th class="hide-sm">大小</th><th class="hide-sm">上传时间</th><th>直链</th></tr></thead>
         <tbody>\${rows}</tbody>
       </table>
       </div>
+      \${pagerHtml}
     </div>
   \`);
 
@@ -1954,8 +1984,10 @@ window.delOfflineTask = async (id) => {
   try { await api('/api/offline-tasks/' + id, { method: 'DELETE' }); toast('任务已删除'); openOfflineTasksModal(); } catch (e) { toast(e.message); }
 };
 
-window.goFolder = (id) => { S.folderId = id; S.search = ''; S.selectedFileIds = []; S.selectedFolderIds = []; S.lastSelectedItemKey = null; loadDrive(); };
-window.doSearch = () => { S.search = $('#searchBox').value.trim(); S.selectedFileIds = []; S.selectedFolderIds = []; S.lastSelectedItemKey = null; loadDrive(); };
+window.goFolder = (id) => { S.folderId = id; S.search = ''; S.page = 1; S.selectedFileIds = []; S.selectedFolderIds = []; S.lastSelectedItemKey = null; loadDrive(); };
+window.doSearch = () => { S.search = $('#searchBox').value.trim(); S.page = 1; S.selectedFileIds = []; S.selectedFolderIds = []; S.lastSelectedItemKey = null; loadDrive(); };
+window.setPageSize = (v) => { S.pageSize = ['25', '50', '100', '200', 'all'].includes(String(v)) ? String(v) : '25'; S.page = 1; try { localStorage.setItem('cf_page_size', S.pageSize); } catch {} renderDrive(); };
+window.setDrivePage = (p) => { S.page = Math.max(1, Number(p) || 1); renderDrive(); };
 window.copyText = (t) => { navigator.clipboard?.writeText(t); toast('已复制到剪贴板'); };
 window.createFolderPrompt = async () => {
   const name = prompt('请输入新文件夹名称：');
@@ -2141,10 +2173,12 @@ window.batchDownloadSelected = () => {
     location.href = '/api/folders/' + folderIds[0] + '/download';
     return;
   }
-  toast('正在打包下载 ' + total + ' 项为 ZIP...');
+  const curDirName = (S.breadcrumbs || []).length ? S.breadcrumbs[S.breadcrumbs.length - 1].name : '根目录';
+  toast('正在打包下载 ' + total + ' 项为 ' + curDirName + '.zip...');
   const qs = new URLSearchParams();
   if (folderIds.length) qs.set('folders', folderIds.join(','));
   if (fileIds.length) qs.set('files', fileIds.join(','));
+  qs.set('name', curDirName);
   location.href = '/api/download-zip?' + qs.toString();
 };
 
