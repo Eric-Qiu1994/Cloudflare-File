@@ -338,9 +338,9 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
   }
   const ownerUser = { id: Number(task.owner_id), role: 'admin' };
 
-  // Strict per-invocation budget so Free-plan Workers (50 subrequests/invocation) never overflow
+  // Strict per-invocation budget so Free-plan Workers (50 subrequests/invocation) & wall-clock never overflow
   const MAX_SMALL_FILES = 5;
-  const MAX_CHUNKS = 8;
+  const MAX_CHUNKS = targetChannel.type === 'gdrive' || targetChannel.type === 'gdrive_shared' ? 4 : 8;
   let smallProcessed = 0;
   let chunksProcessed = 0;
 
@@ -377,7 +377,7 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
           const savedName = generateSavedName(fileRow.original_name);
           const objectName = chooseObjectName(targetChannel, fileRow.original_name, savedName);
           const mime = fileRow.mime_type || 'application/octet-stream';
-          const chunkSize = chType === 'onedrive' ? 50 * 320 * 1024 : chType === 'gdrive' || chType === 'gdrive_shared' ? 64 * 256 * 1024 : 16 * 1024 * 1024;
+          const chunkSize = chType === 'onedrive' ? 50 * 320 * 1024 : chType === 'gdrive' || chType === 'gdrive_shared' ? 32 * 256 * 1024 : 16 * 1024 * 1024;
           let uploadId = '';
           let storageKey = objectName;
           if (chType === 'r2') {

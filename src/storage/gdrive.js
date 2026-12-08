@@ -135,32 +135,90 @@ export async function initResumableUpload({ channel, key, size, mimeType }) {
 }
 
 export async function uploadResumablePart({ uploadUrl, partNumber, start, end, totalSize, body, contentLength }) {
-  const res = await fetch(uploadUrl, {
-    method: 'PUT',
-    headers: {
-      'Content-Length': String(contentLength),
-      'Content-Range': `bytes ${start}-${end}/${totalSize}`,
-    },
-    body,
-  });
-  if (res.status === 404 || res.status === 410) {
-    const err = new Error(`Google Drive upload session expired (${res.status})`);
-    err.expired = true;
-    throw err;
+  const rawBytes = body instanceof Uint8Array ? body : body instanceof ArrayBuffer ? new Uint8Array(body) : null;
+  let curStart = start;
+  let curBody = rawBytes || body;
+  const maxAttempts = rawBytes ? 3 : 1;
+  let lastErr = null;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let res;
+    try {
+      res = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Length': String(curBody instanceof Uint8Array ? curBody.byteLength : contentLength),
+          'Content-Range': `bytes ${curStart}-${end}/${totalSize}`,
+        },
+        body: curBody,
+      });
+    } catch (netErr) {
+      lastErr = netErr;
+      res = null;
+    }
+
+    if (res) {
+      if (res.status === 404 || res.status === 410) {
+        const err = new Error(`Google Drive upload session expired (${res.status})`);
+        err.expired = true;
+        throw err;
+      }
+      // 308 Resume Incomplete is Google's success code for intermediate chunks; 200/201 for final chunk
+      if (res.status === 308) {
+        return { partNumber: Number(partNumber), etag: `gd-part-${partNumber}`, itemId: '' };
+      }
+      const data = await res.json().catch(() => ({}));
+      if (res.ok) {
+        return {
+          partNumber: Number(partNumber),
+          etag: data.id || `gd-part-${partNumber}`,
+          itemId: data.id || '',
+        };
+      }
+      lastErr = new Error(`Google Drive chunk upload failed (${res.status}): ${data.error?.message || ''}`);
+      const retryable = res.status === 499 || res.status === 408 || res.status === 429 || res.status >= 500;
+      if (!retryable || attempt >= maxAttempts || !rawBytes) throw lastErr;
+    } else if (attempt >= maxAttempts || !rawBytes) {
+      throw lastErr || new Error('Google Drive chunk upload network error');
+    }
+
+    // Backoff & query Google's committed byte offset before retrying
+    await new Promise((r) => setTimeout(r, attempt * 600));
+    try {
+      const probe = await fetch(uploadUrl, {
+        method: 'PUT',
+        headers: {
+          'Content-Length': '0',
+          'Content-Range': `bytes */${totalSize}`,
+        },
+      });
+      if (probe.ok) {
+        const pd = await probe.json().catch(() => ({}));
+        return {
+          partNumber: Number(partNumber),
+          etag: pd.id || `gd-part-${partNumber}`,
+          itemId: pd.id || '',
+        };
+      }
+      if (probe.status === 308) {
+        const rangeHdr = probe.headers.get('Range') || probe.headers.get('range') || '';
+        const m = rangeHdr.match(/bytes=0-(\d+)/i);
+        if (m) {
+          const ackedEnd = Number(m[1]);
+          if (ackedEnd >= end) {
+            return { partNumber: Number(partNumber), etag: `gd-part-${partNumber}`, itemId: '' };
+          }
+          if (ackedEnd >= start) {
+            curStart = ackedEnd + 1;
+            curBody = rawBytes.subarray(curStart - start);
+          }
+        }
+      }
+    } catch {
+      // Ignore probe error and retry full chunk
+    }
   }
-  // 308 Resume Incomplete is Google's success code for intermediate chunks; 200/201 for final chunk
-  if (res.status === 308) {
-    return { partNumber: Number(partNumber), etag: `gd-part-${partNumber}`, itemId: '' };
-  }
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) {
-    throw new Error(`Google Drive chunk upload failed (${res.status}): ${data.error?.message || ''}`);
-  }
-  return {
-    partNumber: Number(partNumber),
-    etag: data.id || `gd-part-${partNumber}`,
-    itemId: data.id || '',
-  };
+  throw lastErr || new Error('Google Drive chunk upload failed');
 }
 
 export async function abortResumableUpload({ uploadUrl }) {

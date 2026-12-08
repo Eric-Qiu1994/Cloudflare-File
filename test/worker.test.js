@@ -2674,4 +2674,38 @@ describe('Cloudflare-File Worker', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('recovers from Google Drive 499 clientClosedRequest by probing committed offset and retrying', async () => {
+    const { uploadResumablePart } = await import('../src/storage/gdrive.js');
+    const origFetch = globalThis.fetch;
+    const seenRanges = [];
+    let attempt = 0;
+    globalThis.fetch = async (url, init = {}) => {
+      const cr = init.headers?.['Content-Range'] || '';
+      seenRanges.push(cr);
+      if (cr.startsWith('bytes */')) {
+        return new Response('', { status: 308, headers: { Range: 'bytes=0-3' } });
+      }
+      attempt++;
+      if (attempt === 1) {
+        return new Response(JSON.stringify({ error: { message: 'clientClosedRequest' } }), { status: 499 });
+      }
+      return new Response(JSON.stringify({ id: 'gd_file_499_ok' }), { status: 200 });
+    };
+    try {
+      const res = await uploadResumablePart({
+        uploadUrl: 'https://www.googleapis.com/upload/drive/v3/files?upload_id=u1',
+        partNumber: 1,
+        start: 0,
+        end: 7,
+        totalSize: 8,
+        body: new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]),
+        contentLength: 8,
+      });
+      assert.equal(res.itemId, 'gd_file_499_ok');
+      assert.deepEqual(seenRanges, ['bytes 0-7/8', 'bytes */8', 'bytes 4-7/8']);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });
