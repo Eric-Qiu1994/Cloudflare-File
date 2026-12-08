@@ -1,6 +1,7 @@
 import { getAllSettings, getSetting, setSetting } from '../db.js';
 import { isValidEmail, maskEmail, sendMail } from '../mailer.js';
 import { commitLfsFile, initLfsUpload } from '../storage/huggingface.js';
+import { createZipStream } from '../zip.js';
 import {
   abortResumableUpload as abortGDriveSession,
   initResumableUpload as initGDriveSession,
@@ -140,6 +141,77 @@ async function getSyncedRelParts(db, folderId) {
   }
   const idx = chain.findIndex((f) => Number(f.imported) === 1);
   return idx >= 0 ? chain.slice(idx).map((f) => f.name) : [];
+}
+
+async function buildZipDownloadResponse({ db, env, user, folderIds = [], fileIds = [], zipName = 'download.zip' }) {
+  const entries = [];
+  const usedNames = new Set();
+  const dedupPath = (rawPath, isDir = false) => {
+    const clean = String(rawPath || 'file').replace(/^\/+|\/+$/g, '');
+    if (!usedNames.has(clean + (isDir ? '/' : ''))) {
+      usedNames.add(clean + (isDir ? '/' : ''));
+      return clean;
+    }
+    if (isDir) {
+      let n = 2;
+      while (usedNames.has(`${clean} (${n})/`)) n++;
+      usedNames.add(`${clean} (${n})/`);
+      return `${clean} (${n})`;
+    }
+    const dot = clean.lastIndexOf('.');
+    const base = dot > clean.lastIndexOf('/') ? clean.slice(0, dot) : clean;
+    const ext = dot > clean.lastIndexOf('/') ? clean.slice(dot) : '';
+    let n = 2;
+    while (usedNames.has(`${base} (${n})${ext}`)) n++;
+    const out = `${base} (${n})${ext}`;
+    usedNames.add(out);
+    return out;
+  };
+
+  const addFileEntry = (fileRow, prefix = '') => {
+    if (user.role !== 'admin' && fileRow.owner_id && Number(fileRow.owner_id) !== user.id) return;
+    const name = dedupPath(prefix ? `${prefix}/${fileRow.original_name}` : fileRow.original_name, false);
+    entries.push({
+      name,
+      isDir: false,
+      getStream: async () => {
+        const channel = await resolveFileChannel(db, env, fileRow);
+        const data = await downloadFromChannel({ env, channel, fileRow, request: new Request('https://zip.internal/') });
+        return data?.body || null;
+      },
+    });
+  };
+
+  const walkFolder = async (folderId, prefix = '') => {
+    const folder = await db.prepare('SELECT * FROM folders WHERE id = ?').bind(folderId).first();
+    if (!folder) return;
+    if (user.role !== 'admin' && folder.owner_id && Number(folder.owner_id) !== user.id) return;
+    const curPrefix = prefix ? `${prefix}/${folder.name}` : folder.name;
+    const { results: subFiles } = await db.prepare('SELECT * FROM files WHERE folder_id = ? ORDER BY id ASC').bind(folderId).all();
+    const { results: subFolders } = await db.prepare('SELECT id FROM folders WHERE parent_id = ? ORDER BY id ASC').bind(folderId).all();
+    if ((!subFiles || !subFiles.length) && (!subFolders || !subFolders.length)) {
+      entries.push({ name: dedupPath(curPrefix, true), isDir: true });
+      return;
+    }
+    for (const f of subFiles || []) addFileEntry(f, curPrefix);
+    for (const sf of subFolders || []) await walkFolder(Number(sf.id), curPrefix);
+  };
+
+  for (const did of folderIds) await walkFolder(did, '');
+  for (const fid of fileIds) {
+    const f = await db.prepare('SELECT * FROM files WHERE id = ?').bind(fid).first();
+    if (f) addFileEntry(f, '');
+  }
+  if (!entries.length) {
+    return jsonResponse({ ok: false, error: '没有可打包下载的文件' }, 404);
+  }
+  const safeZip = safeBaseName(zipName || 'download.zip') || 'download.zip';
+  const headers = new Headers({
+    'Content-Type': 'application/zip',
+    'Content-Disposition': buildContentDisposition(safeZip, safeZip, false),
+    'X-Content-Type-Options': 'nosniff',
+  });
+  return new Response(createZipStream(entries), { status: 200, headers });
 }
 
 async function getFolderBreadcrumbs(db, folderId) {
@@ -903,6 +975,29 @@ export async function handleApiRoute(request, env, url) {
       failed,
       target_channel: { id: targetChannel.id, name: targetChannel.name, type: targetChannel.type },
     });
+  }
+
+  const folderDownloadMatch = path.match(/^\/api\/folders\/(\d+)\/download$/);
+  if (folderDownloadMatch && method === 'GET') {
+    const id = Number(folderDownloadMatch[1]);
+    const folder = await db.prepare('SELECT * FROM folders WHERE id = ?').bind(id).first();
+    if (!folder) return jsonResponse({ ok: false, error: '文件夹不存在' }, 404);
+    if (user.role !== 'admin' && folder.owner_id && Number(folder.owner_id) !== user.id) {
+      return jsonResponse({ ok: false, error: '无权下载此文件夹' }, 403);
+    }
+    return buildZipDownloadResponse({ db, env, user, folderIds: [id], fileIds: [], zipName: `${folder.name}.zip` });
+  }
+
+  if (path === '/api/download-zip' && method === 'GET') {
+    const parseIds = (s) => String(s || '').split(',').map(Number).filter((n) => Number.isInteger(n) && n > 0);
+    const folderIds = parseIds(url.searchParams.get('folders'));
+    const fileIds = parseIds(url.searchParams.get('files'));
+    if (!folderIds.length && !fileIds.length) {
+      return jsonResponse({ ok: false, error: '请选择要下载的文件或文件夹' }, 400);
+    }
+    const total = folderIds.length + fileIds.length;
+    const zipName = `CloudflareFile-打包下载-${total}项.zip`;
+    return buildZipDownloadResponse({ db, env, user, folderIds, fileIds, zipName });
   }
 
   const folderItemMatch = path.match(/^\/api\/folders\/(\d+)$/);

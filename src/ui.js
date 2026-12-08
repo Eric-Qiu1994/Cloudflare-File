@@ -2128,20 +2128,24 @@ window.onItemRowClick = (e, kind, id) => {
 window.onFileRowClick = (e, fileId) => window.onItemRowClick(e, 'file', fileId);
 
 window.batchDownloadSelected = () => {
-  const selected = (S.files || []).filter((f) => (S.selectedFileIds || []).includes(f.id));
-  if (!selected.length) return toast('请先选择文件');
-  toast('开始下载 ' + selected.length + ' 个文件');
-  selected.forEach((f, idx) => {
-    setTimeout(() => {
-      const a = document.createElement('a');
-      a.href = '/api/files/' + f.id + '/download';
-      a.download = f.original_name || '';
-      a.style.display = 'none';
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-    }, idx * 280);
-  });
+  const folderIds = [...(S.selectedFolderIds || [])];
+  const fileIds = [...(S.selectedFileIds || [])];
+  const total = folderIds.length + fileIds.length;
+  if (!total) return toast('请先选择文件或文件夹');
+  if (!folderIds.length && fileIds.length === 1) {
+    location.href = '/api/files/' + fileIds[0] + '/download';
+    return;
+  }
+  if (folderIds.length === 1 && !fileIds.length) {
+    toast('正在打包下载文件夹...');
+    location.href = '/api/folders/' + folderIds[0] + '/download';
+    return;
+  }
+  toast('正在打包下载 ' + total + ' 项为 ZIP...');
+  const qs = new URLSearchParams();
+  if (folderIds.length) qs.set('folders', folderIds.join(','));
+  if (fileIds.length) qs.set('files', fileIds.join(','));
+  location.href = '/api/download-zip?' + qs.toString();
 };
 
 window.batchDeleteSelected = async () => {
@@ -2544,8 +2548,8 @@ window.openCtxMenu = (e, kind, id) => {
   const totalSel = (S.selectedFolderIds || []).length + (S.selectedFileIds || []).length;
   const isSel = kind === 'folder' ? (S.selectedFolderIds || []).includes(id) : (S.selectedFileIds || []).includes(id);
   if (totalSel > 1 && isSel) {
-    if ((S.selectedFileIds || []).length) items.push({ label: '⬇️ 批量下载 (' + S.selectedFileIds.length + ')', run: () => batchDownloadSelected() });
     items.push(
+      { label: '📦 打包下载 (' + totalSel + ')', run: () => batchDownloadSelected() },
       { label: '📋 批量复制 (' + totalSel + ')', run: () => openBatchCopyModal() },
       { label: '📦 批量移动 (' + totalSel + ')', run: () => openBatchMoveModal() },
       { sep: true },
@@ -2557,6 +2561,7 @@ window.openCtxMenu = (e, kind, id) => {
     if (!f) return;
     items = [
       { label: '📂 打开', run: () => goFolder(f.id) },
+      { label: '📦 打包下载 (ZIP)', run: () => { toast('正在打包下载「' + f.name + '」...'); location.href = '/api/folders/' + f.id + '/download'; } },
       { label: '📋 复制', run: () => openCopyModal('folder', f.id, f.name, f.parent_id || null, null) },
       { label: '📦 移动', run: () => openMoveFolderModal(f.id, f.name, f.parent_id || null) },
       { label: '🔗 分享', run: () => openShareModal(f.id, f.name, 'folder') },

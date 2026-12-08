@@ -2514,4 +2514,72 @@ describe('Cloudflare-File Worker', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('packages multi-file selection and folders into a single valid ZIP stream', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    const f1Dir = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/folders', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'PackDir' }),
+        }),
+        env
+      )
+    ).json();
+    const subDir = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/folders', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'Sub', parent_id: f1Dir.id }),
+        }),
+        env
+      )
+    ).json();
+
+    const up = async (name, content, folderId) => {
+      const fd = new FormData();
+      fd.append('file', new File([content], name, { type: 'text/plain' }));
+      if (folderId) fd.append('folder_id', String(folderId));
+      return (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd }), env)).json();
+    };
+    const u1 = await up('hello.txt', 'HELLO-ZIP', subDir.id);
+    const u2 = await up('root.txt', 'ROOT-ZIP', null);
+
+    // 1. Download folder as ZIP
+    const folderZipRes = await worker.fetch(new Request(`https://drive.test/api/folders/${f1Dir.id}/download`, { headers: auth }), env);
+    assert.equal(folderZipRes.status, 200);
+    assert.equal(folderZipRes.headers.get('content-type'), 'application/zip');
+    const folderZipBytes = new Uint8Array(await folderZipRes.arrayBuffer());
+    assert.equal(folderZipBytes[0], 0x50); // 'P'
+    assert.equal(folderZipBytes[1], 0x4b); // 'K'
+    const folderZipText = new TextDecoder().decode(folderZipBytes);
+    assert.ok(folderZipText.includes('PackDir/Sub/hello.txt'));
+    assert.ok(folderZipText.includes('HELLO-ZIP'));
+
+    // 2. Download mixed selection (folder + file) as single ZIP
+    const batchZipRes = await worker.fetch(
+      new Request(`https://drive.test/api/download-zip?folders=${f1Dir.id}&files=${u2.file.id}`, { headers: auth }),
+      env
+    );
+    assert.equal(batchZipRes.status, 200);
+    assert.equal(batchZipRes.headers.get('content-type'), 'application/zip');
+    const batchZipText = new TextDecoder().decode(new Uint8Array(await batchZipRes.arrayBuffer()));
+    assert.ok(batchZipText.includes('PackDir/Sub/hello.txt'));
+    assert.ok(batchZipText.includes('root.txt'));
+    assert.ok(batchZipText.includes('ROOT-ZIP'));
+    assert.ok(u1.ok && u2.ok);
+  });
 });
