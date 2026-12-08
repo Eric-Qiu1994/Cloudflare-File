@@ -2583,4 +2583,75 @@ describe('Cloudflare-File Worker', () => {
     assert.ok(batchZipText.includes('root.txt'));
     assert.ok(u1.ok && u2.ok);
   });
+
+  it('supports background cloud copy tasks via ctx.waitUntil that survive client disconnect', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    const srcDir = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/folders', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'BgSrc' }),
+        }),
+        env
+      )
+    ).json();
+    const dstDir = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/folders', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'BgDst' }),
+        }),
+        env
+      )
+    ).json();
+
+    const fd = new FormData();
+    fd.append('file', new File(['BG-COPY-DATA'], 'bg.txt', { type: 'text/plain' }));
+    fd.append('folder_id', String(srcDir.id));
+    const up = await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd }), env)).json();
+    assert.equal(up.ok, true);
+
+    const bgPromises = [];
+    const ctx = { waitUntil: (p) => bgPromises.push(p) };
+    const createRes = await worker.fetch(
+      new Request('https://drive.test/api/copy-tasks', {
+        method: 'POST',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ folder_ids: [srcDir.id], folder_id: dstDir.id }),
+      }),
+      env,
+      ctx
+    );
+    assert.equal(createRes.status, 200);
+    const created = await createRes.json();
+    assert.equal(created.ok, true);
+    assert.equal(bgPromises.length, 1);
+
+    await Promise.all(bgPromises);
+
+    const listRes = await (await worker.fetch(new Request('https://drive.test/api/copy-tasks', { headers: auth }), env)).json();
+    const task = listRes.tasks.find((t) => t.id === created.task.id);
+    assert.equal(task.status, 'done');
+    assert.equal(task.done_items, 1);
+
+    const dstList = await (await worker.fetch(new Request(`https://drive.test/api/files?folder_id=${dstDir.id}`, { headers: auth }), env)).json();
+    assert.equal(dstList.folders.length, 1);
+    assert.equal(dstList.folders[0].name, 'BgSrc');
+
+    const clr = await worker.fetch(new Request('https://drive.test/api/copy-tasks?clear=finished', { method: 'DELETE', headers: auth }), env);
+    assert.equal(clr.status, 200);
+  });
 });

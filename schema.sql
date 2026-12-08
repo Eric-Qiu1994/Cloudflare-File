@@ -131,3 +131,20 @@ CREATE INDEX IF NOT EXISTS idx_shares_code ON shares(code);
 CREATE INDEX IF NOT EXISTS idx_shares_file_id ON shares(file_id);
 CREATE INDEX IF NOT EXISTS idx_email_tokens_user ON email_tokens(user_id, purpose);
 CREATE INDEX IF NOT EXISTS idx_email_tokens_code ON email_tokens(code);
+
+CREATE TABLE IF NOT EXISTS copy_tasks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  owner_id INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  target_channel_id INTEGER,
+  target_channel_name TEXT NOT NULL DEFAULT '',
+  target_folder_id INTEGER,
+  status TEXT NOT NULL DEFAULT 'running',
+  total_items INTEGER NOT NULL DEFAULT 0,
+  done_items INTEGER NOT NULL DEFAULT 0,
+  failed_items INTEGER NOT NULL DEFAULT 0,
+  current_item TEXT NOT NULL DEFAULT '',
+  error_msg TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);

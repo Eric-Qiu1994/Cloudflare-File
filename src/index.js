@@ -5,7 +5,7 @@ import { FAVICON_SVG, renderAppHtml } from './ui.js';
 import { jsonResponse } from './utils.js';
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     // Support Dashboard bindings named `D1`/`R2` as well as `d1`/`DB`/`R2_BUCKET`
     const runtimeEnv = {
       ...env,
@@ -54,7 +54,7 @@ export default {
 
     // 3. Drive, Share & Admin JSON APIs
     if (path.startsWith('/api/')) {
-      return handleApiRoute(request, runtimeEnv, url);
+      return handleApiRoute(request, runtimeEnv, url, ctx);
     }
 
     // 4. Web UI (SPA for /, /s/:code, and /reset-email/:token)

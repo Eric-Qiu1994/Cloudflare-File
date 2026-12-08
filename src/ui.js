@@ -232,6 +232,8 @@ const S = {
   copyChunkMb: 10,
   transfers: [],
   serverSessions: [],
+  bgCopyTasks: [],
+  _bgPollTimer: null,
   txSeq: 1,
   txRunning: false,
   view: 'drive', // drive | shares | transfers | profile
@@ -249,6 +251,8 @@ const S = {
   files: [],
   pageSize: (typeof localStorage !== 'undefined' && ['25', '50', '100', '200', 'all'].includes(localStorage.getItem('cf_page_size'))) ? localStorage.getItem('cf_page_size') : '25',
   page: 1,
+  sortBy: 'created_at',
+  sortDir: 'desc',
   search: '',
   selectedChannelId: '',
   shares: [],
@@ -707,10 +711,26 @@ function renderDrive() {
   ).join('');
   const selSet = new Set(S.selectedFileIds || []);
   const selFolderSet = new Set(S.selectedFolderIds || []);
+  const dirMul = S.sortDir === 'asc' ? 1 : -1;
+  const cmpStr = (a, b) => String(a || '').localeCompare(String(b || ''), 'zh-CN', { numeric: true, sensitivity: 'base' }) * dirMul;
+  const sortedFolders = [...S.folders].sort((a, b) => {
+    if (S.sortBy === 'name') return cmpStr(a.name, b.name);
+    if (S.sortBy === 'created_at') return cmpStr(a.created_at, b.created_at);
+    return String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN', { numeric: true });
+  });
+  const sortedFiles = [...S.files].sort((a, b) => {
+    if (S.sortBy === 'name') return cmpStr(a.original_name, b.original_name);
+    if (S.sortBy === 'channel') return cmpStr(a.channel_name || a.channel_type, b.channel_name || b.channel_type);
+    if (S.sortBy === 'size') return (Number(a.size || 0) - Number(b.size || 0)) * dirMul;
+    return cmpStr(a.created_at, b.created_at);
+  });
   const allItems = [
-    ...S.folders.map((f) => ({ kind: 'folder', item: f })),
-    ...S.files.map((f) => ({ kind: 'file', item: f })),
+    ...sortedFolders.map((f) => ({ kind: 'folder', item: f })),
+    ...sortedFiles.map((f) => ({ kind: 'file', item: f })),
   ];
+  const sortArrow = (col) => S.sortBy === col
+    ? (S.sortDir === 'asc' ? ' <span style="color:var(--primary)">↑</span>' : ' <span style="color:var(--primary)">↓</span>')
+    : ' <span style="opacity:.35">⇅</span>';
   const totalItems = allItems.length;
   const isAll = S.pageSize === 'all';
   const pageSizeNum = isAll ? Math.max(1, totalItems) : (Number(S.pageSize) || 25);
@@ -805,7 +825,13 @@ function renderDrive() {
       <div class="crumbs">\${crumbs}<span class="spacer"></span><label style="display:inline-flex;align-items:center;gap:6px;margin:0;font-size:12px;color:var(--muted);font-weight:500;flex-shrink:0">每页<select id="pageSizeSel" onchange="setPageSize(this.value)" style="width:auto;padding:3px 8px;font-size:12px;border-radius:6px;height:28px">\${pageSizeOpts}</select></label></div>
       <div class="table-wrap">
       <table>
-        <thead><tr><th>名称</th><th class="hide-sm">存储渠道</th><th class="hide-sm">大小</th><th class="hide-sm">上传时间</th><th>直链</th></tr></thead>
+        <thead><tr>
+          <th style="cursor:pointer;user-select:none" onclick="toggleDriveSort('name')">名称\${sortArrow('name')}</th>
+          <th class="hide-sm" style="cursor:pointer;user-select:none" onclick="toggleDriveSort('channel')">存储渠道\${sortArrow('channel')}</th>
+          <th class="hide-sm" style="cursor:pointer;user-select:none" onclick="toggleDriveSort('size')">大小\${sortArrow('size')}</th>
+          <th class="hide-sm" style="cursor:pointer;user-select:none" onclick="toggleDriveSort('created_at')">上传时间\${sortArrow('created_at')}</th>
+          <th>直链</th>
+        </tr></thead>
         <tbody>\${rows}</tbody>
       </table>
       </div>
@@ -1043,13 +1069,29 @@ function transferStatusHtml(tx) {
 
 async function loadTransfers() {
   try {
-    const r = await api('/api/files/multipart/sessions');
-    S.serverSessions = r.sessions || [];
+    const [r1, r2] = await Promise.all([
+      api('/api/files/multipart/sessions').catch(() => ({ sessions: [] })),
+      api('/api/copy-tasks').catch(() => ({ tasks: [] })),
+    ]);
+    S.serverSessions = r1.sessions || [];
+    S.bgCopyTasks = r2.tasks || [];
   } catch {
     S.serverSessions = [];
+    S.bgCopyTasks = [];
   }
   renderTransfers();
+  clearTimeout(S._bgPollTimer);
+  if (S.view === 'transfers' && (S.bgCopyTasks || []).some((t) => t.status === 'running')) {
+    S._bgPollTimer = setTimeout(() => { if (S.view === 'transfers') loadTransfers(); }, 3000);
+  }
 }
+
+window.deleteBgCopyTask = async (id) => {
+  try { await api('/api/copy-tasks/' + id, { method: 'DELETE' }); loadTransfers(); } catch (e) { toast(e.message); }
+};
+window.clearFinishedBgCopyTasks = async () => {
+  try { await api('/api/copy-tasks?clear=finished', { method: 'DELETE' }); toast('已清理已结束的后台复制任务'); loadTransfers(); } catch (e) { toast(e.message); }
+};
 
 window.discardServerSession = async (id) => {
   try {
@@ -1148,7 +1190,50 @@ function renderTransfers() {
     </tr>\`;
   }).join('') || '<tr><td colspan="3" class="muted" style="text-align:center;padding:28px">暂无传输任务，可在「我的文件」中选择文件或文件夹上传</td></tr>';
 
+  const bgTasks = S.bgCopyTasks || [];
+  const bgCopyHtml = bgTasks.length
+    ? \`<div class="card" style="border:1px solid #bae6fd;background:#f8fcff">
+        <div class="row" style="margin-bottom:10px;gap:8px">
+          <strong style="color:#0369a1">☁️ 后台云端复制任务（关闭浏览器窗口也不影响）</strong>
+          <span class="spacer"></span>
+          <button class="btn btn-sm btn-ghost" onclick="loadTransfers()">刷新</button>
+          <button class="btn btn-sm btn-ghost" onclick="clearFinishedBgCopyTasks()">清理已完成</button>
+        </div>
+        <div class="table-wrap"><table>
+          <thead><tr><th>任务 / 进度</th><th class="hide-sm">目标渠道</th><th>状态</th></tr></thead>
+          <tbody>\${bgTasks.map((t) => {
+            const total = Math.max(1, Number(t.total_items || 1));
+            const done = Number(t.done_items || 0);
+            const failed = Number(t.failed_items || 0);
+            const pct = t.status === 'done' ? 100 : Math.min(99, Math.round(((done + failed) / total) * 100));
+            const badge = t.status === 'done'
+              ? '<span class="badge badge-on">已完成</span>'
+              : t.status === 'running'
+                ? '<span class="badge">后台复制中</span>'
+                : t.status === 'partial'
+                  ? '<span class="badge badge-s3">部分失败</span>'
+                  : '<span class="badge" style="background:#fee2e2;color:#b91c1c">失败</span>';
+            return \`<tr>
+              <td>
+                <strong>\${esc(t.title)}</strong>
+                <div class="bar" style="max-width:300px;margin-top:5px"><span style="width:\${Math.max(pct>0?2:0,pct)}%"></span></div>
+                <div class="muted" style="font-size:11.5px;margin-top:2px">完成 \${done} / \${total}\${failed ? (' · 失败 ' + failed) : ''}\${t.current_item ? (' · 正在复制：' + esc(t.current_item)) : ''}\${t.error_msg ? (' · ' + esc(t.error_msg)) : ''}</div>
+              </td>
+              <td class="hide-sm"><span class="badge">\${esc(t.target_channel_name || '-')}</span></td>
+              <td>
+                <div class="row" style="gap:6px">
+                  \${badge}
+                  \${t.status !== 'running' ? \`<button class="btn btn-sm btn-ghost" onclick="deleteBgCopyTask(\${t.id})">删除</button>\` : ''}
+                </div>
+              </td>
+            </tr>\`;
+          }).join('')}</tbody>
+        </table></div>
+      </div>\`
+    : '';
+
   renderShell(\`
+    \${bgCopyHtml}
     \${pendingHtml}
     <div class="card">
       <div class="row" style="gap:8px;margin-bottom:14px">
@@ -1988,6 +2073,12 @@ window.goFolder = (id) => { S.folderId = id; S.search = ''; S.page = 1; S.select
 window.doSearch = () => { S.search = $('#searchBox').value.trim(); S.page = 1; S.selectedFileIds = []; S.selectedFolderIds = []; S.lastSelectedItemKey = null; loadDrive(); };
 window.setPageSize = (v) => { S.pageSize = ['25', '50', '100', '200', 'all'].includes(String(v)) ? String(v) : '25'; S.page = 1; try { localStorage.setItem('cf_page_size', S.pageSize); } catch {} renderDrive(); };
 window.setDrivePage = (p) => { S.page = Math.max(1, Number(p) || 1); renderDrive(); };
+window.toggleDriveSort = (col) => {
+  if (S.sortBy === col) S.sortDir = S.sortDir === 'asc' ? 'desc' : 'asc';
+  else { S.sortBy = col; S.sortDir = (col === 'created_at' || col === 'size') ? 'desc' : 'asc'; }
+  S.page = 1;
+  renderDrive();
+};
 window.copyText = (t) => { navigator.clipboard?.writeText(t); toast('已复制到剪贴板'); };
 window.createFolderPrompt = async () => {
   const name = prompt('请输入新文件夹名称：');
@@ -2310,7 +2401,7 @@ window.openBatchCopyModal = async () => {
       <select id="bCopyChannel">\${chanOpts || '<option value="">默认存储渠道</option>'}</select>
       <label>选择目标目录</label>
       <select id="bCopyFolder">\${folderOpts}</select>
-      <div class="muted" style="margin-top:8px">小文件将直接云端复制；超过 20 MB 的大文件会自动进入「传输列表」分片复制。</div>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer"><input id="bCopyBgMode" type="checkbox" style="width:auto" checked> 后台云端复制（关闭浏览器窗口也不影响，可在「传输列表」查看进度）</label>
       <div class="row" style="margin-top:16px;justify-content:flex-end">
         <button class="btn btn-ghost" onclick="closeModal()">取消</button>
         <button class="btn" id="bCopyRunBtn">开始批量复制</button>
@@ -2322,6 +2413,30 @@ window.openBatchCopyModal = async () => {
       const fdVal = $('#bCopyFolder').value;
       const targetFolderId = fdVal ? Number(fdVal) : null;
       const targetChan = (S.channels || []).find((c) => String(c.id) === String(chVal)) || (S.channels || []).find((c) => c.is_default) || { id: null, name: '默认渠道', type: 'r2' };
+      if ($('#bCopyBgMode')?.checked) {
+        btn.disabled = true; btn.textContent = '提交中...';
+        try {
+          await api('/api/copy-tasks', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              folder_ids: selectedFolders.map((d) => d.id),
+              file_ids: selected.map((f) => f.id),
+              channel_id: chVal ? Number(chVal) : null,
+              folder_id: targetFolderId
+            })
+          });
+          closeModal();
+          S.selectedFolderIds = [];
+          S.selectedFileIds = [];
+          S.lastSelectedItemKey = null;
+          toast('已提交后台云端复制任务，关闭窗口也不影响（可在「传输列表」查看）');
+          loadDrive();
+        } catch (err) {
+          toast(err.message);
+          btn.disabled = false; btn.textContent = '开始批量复制';
+        }
+        return;
+      }
       const CHUNKED_COPY_TARGETS = new Set(['r2', 's3', 'oss', 'cos', 'obs', 'b2', 'minio', 'onedrive', 'gdrive', 'gdrive_shared']);
 
       const largeItems = [];
@@ -2711,7 +2826,7 @@ window.openCopyModal = async (kind, id, name, currentParentId, currentChannelId,
       <select id="copyChannel">\${chanOpts || '<option value="">默认存储渠道</option>'}</select>
       <label>选择目标目录</label>
       <select id="copyFolder">\${folderOpts}</select>
-      <div class="muted" style="margin-top:8px">云端直接跨渠道复制（不消耗本机流量）；超过 20 MB 的大文件会自动进入「传输列表」按 \${S.copyChunkMb || 10} MB 分片复制，支持 GB 级大文件与断点续传。</div>
+      <label style="display:flex;align-items:center;gap:8px;margin-top:12px;cursor:pointer"><input id="copyBgMode" type="checkbox" style="width:auto" checked> 后台云端复制（关闭浏览器窗口也不影响，可在「传输列表」查看进度）</label>
       <div class="row" style="margin-top:16px;justify-content:flex-end">
         <button class="btn btn-ghost" onclick="closeModal()">取消</button>
         <button class="btn" id="copyRunBtn">开始复制</button>
@@ -2722,6 +2837,28 @@ window.openCopyModal = async (kind, id, name, currentParentId, currentChannelId,
       const chVal = $('#copyChannel').value;
       const fdVal = $('#copyFolder').value;
       const targetChan = (S.channels || []).find((c) => String(c.id) === String(chVal)) || (S.channels || []).find((c) => c.is_default) || { id: null, name: '默认渠道', type: 'r2' };
+      if ($('#copyBgMode')?.checked) {
+        btn.disabled = true; btn.textContent = '提交中...';
+        try {
+          await api('/api/copy-tasks', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              folder_ids: kind === 'folder' ? [id] : [],
+              file_ids: kind === 'file' ? [id] : [],
+              channel_id: chVal ? Number(chVal) : null,
+              folder_id: fdVal ? Number(fdVal) : null,
+              title: (kind === 'folder' ? '文件夹：' : '') + name
+            })
+          });
+          closeModal();
+          toast('已提交后台云端复制任务，关闭窗口也不影响（可在「传输列表」查看）');
+          loadDrive();
+        } catch (err) {
+          toast(err.message);
+          btn.disabled = false; btn.textContent = '开始复制';
+        }
+        return;
+      }
       const CHUNKED_COPY_TARGETS = new Set(['r2', 's3', 'oss', 'cos', 'obs', 'b2', 'minio', 'onedrive', 'gdrive', 'gdrive_shared']);
 
       // Large single file (>20MB) -> cloud chunked copy right inside Transfers page (zero 80MB cap!)
