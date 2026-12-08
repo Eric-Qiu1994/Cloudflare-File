@@ -2618,40 +2618,60 @@ describe('Cloudflare-File Worker', () => {
       )
     ).json();
 
-    const fd = new FormData();
-    fd.append('file', new File(['BG-COPY-DATA'], 'bg.txt', { type: 'text/plain' }));
-    fd.append('folder_id', String(srcDir.id));
-    const up = await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd }), env)).json();
-    assert.equal(up.ok, true);
+    for (let i = 1; i <= 7; i++) {
+      const fd = new FormData();
+      fd.append('file', new File([`BG-COPY-DATA-${i}`], `bg${i}.txt`, { type: 'text/plain' }));
+      fd.append('folder_id', String(srcDir.id));
+      const up = await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd }), env)).json();
+      assert.equal(up.ok, true);
+    }
 
     const bgPromises = [];
     const ctx = { waitUntil: (p) => bgPromises.push(p) };
-    const createRes = await worker.fetch(
-      new Request('https://drive.test/api/copy-tasks', {
-        method: 'POST',
-        headers: { ...auth, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ folder_ids: [srcDir.id], folder_id: dstDir.id }),
-      }),
-      env,
-      ctx
-    );
-    assert.equal(createRes.status, 200);
-    const created = await createRes.json();
-    assert.equal(created.ok, true);
-    assert.equal(bgPromises.length, 1);
+    let chainedSteps = 0;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u.startsWith('https://drive.test/api/copy-tasks/') && u.endsWith('/step')) {
+        chainedSteps++;
+        return worker.fetch(new Request(u, init), env, ctx);
+      }
+      return origFetch(url, init);
+    };
+    try {
+      const createRes = await worker.fetch(
+        new Request('https://drive.test/api/copy-tasks', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ folder_ids: [srcDir.id], folder_id: dstDir.id }),
+        }),
+        env,
+        ctx
+      );
+      assert.equal(createRes.status, 200);
+      const created = await createRes.json();
+      assert.equal(created.ok, true);
+      assert.equal(bgPromises.length, 1);
 
-    await Promise.all(bgPromises);
+      while (bgPromises.length) {
+        const batch = bgPromises.splice(0, bgPromises.length);
+        await Promise.all(batch);
+      }
+      assert.equal(chainedSteps, 1, '7 files should chain 1 extra step (5 + 2) to stay under subrequest limit');
 
-    const listRes = await (await worker.fetch(new Request('https://drive.test/api/copy-tasks', { headers: auth }), env)).json();
-    const task = listRes.tasks.find((t) => t.id === created.task.id);
-    assert.equal(task.status, 'done');
-    assert.equal(task.done_items, 1);
+      const listRes = await (await worker.fetch(new Request('https://drive.test/api/copy-tasks', { headers: auth }), env)).json();
+      const task = listRes.tasks.find((t) => t.id === created.task.id);
+      assert.equal(task.status, 'done');
+      assert.equal(task.done_items, 7);
 
-    const dstList = await (await worker.fetch(new Request(`https://drive.test/api/files?folder_id=${dstDir.id}`, { headers: auth }), env)).json();
-    assert.equal(dstList.folders.length, 1);
-    assert.equal(dstList.folders[0].name, 'BgSrc');
+      const dstList = await (await worker.fetch(new Request(`https://drive.test/api/files?folder_id=${dstDir.id}`, { headers: auth }), env)).json();
+      assert.equal(dstList.folders.length, 1);
+      assert.equal(dstList.folders[0].name, 'BgSrc');
 
-    const clr = await worker.fetch(new Request('https://drive.test/api/copy-tasks?clear=finished', { method: 'DELETE', headers: auth }), env);
-    assert.equal(clr.status, 200);
+      const clr = await worker.fetch(new Request('https://drive.test/api/copy-tasks?clear=finished', { method: 'DELETE', headers: auth }), env);
+      assert.equal(clr.status, 200);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

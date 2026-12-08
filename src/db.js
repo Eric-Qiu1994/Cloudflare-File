@@ -127,6 +127,7 @@ const SCHEMA_STATEMENTS = [
     failed_items INTEGER NOT NULL DEFAULT 0,
     current_item TEXT NOT NULL DEFAULT '',
     error_msg TEXT NOT NULL DEFAULT '',
+    plan_json TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
   )`,
@@ -153,6 +154,7 @@ export async function ensureInitialized(env) {
     'ALTER TABLE files ADD COLUMN imported INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE folders ADD COLUMN imported INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE shares ADD COLUMN folder_id INTEGER',
+    "ALTER TABLE copy_tasks ADD COLUMN plan_json TEXT NOT NULL DEFAULT ''",
   ]) {
     try {
       await db.prepare(alterSql).run();

@@ -145,6 +145,7 @@ CREATE TABLE IF NOT EXISTS copy_tasks (
   failed_items INTEGER NOT NULL DEFAULT 0,
   current_item TEXT NOT NULL DEFAULT '',
   error_msg TEXT NOT NULL DEFAULT '',
+  plan_json TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );

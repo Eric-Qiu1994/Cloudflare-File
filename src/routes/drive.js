@@ -294,89 +294,209 @@ async function copySingleFileToChannel({ db, env, user, fileRow, targetChannel, 
 
 const BG_CHUNKED_TYPES = new Set(['r2', 's3', 'oss', 'cos', 'obs', 'b2', 'minio', 'onedrive', 'gdrive', 'gdrive_shared']);
 
-async function copyFileChunkedServerSide({ db, env, user, fileRow, targetChannel, targetFolderId }) {
-  const totalSize = Number(fileRow.size || 0);
-  if (totalSize <= 20 * 1024 * 1024 || !BG_CHUNKED_TYPES.has(targetChannel.type)) {
-    return copySingleFileToChannel({ db, env, user, fileRow, targetChannel, targetFolderId });
-  }
-  const srcChannel = await resolveFileChannel(db, env, fileRow);
-  const savedName = generateSavedName(fileRow.original_name);
-  const objectName = chooseObjectName(targetChannel, fileRow.original_name, savedName);
-  const mime = fileRow.mime_type || 'application/octet-stream';
-  const chType = targetChannel.type;
-  const chunkSize = chType === 'onedrive' ? 32 * 320 * 1024 : chType === 'gdrive' || chType === 'gdrive_shared' ? 40 * 256 * 1024 : 10 * 1024 * 1024;
+async function computeCopyStepSig(env, taskId) {
+  const secret = String(env.SESSION_SECRET || env.ADMIN_PASSWORD || 'cf-file-copy-step');
+  const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`${taskId}:${secret}`));
+  return Array.from(new Uint8Array(buf)).map((b) => b.toString(16).padStart(2, '0')).join('');
+}
 
-  let uploadId = '';
-  let storageKey = objectName;
-  let r2Upload = null;
-  if (chType === 'r2') {
-    const prefix = String(targetChannel.config?.prefix || '').replace(/^\/+|\/+$/g, '');
-    storageKey = prefix ? `${prefix}/${objectName}` : objectName;
-    r2Upload = await env.R2_BUCKET.createMultipartUpload(storageKey, { httpMetadata: { contentType: mime } });
-    uploadId = r2Upload.uploadId;
-  } else if (chType === 'onedrive') {
-    const init = await initOneDriveSession({ channel: targetChannel, key: objectName });
-    uploadId = init.uploadUrl;
-    storageKey = init.storageKey;
-  } else if (chType === 'gdrive' || chType === 'gdrive_shared') {
-    const init = await initGDriveSession({ channel: targetChannel, key: objectName, size: totalSize, mimeType: mime });
-    uploadId = init.uploadId;
-    storageKey = init.storageKey;
-  } else {
-    const init = await initS3Multipart({ channel: targetChannel, key: objectName, mimeType: mime });
-    uploadId = init.uploadId;
-    storageKey = init.storageKey;
-  }
+async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
+  const task = await db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(taskId).first();
+  if (!task || task.status !== 'running') return task;
 
-  const parts = [];
-  let finalItemId = '';
+  let plan;
   try {
-    let partNumber = 1;
-    for (let start = 0; start < totalSize; start += chunkSize) {
-      const end = Math.min(totalSize - 1, start + chunkSize - 1);
-      const rangeReq = new Request('https://bg-copy.internal/', { headers: { Range: `bytes=${start}-${end}` } });
-      const dl = await downloadFromChannel({ env, channel: srcChannel, fileRow, request: rangeReq });
-      if (!dl) throw new Error('原存储渠道中未找到该文件');
-      const chunkBytes = new Uint8Array(await new Response(dl.body).arrayBuffer());
-      if (chType === 'r2') {
-        const uploaded = await r2Upload.uploadPart(partNumber, chunkBytes);
-        parts.push({ partNumber, etag: uploaded.etag });
-      } else if (chType === 'onedrive') {
-        const up = await uploadOneDrivePart({ uploadUrl: uploadId, partNumber, start, end, totalSize, body: chunkBytes, contentLength: chunkBytes.byteLength });
-        if (up.itemId) finalItemId = up.itemId;
-      } else if (chType === 'gdrive' || chType === 'gdrive_shared') {
-        const up = await uploadGDrivePart({ uploadUrl: uploadId, partNumber, start, end, totalSize, body: chunkBytes, contentLength: chunkBytes.byteLength });
-        if (up.itemId) finalItemId = up.itemId;
-      } else {
-        const up = await uploadS3Part({ channel: targetChannel, storageKey, uploadId, partNumber, body: chunkBytes });
-        parts.push({ partNumber, etag: up.etag });
-      }
-      partNumber++;
-    }
-    if (chType === 'r2') {
-      await r2Upload.complete(parts);
-    } else if (chType !== 'onedrive' && chType !== 'gdrive' && chType !== 'gdrive_shared') {
-      await completeS3Multipart({ channel: targetChannel, storageKey, uploadId, parts });
-    }
-  } catch (err) {
-    if (chType === 'r2' && r2Upload) await r2Upload.abort().catch(() => {});
-    else if (chType === 'onedrive') await abortOneDriveSession({ uploadUrl: uploadId }).catch(() => {});
-    else if (chType === 'gdrive' || chType === 'gdrive_shared') await abortGDriveSession({ uploadUrl: uploadId }).catch(() => {});
-    else await abortS3Multipart({ channel: targetChannel, storageKey, uploadId }).catch(() => {});
-    throw err;
+    plan = JSON.parse(task.plan_json || '{}');
+  } catch {
+    plan = { files: [], idx: 0, mp: null };
+  }
+  const files = Array.isArray(plan.files) ? plan.files : [];
+  let idx = Number(plan.idx || 0);
+  let mp = plan.mp || null;
+  let done = Number(task.done_items || 0);
+  let failed = Number(task.failed_items || 0);
+  let lastErr = String(task.error_msg || '');
+
+  if (idx >= files.length) {
+    const finalStatus = failed > 0 ? (done > 0 ? 'partial' : 'failed') : 'done';
+    await db
+      .prepare("UPDATE copy_tasks SET status = ?, done_items = ?, failed_items = ?, current_item = '', plan_json = '', updated_at = ? WHERE id = ?")
+      .bind(finalStatus, done, failed, nowIso(), taskId)
+      .run();
+    return db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(taskId).first();
   }
 
-  const finalKey = (chType === 'gdrive' || chType === 'gdrive_shared') && finalItemId ? finalItemId : storageKey;
-  const metaObj = chType === 'onedrive' && finalItemId ? { itemId: finalItemId } : {};
-  const now = nowIso();
-  const res = await db
-    .prepare(
-      `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-    )
-    .bind(fileRow.original_name, savedName, totalSize, mime, targetFolderId, user.id, targetChannel.id, targetChannel.type, finalKey, JSON.stringify(metaObj), now)
-    .run();
-  return { id: Number(res.meta?.last_row_id || 0), original_name: fileRow.original_name, size: totalSize };
+  let targetChannel;
+  try {
+    targetChannel = await resolveUploadChannel(db, env, task.target_channel_id ? Number(task.target_channel_id) : null);
+  } catch (err) {
+    await db
+      .prepare("UPDATE copy_tasks SET status = 'failed', error_msg = ?, current_item = '', plan_json = '', updated_at = ? WHERE id = ?")
+      .bind(String(err?.message || '目标渠道不可用').slice(0, 300), nowIso(), taskId)
+      .run();
+    return db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(taskId).first();
+  }
+  const ownerUser = { id: Number(task.owner_id), role: 'admin' };
+
+  // Strict per-invocation budget so Free-plan Workers (50 subrequests/invocation) never overflow
+  const MAX_SMALL_FILES = 5;
+  const MAX_CHUNKS = 8;
+  let smallProcessed = 0;
+  let chunksProcessed = 0;
+
+  while (idx < files.length && smallProcessed < MAX_SMALL_FILES && chunksProcessed < MAX_CHUNKS) {
+    const entry = files[idx];
+    const fileRow = await db.prepare('SELECT * FROM files WHERE id = ?').bind(entry.fileId).first();
+    if (!fileRow) {
+      idx++;
+      failed++;
+      lastErr = '源文件不存在';
+      mp = null;
+      continue;
+    }
+
+    const totalSize = Number(fileRow.size || 0);
+    const chType = targetChannel.type;
+    const useChunked = totalSize > 20 * 1024 * 1024 && BG_CHUNKED_TYPES.has(chType);
+
+    await db
+      .prepare('UPDATE copy_tasks SET current_item = ?, updated_at = ? WHERE id = ?')
+      .bind(fileRow.original_name, nowIso(), taskId)
+      .run();
+
+    try {
+      if (!useChunked) {
+        await copySingleFileToChannel({ db, env, user: ownerUser, fileRow, targetChannel, targetFolderId: entry.destFolderId });
+        done++;
+        idx++;
+        smallProcessed++;
+        mp = null;
+      } else {
+        const srcChannel = await resolveFileChannel(db, env, fileRow);
+        if (!mp) {
+          const savedName = generateSavedName(fileRow.original_name);
+          const objectName = chooseObjectName(targetChannel, fileRow.original_name, savedName);
+          const mime = fileRow.mime_type || 'application/octet-stream';
+          const chunkSize = chType === 'onedrive' ? 50 * 320 * 1024 : chType === 'gdrive' || chType === 'gdrive_shared' ? 64 * 256 * 1024 : 16 * 1024 * 1024;
+          let uploadId = '';
+          let storageKey = objectName;
+          if (chType === 'r2') {
+            const prefix = String(targetChannel.config?.prefix || '').replace(/^\/+|\/+$/g, '');
+            storageKey = prefix ? `${prefix}/${objectName}` : objectName;
+            const r2Up = await env.R2_BUCKET.createMultipartUpload(storageKey, { httpMetadata: { contentType: mime } });
+            uploadId = r2Up.uploadId;
+          } else if (chType === 'onedrive') {
+            const init = await initOneDriveSession({ channel: targetChannel, key: objectName });
+            uploadId = init.uploadUrl;
+            storageKey = init.storageKey;
+          } else if (chType === 'gdrive' || chType === 'gdrive_shared') {
+            const init = await initGDriveSession({ channel: targetChannel, key: objectName, size: totalSize, mimeType: mime });
+            uploadId = init.uploadId;
+            storageKey = init.storageKey;
+          } else {
+            const init = await initS3Multipart({ channel: targetChannel, key: objectName, mimeType: mime });
+            uploadId = init.uploadId;
+            storageKey = init.storageKey;
+          }
+          mp = { savedName, storageKey, mime, totalSize, chunkSize, uploadId, nextStart: 0, partNumber: 1, parts: [], finalItemId: '' };
+          chunksProcessed++;
+        }
+
+        while (mp.nextStart < mp.totalSize && chunksProcessed < MAX_CHUNKS) {
+          const start = mp.nextStart;
+          const end = Math.min(mp.totalSize - 1, start + mp.chunkSize - 1);
+          const rangeReq = new Request('https://bg-copy.internal/', { headers: { Range: `bytes=${start}-${end}` } });
+          const dl = await downloadFromChannel({ env, channel: srcChannel, fileRow, request: rangeReq });
+          if (!dl) throw new Error('原存储渠道中未找到该文件');
+          const chunkBytes = new Uint8Array(await new Response(dl.body).arrayBuffer());
+
+          if (chType === 'r2') {
+            const r2Up = env.R2_BUCKET.resumeMultipartUpload(mp.storageKey, mp.uploadId);
+            const uploaded = await r2Up.uploadPart(mp.partNumber, chunkBytes);
+            mp.parts.push({ partNumber: mp.partNumber, etag: uploaded.etag });
+          } else if (chType === 'onedrive') {
+            const up = await uploadOneDrivePart({ uploadUrl: mp.uploadId, partNumber: mp.partNumber, start, end, totalSize: mp.totalSize, body: chunkBytes, contentLength: chunkBytes.byteLength });
+            if (up.itemId) mp.finalItemId = up.itemId;
+          } else if (chType === 'gdrive' || chType === 'gdrive_shared') {
+            const up = await uploadGDrivePart({ uploadUrl: mp.uploadId, partNumber: mp.partNumber, start, end, totalSize: mp.totalSize, body: chunkBytes, contentLength: chunkBytes.byteLength });
+            if (up.itemId) mp.finalItemId = up.itemId;
+          } else {
+            const up = await uploadS3Part({ channel: targetChannel, storageKey: mp.storageKey, uploadId: mp.uploadId, partNumber: mp.partNumber, body: chunkBytes });
+            mp.parts.push({ partNumber: mp.partNumber, etag: up.etag });
+          }
+          mp.nextStart = end + 1;
+          mp.partNumber++;
+          chunksProcessed++;
+        }
+
+        if (mp.nextStart >= mp.totalSize) {
+          if (chType === 'r2') {
+            const r2Up = env.R2_BUCKET.resumeMultipartUpload(mp.storageKey, mp.uploadId);
+            await r2Up.complete(mp.parts);
+          } else if (chType !== 'onedrive' && chType !== 'gdrive' && chType !== 'gdrive_shared') {
+            await completeS3Multipart({ channel: targetChannel, storageKey: mp.storageKey, uploadId: mp.uploadId, parts: mp.parts });
+          }
+          const finalKey = (chType === 'gdrive' || chType === 'gdrive_shared') && mp.finalItemId ? mp.finalItemId : mp.storageKey;
+          const metaObj = chType === 'onedrive' && mp.finalItemId ? { itemId: mp.finalItemId } : {};
+          await db
+            .prepare(
+              `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+            .bind(fileRow.original_name, mp.savedName, mp.totalSize, mp.mime, entry.destFolderId, ownerUser.id, targetChannel.id, targetChannel.type, finalKey, JSON.stringify(metaObj), nowIso())
+            .run();
+          done++;
+          idx++;
+          mp = null;
+        }
+      }
+    } catch (err) {
+      if (mp) {
+        if (chType === 'r2' && env.R2_BUCKET?.resumeMultipartUpload) {
+          await env.R2_BUCKET.resumeMultipartUpload(mp.storageKey, mp.uploadId).abort().catch(() => {});
+        } else if (chType === 'onedrive') {
+          await abortOneDriveSession({ uploadUrl: mp.uploadId }).catch(() => {});
+        } else if (chType === 'gdrive' || chType === 'gdrive_shared') {
+          await abortGDriveSession({ uploadUrl: mp.uploadId }).catch(() => {});
+        } else {
+          await abortS3Multipart({ channel: targetChannel, storageKey: mp.storageKey, uploadId: mp.uploadId }).catch(() => {});
+        }
+        mp = null;
+      }
+      failed++;
+      lastErr = err?.message || '复制失败';
+      idx++;
+      smallProcessed++;
+    }
+
+    await db
+      .prepare('UPDATE copy_tasks SET done_items = ?, failed_items = ?, error_msg = ?, plan_json = ?, updated_at = ? WHERE id = ?')
+      .bind(done, failed, lastErr.slice(0, 300), JSON.stringify({ files, idx, mp }), nowIso(), taskId)
+      .run();
+  }
+
+  if (idx >= files.length) {
+    const finalStatus = failed > 0 ? (done > 0 ? 'partial' : 'failed') : 'done';
+    await db
+      .prepare("UPDATE copy_tasks SET status = ?, done_items = ?, failed_items = ?, current_item = '', error_msg = ?, plan_json = '', updated_at = ? WHERE id = ?")
+      .bind(finalStatus, done, failed, lastErr.slice(0, 300), nowIso(), taskId)
+      .run();
+    return db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(taskId).first();
+  }
+
+  // More items or chunks remain -> chain a fresh Worker invocation to reset subrequest quota!
+  if (ctx && typeof ctx.waitUntil === 'function' && origin) {
+    const sig = await computeCopyStepSig(env, taskId);
+    ctx.waitUntil(
+      fetch(`${origin}/api/copy-tasks/${taskId}/step`, {
+        method: 'POST',
+        headers: { 'X-Copy-Step-Sig': sig },
+      }).catch(() => {})
+    );
+  } else if (!ctx) {
+    return runCopyTaskStep({ db, env, taskId, origin, ctx: null });
+  }
+  return db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(taskId).first();
 }
 
 export async function handleApiRoute(request, env, url, ctx = null) {
@@ -824,6 +944,29 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     }
   }
 
+  // Internal/authenticated step continuation for background cloud copy tasks (resets subrequest quota)
+  const copyStepMatch = path.match(/^\/api\/copy-tasks\/(\d+)\/step$/);
+  if (copyStepMatch && method === 'POST') {
+    const tid = Number(copyStepMatch[1]);
+    const sig = request.headers.get('X-Copy-Step-Sig') || '';
+    const expectedSig = await computeCopyStepSig(env, tid);
+    let allowed = Boolean(sig && sig === expectedSig);
+    if (!allowed) {
+      const stepUser = await getCurrentUser(request, env);
+      if (stepUser) {
+        const row = await db.prepare('SELECT owner_id FROM copy_tasks WHERE id = ?').bind(tid).first();
+        if (row && (stepUser.role === 'admin' || Number(row.owner_id) === stepUser.id)) allowed = true;
+      }
+    }
+    if (!allowed) return jsonResponse({ ok: false, error: 'Unauthorized' }, 401);
+    if (ctx && typeof ctx.waitUntil === 'function') {
+      ctx.waitUntil(runCopyTaskStep({ db, env, taskId: tid, origin: url.origin, ctx }));
+      return jsonResponse({ ok: true, scheduled: true });
+    }
+    const task = await runCopyTaskStep({ db, env, taskId: tid, origin: url.origin, ctx: null });
+    return jsonResponse({ ok: true, task });
+  }
+
   // --- Authenticated Routes Below ---
   const user = await getCurrentUser(request, env);
   if (!user) return jsonResponse({ ok: false, error: '请先登录' }, 401);
@@ -1149,7 +1292,25 @@ export async function handleApiRoute(request, env, url, ctx = null) {
       planFiles.push({ fileRow: f, folderIdx: -1 });
     }
 
-    const totalItems = Math.max(1, planFiles.length || planFolders.length);
+    // Create destination folders immediately in D1 (0 external subrequests)
+    for (const pf of planFolders) {
+      const parentId = pf.parentRef >= 0 ? planFolders[pf.parentRef].createdId : targetFolderId;
+      const r = await db
+        .prepare('INSERT INTO folders (name, parent_id, owner_id, created_at) VALUES (?, ?, ?, ?)')
+        .bind(pf.name, parentId, user.id, nowIso())
+        .run();
+      pf.createdId = Number(r.meta?.last_row_id || 0);
+    }
+
+    const filePlan = planFiles.map(({ fileRow, folderIdx }) => ({
+      fileId: Number(fileRow.id),
+      destFolderId: folderIdx >= 0 ? planFolders[folderIdx].createdId : targetFolderId,
+    }));
+    const initDone = !filePlan.length && planFolders.length ? planFolders.length : 0;
+    const initStatus = !filePlan.length ? 'done' : 'running';
+    const planJson = filePlan.length ? JSON.stringify({ files: filePlan, idx: 0, mp: null }) : '';
+
+    const totalItems = Math.max(1, filePlan.length || planFolders.length);
     const title = String(body?.title || '').trim() || (
       planFiles.length === 1 && !planFolders.length
         ? planFiles[0].fileRow.original_name
@@ -1158,64 +1319,19 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     const now = nowIso();
     const ins = await db
       .prepare(
-        `INSERT INTO copy_tasks (owner_id, title, target_channel_id, target_channel_name, target_folder_id, status, total_items, done_items, failed_items, current_item, error_msg, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, 'running', ?, 0, 0, '', '', ?, ?)`
+        `INSERT INTO copy_tasks (owner_id, title, target_channel_id, target_channel_name, target_folder_id, status, total_items, done_items, failed_items, current_item, error_msg, plan_json, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, '', '', ?, ?, ?)`
       )
-      .bind(user.id, title, targetChannel.id, targetChannel.name, targetFolderId, totalItems, now, now)
+      .bind(user.id, title, targetChannel.id, targetChannel.name, targetFolderId, initStatus, totalItems, initDone, planJson, now, now)
       .run();
     const taskId = Number(ins.meta?.last_row_id || 0);
 
-    const runBg = async () => {
-      let done = 0;
-      let failed = 0;
-      let lastErr = '';
-      try {
-        for (const pf of planFolders) {
-          const parentId = pf.parentRef >= 0 ? planFolders[pf.parentRef].createdId : targetFolderId;
-          const r = await db
-            .prepare('INSERT INTO folders (name, parent_id, owner_id, created_at) VALUES (?, ?, ?, ?)')
-            .bind(pf.name, parentId, user.id, nowIso())
-            .run();
-          pf.createdId = Number(r.meta?.last_row_id || 0);
-        }
-        if (!planFiles.length && planFolders.length) {
-          done = planFolders.length;
-        }
-        for (const item of planFiles) {
-          const destFid = item.folderIdx >= 0 ? planFolders[item.folderIdx].createdId : targetFolderId;
-          await db
-            .prepare('UPDATE copy_tasks SET current_item = ?, updated_at = ? WHERE id = ?')
-            .bind(item.fileRow.original_name, nowIso(), taskId)
-            .run();
-          try {
-            await copyFileChunkedServerSide({ db, env, user, fileRow: item.fileRow, targetChannel, targetFolderId: destFid });
-            done++;
-          } catch (err) {
-            failed++;
-            lastErr = err?.message || '复制失败';
-          }
-          await db
-            .prepare('UPDATE copy_tasks SET done_items = ?, failed_items = ?, error_msg = ?, updated_at = ? WHERE id = ?')
-            .bind(done, failed, lastErr.slice(0, 300), nowIso(), taskId)
-            .run();
-        }
-        const finalStatus = failed > 0 ? (done > 0 ? 'partial' : 'failed') : 'done';
-        await db
-          .prepare('UPDATE copy_tasks SET status = ?, done_items = ?, failed_items = ?, current_item = ?, error_msg = ?, updated_at = ? WHERE id = ?')
-          .bind(finalStatus, done, failed, '', lastErr.slice(0, 300), nowIso(), taskId)
-          .run();
-      } catch (err) {
-        await db
-          .prepare("UPDATE copy_tasks SET status = 'failed', error_msg = ?, current_item = '', updated_at = ? WHERE id = ?")
-          .bind(String(err?.message || '后台复制异常').slice(0, 300), nowIso(), taskId)
-          .run();
+    if (filePlan.length) {
+      if (ctx && typeof ctx.waitUntil === 'function') {
+        ctx.waitUntil(runCopyTaskStep({ db, env, taskId, origin: url.origin, ctx }));
+      } else {
+        await runCopyTaskStep({ db, env, taskId, origin: url.origin, ctx: null });
       }
-    };
-
-    if (ctx && typeof ctx.waitUntil === 'function') {
-      ctx.waitUntil(runBg());
-    } else {
-      await runBg();
     }
     const task = await db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(taskId).first();
     return jsonResponse({ ok: true, task });

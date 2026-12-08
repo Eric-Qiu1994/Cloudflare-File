@@ -1081,10 +1081,24 @@ async function loadTransfers() {
   }
   renderTransfers();
   clearTimeout(S._bgPollTimer);
-  if (S.view === 'transfers' && (S.bgCopyTasks || []).some((t) => t.status === 'running')) {
+  const runningTasks = (S.bgCopyTasks || []).filter((t) => t.status === 'running');
+  if (S.view === 'transfers' && runningTasks.length) {
+    // Fallback nudge if a running task hasn't progressed for >12s (e.g. workers.dev self-fetch restriction)
+    const nowMs = Date.now();
+    for (const rt of runningTasks) {
+      const upd = Date.parse(rt.updated_at || '');
+      if (upd && nowMs - upd > 12000) {
+        api('/api/copy-tasks/' + rt.id + '/step', { method: 'POST' }).catch(() => {});
+        break;
+      }
+    }
     S._bgPollTimer = setTimeout(() => { if (S.view === 'transfers') loadTransfers(); }, 3000);
   }
 }
+
+window.resumeBgCopyTask = async (id) => {
+  try { await api('/api/copy-tasks/' + id + '/step', { method: 'POST' }); toast('已触发后台继续复制'); loadTransfers(); } catch (e) { toast(e.message); }
+};
 
 window.deleteBgCopyTask = async (id) => {
   try { await api('/api/copy-tasks/' + id, { method: 'DELETE' }); loadTransfers(); } catch (e) { toast(e.message); }
@@ -1223,7 +1237,7 @@ function renderTransfers() {
               <td>
                 <div class="row" style="gap:6px">
                   \${badge}
-                  \${t.status !== 'running' ? \`<button class="btn btn-sm btn-ghost" onclick="deleteBgCopyTask(\${t.id})">删除</button>\` : ''}
+                  \${t.status === 'running' ? \`<button class="btn btn-sm btn-ghost" onclick="resumeBgCopyTask(\${t.id})">继续</button>\` : \`<button class="btn btn-sm btn-ghost" onclick="deleteBgCopyTask(\${t.id})">删除</button>\`}
                 </div>
               </td>
             </tr>\`;
