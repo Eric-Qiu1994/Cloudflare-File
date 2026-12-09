@@ -354,7 +354,7 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
 
   // Strict per-invocation budget so Free-plan Workers (50 subrequests/invocation) & wall-clock never overflow
   const MAX_SMALL_FILES = 5;
-  const MAX_CHUNKS = targetChannel.type === 'gdrive' || targetChannel.type === 'gdrive_shared' ? 4 : 8;
+  const MAX_CHUNKS = 12;
   let smallProcessed = 0;
   let chunksProcessed = 0;
 
@@ -391,7 +391,7 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
           const savedName = generateSavedName(fileRow.original_name);
           const objectName = chooseObjectName(targetChannel, fileRow.original_name, savedName);
           const mime = fileRow.mime_type || 'application/octet-stream';
-          const chunkSize = chType === 'onedrive' ? 50 * 320 * 1024 : chType === 'gdrive' || chType === 'gdrive_shared' ? 32 * 256 * 1024 : 16 * 1024 * 1024;
+          const chunkSize = chType === 'onedrive' ? 50 * 320 * 1024 : chType === 'gdrive' || chType === 'gdrive_shared' ? 40 * 256 * 1024 : 16 * 1024 * 1024;
           let uploadId = '';
           let storageKey = objectName;
           if (chType === 'r2') {
@@ -416,39 +416,85 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
           chunksProcessed++;
         }
 
-        while (mp.nextStart < mp.totalSize && chunksProcessed < MAX_CHUNKS) {
-          const start = mp.nextStart;
-          const end = Math.min(mp.totalSize - 1, start + mp.chunkSize - 1);
+        const fetchChunk = async (start, end) => {
           const rangeReq = new Request('https://bg-copy.internal/', { headers: { Range: `bytes=${start}-${end}` } });
           const dl = await downloadFromChannel({ env, channel: srcChannel, fileRow, request: rangeReq });
           if (!dl) throw new Error('原存储渠道中未找到该文件');
-          const chunkBytes = new Uint8Array(await new Response(dl.body).arrayBuffer());
+          return new Uint8Array(await new Response(dl.body).arrayBuffer());
+        };
+        const isParallelTarget = chType !== 'onedrive' && chType !== 'gdrive' && chType !== 'gdrive_shared';
 
-          if (chType === 'r2') {
-            const r2Up = env.R2_BUCKET.resumeMultipartUpload(mp.storageKey, mp.uploadId);
-            const uploaded = await r2Up.uploadPart(mp.partNumber, chunkBytes);
-            mp.parts.push({ partNumber: mp.partNumber, etag: uploaded.etag });
-          } else if (chType === 'onedrive') {
-            const up = await uploadOneDrivePart({ uploadUrl: mp.uploadId, partNumber: mp.partNumber, start, end, totalSize: mp.totalSize, body: chunkBytes, contentLength: chunkBytes.byteLength });
-            if (up.itemId) mp.finalItemId = up.itemId;
-          } else if (chType === 'gdrive' || chType === 'gdrive_shared') {
-            const up = await uploadGDrivePart({ uploadUrl: mp.uploadId, partNumber: mp.partNumber, start, end, totalSize: mp.totalSize, body: chunkBytes, contentLength: chunkBytes.byteLength });
-            if (up.itemId) mp.finalItemId = up.itemId;
-          } else {
-            const up = await uploadS3Part({ channel: targetChannel, storageKey: mp.storageKey, uploadId: mp.uploadId, partNumber: mp.partNumber, body: chunkBytes });
-            mp.parts.push({ partNumber: mp.partNumber, etag: up.etag });
+        if (isParallelTarget) {
+          // Parallel 3-chunk batches for R2 / S3 / OSS / COS / OBS / B2 / MinIO
+          while (mp.nextStart < mp.totalSize && chunksProcessed < MAX_CHUNKS) {
+            const batch = [];
+            let cursor = mp.nextStart;
+            let pNum = mp.partNumber;
+            while (batch.length < 3 && cursor < mp.totalSize && chunksProcessed + batch.length < MAX_CHUNKS) {
+              const end = Math.min(mp.totalSize - 1, cursor + mp.chunkSize - 1);
+              batch.push({ start: cursor, end, partNumber: pNum });
+              cursor = end + 1;
+              pNum++;
+            }
+            const uploadedBatch = await Promise.all(batch.map(async (b) => {
+              const chunkBytes = await fetchChunk(b.start, b.end);
+              if (chType === 'r2') {
+                const r2Up = env.R2_BUCKET.resumeMultipartUpload(mp.storageKey, mp.uploadId);
+                const uploaded = await r2Up.uploadPart(b.partNumber, chunkBytes);
+                return { partNumber: b.partNumber, etag: uploaded.etag };
+              }
+              const up = await uploadS3Part({ channel: targetChannel, storageKey: mp.storageKey, uploadId: mp.uploadId, partNumber: b.partNumber, body: chunkBytes });
+              return { partNumber: b.partNumber, etag: up.etag };
+            }));
+            for (const u of uploadedBatch) mp.parts.push(u);
+            mp.nextStart = batch[batch.length - 1].end + 1;
+            mp.partNumber = batch[batch.length - 1].partNumber + 1;
+            mp.retries = 0;
+            lastErr = '';
+            chunksProcessed += batch.length;
+            const pct = Math.min(99, Math.round((mp.nextStart / Math.max(1, mp.totalSize)) * 100));
+            const curLabel = `${fileRow.original_name} (${(mp.nextStart / 1048576).toFixed(1)}/${(mp.totalSize / 1048576).toFixed(1)} MB · ${pct}%)`;
+            await db
+              .prepare('UPDATE copy_tasks SET current_item = ?, error_msg = ?, plan_json = ?, updated_at = ? WHERE id = ?')
+              .bind(curLabel, '', JSON.stringify({ files, idx, mp, lockUntil: Date.now() + 45000 }), nowIso(), taskId)
+              .run();
           }
-          mp.nextStart = end + 1;
-          mp.partNumber++;
-          mp.retries = 0;
-          lastErr = '';
-          chunksProcessed++;
-          const pct = Math.min(99, Math.round((mp.nextStart / Math.max(1, mp.totalSize)) * 100));
-          const curLabel = `${fileRow.original_name} (${(mp.nextStart / 1048576).toFixed(1)}/${(mp.totalSize / 1048576).toFixed(1)} MB · ${pct}%)`;
-          await db
-            .prepare('UPDATE copy_tasks SET current_item = ?, error_msg = ?, plan_json = ?, updated_at = ? WHERE id = ?')
-            .bind(curLabel, '', JSON.stringify({ files, idx, mp, lockUntil: Date.now() + 45000 }), nowIso(), taskId)
-            .run();
+        } else {
+          // Pipelined prefetch for sequential targets (OneDrive / Google Drive): overlap download(k+1) with upload(k)
+          let prefetched = null;
+          while (mp.nextStart < mp.totalSize && chunksProcessed < MAX_CHUNKS) {
+            const start = mp.nextStart;
+            const end = Math.min(mp.totalSize - 1, start + mp.chunkSize - 1);
+            const curPromise = prefetched || fetchChunk(start, end);
+            prefetched = null;
+            const chunkBytes = await curPromise;
+
+            const nextStart2 = end + 1;
+            if (nextStart2 < mp.totalSize && chunksProcessed + 1 < MAX_CHUNKS) {
+              const nextEnd2 = Math.min(mp.totalSize - 1, nextStart2 + mp.chunkSize - 1);
+              prefetched = fetchChunk(nextStart2, nextEnd2);
+              prefetched.catch(() => {});
+            }
+
+            if (chType === 'onedrive') {
+              const up = await uploadOneDrivePart({ uploadUrl: mp.uploadId, partNumber: mp.partNumber, start, end, totalSize: mp.totalSize, body: chunkBytes, contentLength: chunkBytes.byteLength });
+              if (up.itemId) mp.finalItemId = up.itemId;
+            } else {
+              const up = await uploadGDrivePart({ uploadUrl: mp.uploadId, partNumber: mp.partNumber, start, end, totalSize: mp.totalSize, body: chunkBytes, contentLength: chunkBytes.byteLength });
+              if (up.itemId) mp.finalItemId = up.itemId;
+            }
+            mp.nextStart = nextStart2;
+            mp.partNumber++;
+            mp.retries = 0;
+            lastErr = '';
+            chunksProcessed++;
+            const pct = Math.min(99, Math.round((mp.nextStart / Math.max(1, mp.totalSize)) * 100));
+            const curLabel = `${fileRow.original_name} (${(mp.nextStart / 1048576).toFixed(1)}/${(mp.totalSize / 1048576).toFixed(1)} MB · ${pct}%)`;
+            await db
+              .prepare('UPDATE copy_tasks SET current_item = ?, error_msg = ?, plan_json = ?, updated_at = ? WHERE id = ?')
+              .bind(curLabel, '', JSON.stringify({ files, idx, mp, lockUntil: Date.now() + 45000 }), nowIso(), taskId)
+              .run();
+          }
         }
 
         if (mp.nextStart >= mp.totalSize) {
@@ -541,6 +587,18 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
     return runCopyTaskStep({ db, env, taskId, origin, ctx: null });
   }
   return db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(taskId).first();
+}
+
+export async function processPendingCopyTasks(env, ctx = null) {
+  const db = env.DB;
+  if (!db) return;
+  const { results } = await db.prepare("SELECT id, plan_json FROM copy_tasks WHERE status = 'running' ORDER BY id ASC LIMIT 5").all();
+  for (const row of results || []) {
+    let lockUntil = 0;
+    try { lockUntil = Number(JSON.parse(row.plan_json || '{}').lockUntil || 0); } catch {}
+    if (lockUntil && Date.now() < lockUntil) continue;
+    await runCopyTaskStep({ db, env, taskId: Number(row.id), origin: '', ctx });
+  }
 }
 
 export async function handleApiRoute(request, env, url, ctx = null) {
@@ -1273,7 +1331,14 @@ export async function handleApiRoute(request, env, url, ctx = null) {
         : 'SELECT * FROM copy_tasks WHERE owner_id = ? ORDER BY id DESC LIMIT 50';
     const stmt = user.role === 'admin' ? db.prepare(query) : db.prepare(query).bind(user.id);
     const { results } = await stmt.all();
-    return jsonResponse({ ok: true, tasks: results || [] });
+    const nowMs = Date.now();
+    const tasks = (results || []).map((t) => {
+      let lockUntil = 0;
+      try { lockUntil = Number(JSON.parse(t.plan_json || '{}').lockUntil || 0); } catch {}
+      const { plan_json: _omit, ...rest } = t;
+      return { ...rest, step_ready: t.status === 'running' && (!lockUntil || nowMs >= lockUntil) };
+    });
+    return jsonResponse({ ok: true, tasks });
   }
 
   if (path === '/api/copy-tasks' && method === 'DELETE') {

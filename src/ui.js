@@ -1083,16 +1083,12 @@ async function loadTransfers() {
   clearTimeout(S._bgPollTimer);
   const runningTasks = (S.bgCopyTasks || []).filter((t) => t.status === 'running');
   if (S.view === 'transfers' && runningTasks.length) {
-    // Fallback nudge only if a running task hasn't progressed for >50s (avoids colliding with active chunk uploads)
-    const nowMs = Date.now();
-    for (const rt of runningTasks) {
-      const upd = Date.parse(rt.updated_at || '');
-      if (upd && nowMs - upd > 50000) {
-        api('/api/copy-tasks/' + rt.id + '/step', { method: 'POST' }).catch(() => {});
-        break;
-      }
+    // If previous step already released its lock (step_ready=true) and self-chain didn't re-lock it, trigger next step immediately (0s dead wait)
+    const readyTask = runningTasks.find((rt) => rt.step_ready);
+    if (readyTask) {
+      api('/api/copy-tasks/' + readyTask.id + '/step', { method: 'POST' }).catch(() => {});
     }
-    S._bgPollTimer = setTimeout(() => { if (S.view === 'transfers') loadTransfers(); }, 3000);
+    S._bgPollTimer = setTimeout(() => { if (S.view === 'transfers') loadTransfers(); }, 2000);
   }
 }
 

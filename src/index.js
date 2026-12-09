@@ -1,6 +1,6 @@
 import { ensureInitialized, getSetting } from './db.js';
 import { handleCompatApi, handleDirectFile } from './routes/compat-api.js';
-import { handleApiRoute } from './routes/drive.js';
+import { handleApiRoute, processPendingCopyTasks } from './routes/drive.js';
 import { FAVICON_SVG, renderAppHtml } from './ui.js';
 import { jsonResponse } from './utils.js';
 
@@ -67,5 +67,17 @@ export default {
     }
 
     return jsonResponse({ ok: false, error: 'Not found' }, 404);
+  },
+
+  async scheduled(_event, env, ctx) {
+    const runtimeEnv = {
+      ...env,
+      DB: env.D1 || env.d1 || env.DB,
+      R2_BUCKET: env.R2 || env.r2 || env.R2_BUCKET,
+    };
+    await ensureInitialized(runtimeEnv);
+    const p = processPendingCopyTasks(runtimeEnv, ctx);
+    if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(p);
+    else await p;
   },
 };
