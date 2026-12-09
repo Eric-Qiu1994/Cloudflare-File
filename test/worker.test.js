@@ -2708,4 +2708,93 @@ describe('Cloudflare-File Worker', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('moves files and folders across storage channels via move_source and cleans up source objects', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    const chA = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'R2-A', type: 'r2', config: { prefix: 'chA' } }),
+        }),
+        env
+      )
+    ).json();
+    const chB = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'R2-B', type: 'r2', config: { prefix: 'chB' } }),
+        }),
+        env
+      )
+    ).json();
+
+    const srcFolder = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/folders', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'MoveSrcDir' }),
+        }),
+        env
+      )
+    ).json();
+    const dstParent = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/folders', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'MoveDstParent' }),
+        }),
+        env
+      )
+    ).json();
+
+    const fd = new FormData();
+    fd.append('file', new File(['MOVE-ME-DATA'], 'mv.txt', { type: 'text/plain' }));
+    fd.append('folder_id', String(srcFolder.id));
+    fd.append('channel_id', String(chA.id));
+    const up = await (await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd }), env)).json();
+    assert.equal(up.ok, true);
+
+    const mvRes = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/copy-tasks', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ folder_ids: [srcFolder.id], folder_id: dstParent.id, channel_id: chB.id, move_source: true }),
+        }),
+        env
+      )
+    ).json();
+    assert.equal(mvRes.ok, true);
+    assert.equal(mvRes.task.status, 'done');
+
+    // Old folder should be cleaned up; new folder under dstParent should contain mv.txt on chB
+    const rootList = await (await worker.fetch(new Request('https://drive.test/api/files', { headers: auth }), env)).json();
+    assert.ok(!rootList.folders.some((f) => f.id === srcFolder.id), 'Old source folder should be removed after successful move');
+
+    const dstList = await (await worker.fetch(new Request(`https://drive.test/api/files?folder_id=${dstParent.id}`, { headers: auth }), env)).json();
+    assert.equal(dstList.folders.length, 1);
+    const movedFolder = dstList.folders[0];
+    const movedFiles = await (await worker.fetch(new Request(`https://drive.test/api/files?folder_id=${movedFolder.id}`, { headers: auth }), env)).json();
+    assert.equal(movedFiles.files.length, 1);
+    assert.equal(movedFiles.files[0].channel_id, chB.id);
+    const dlText = await (await worker.fetch(new Request(`https://drive.test/api/files/${movedFiles.files[0].id}/download`, { headers: auth }), env)).text();
+    assert.equal(dlText, 'MOVE-ME-DATA');
+  });
 });

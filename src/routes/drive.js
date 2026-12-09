@@ -311,6 +311,8 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
     plan = { files: [], idx: 0, mp: null };
   }
   const files = Array.isArray(plan.files) ? plan.files : [];
+  const moveSource = Boolean(plan.moveSource);
+  const srcFolderIds = Array.isArray(plan.srcFolderIds) ? plan.srcFolderIds : [];
   let idx = Number(plan.idx || 0);
   let mp = plan.mp || null;
   let done = Number(task.done_items || 0);
@@ -323,9 +325,10 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
   }
   const lockUntil = Date.now() + 45000;
   const lockNow = nowIso();
+  const buildPlan = (lockVal) => JSON.stringify({ files, idx, mp, moveSource, srcFolderIds, lockUntil: lockVal });
   const lockRes = await db
     .prepare('UPDATE copy_tasks SET plan_json = ?, updated_at = ? WHERE id = ? AND updated_at = ?')
-    .bind(JSON.stringify({ files, idx, mp, lockUntil }), lockNow, taskId, task.updated_at)
+    .bind(buildPlan(lockUntil), lockNow, taskId, task.updated_at)
     .run();
   if (lockRes.meta && Number(lockRes.meta.changes) === 0) {
     return db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(taskId).first();
@@ -381,8 +384,28 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
       .run();
 
     try {
-      if (!useChunked) {
-        await copySingleFileToChannel({ db, env, user: ownerUser, fileRow, targetChannel, targetFolderId: entry.destFolderId });
+      const cleanupMovedSource = async (newFileId) => {
+        if (!moveSource) return;
+        if (newFileId) {
+          await db.prepare('UPDATE shares SET file_id = ? WHERE file_id = ?').bind(newFileId, fileRow.id).run().catch(() => {});
+        }
+        try {
+          const oldChan = await resolveFileChannel(db, env, fileRow);
+          await removeFromChannel({ env, channel: oldChan, fileRow });
+        } catch {}
+        await db.prepare('DELETE FROM files WHERE id = ?').bind(fileRow.id).run();
+      };
+
+      if (moveSource && Number(fileRow.channel_id || 0) === Number(targetChannel.id || 0)) {
+        // Already on target storage channel -> instant metadata move
+        await db.prepare('UPDATE files SET folder_id = ? WHERE id = ?').bind(entry.destFolderId, fileRow.id).run();
+        done++;
+        idx++;
+        smallProcessed++;
+        mp = null;
+      } else if (!useChunked) {
+        const copied = await copySingleFileToChannel({ db, env, user: ownerUser, fileRow, targetChannel, targetFolderId: entry.destFolderId });
+        await cleanupMovedSource(copied?.id || 0);
         done++;
         idx++;
         smallProcessed++;
@@ -458,7 +481,7 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
             const curLabel = `${fileRow.original_name} (${(mp.nextStart / 1048576).toFixed(1)}/${(mp.totalSize / 1048576).toFixed(1)} MB · ${pct}%)`;
             await db
               .prepare('UPDATE copy_tasks SET current_item = ?, error_msg = ?, plan_json = ?, updated_at = ? WHERE id = ?')
-              .bind(curLabel, '', JSON.stringify({ files, idx, mp, lockUntil: Date.now() + 45000 }), nowIso(), taskId)
+              .bind(curLabel, '', buildPlan(Date.now() + 45000), nowIso(), taskId)
               .run();
           }
         } else {
@@ -494,7 +517,7 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
             const curLabel = `${fileRow.original_name} (${(mp.nextStart / 1048576).toFixed(1)}/${(mp.totalSize / 1048576).toFixed(1)} MB · ${pct}%)`;
             await db
               .prepare('UPDATE copy_tasks SET current_item = ?, error_msg = ?, plan_json = ?, updated_at = ? WHERE id = ?')
-              .bind(curLabel, '', JSON.stringify({ files, idx, mp, lockUntil: Date.now() + 45000 }), nowIso(), taskId)
+              .bind(curLabel, '', buildPlan(Date.now() + 45000), nowIso(), taskId)
               .run();
           }
         }
@@ -508,13 +531,14 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
           }
           const finalKey = (chType === 'gdrive' || chType === 'gdrive_shared') && mp.finalItemId ? mp.finalItemId : mp.storageKey;
           const metaObj = chType === 'onedrive' && mp.finalItemId ? { itemId: mp.finalItemId } : {};
-          await db
+          const insFile = await db
             .prepare(
               `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
             )
             .bind(fileRow.original_name, mp.savedName, mp.totalSize, mp.mime, entry.destFolderId, ownerUser.id, targetChannel.id, targetChannel.type, finalKey, JSON.stringify(metaObj), nowIso())
             .run();
+          await cleanupMovedSource(Number(insFile.meta?.last_row_id || 0));
           done++;
           idx++;
           mp = null;
@@ -532,7 +556,7 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
         lastErr = `云端临时波动，自动续传重试 (${mp.retries}/10): ${err?.message || ''}`;
         await db
           .prepare('UPDATE copy_tasks SET error_msg = ?, plan_json = ?, updated_at = ? WHERE id = ?')
-          .bind(lastErr.slice(0, 300), JSON.stringify({ files, idx, mp, lockUntil: 0 }), nowIso(), taskId)
+          .bind(lastErr.slice(0, 300), buildPlan(0), nowIso(), taskId)
           .run();
         await new Promise((r) => setTimeout(r, 2000));
         break;
@@ -557,11 +581,20 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
 
     await db
       .prepare('UPDATE copy_tasks SET done_items = ?, failed_items = ?, error_msg = ?, plan_json = ?, updated_at = ? WHERE id = ?')
-      .bind(done, failed, lastErr.slice(0, 300), JSON.stringify({ files, idx, mp, lockUntil: Date.now() + 45000 }), nowIso(), taskId)
+      .bind(done, failed, lastErr.slice(0, 300), buildPlan(Date.now() + 45000), nowIso(), taskId)
       .run();
   }
 
   if (idx >= files.length) {
+    if (moveSource && failed === 0 && srcFolderIds.length) {
+      for (const oldFid of [...srcFolderIds].reverse()) {
+        const fc = await db.prepare('SELECT COUNT(*) AS cnt FROM files WHERE folder_id = ?').bind(oldFid).first();
+        const sc = await db.prepare('SELECT COUNT(*) AS cnt FROM folders WHERE parent_id = ?').bind(oldFid).first();
+        if (Number(fc?.cnt || 0) === 0 && Number(sc?.cnt || 0) === 0) {
+          await db.prepare('DELETE FROM folders WHERE id = ?').bind(oldFid).run();
+        }
+      }
+    }
     const finalStatus = failed > 0 ? (done > 0 ? 'partial' : 'failed') : 'done';
     await db
       .prepare("UPDATE copy_tasks SET status = ?, done_items = ?, failed_items = ?, current_item = '', error_msg = ?, plan_json = '', updated_at = ? WHERE id = ?")
@@ -575,7 +608,7 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
   if (!afterStep || afterStep.status !== 'running') return afterStep;
   await db
     .prepare('UPDATE copy_tasks SET plan_json = ?, updated_at = ? WHERE id = ?')
-    .bind(JSON.stringify({ files, idx, mp, lockUntil: 0 }), nowIso(), taskId)
+    .bind(buildPlan(0), nowIso(), taskId)
     .run();
 
   // More items or chunks remain -> chain a fresh Worker invocation to reset subrequest quota!
@@ -1475,13 +1508,20 @@ export async function handleApiRoute(request, env, url, ctx = null) {
       pf.createdId = Number(r.meta?.last_row_id || 0);
     }
 
+    const moveSource = Boolean(body?.move_source);
     const filePlan = planFiles.map(({ fileRow, folderIdx }) => ({
       fileId: Number(fileRow.id),
       destFolderId: folderIdx >= 0 ? planFolders[folderIdx].createdId : targetFolderId,
     }));
+    const srcFolderIds = planFolders.map((pf) => pf.srcId);
     const initDone = !filePlan.length && planFolders.length ? planFolders.length : 0;
     const initStatus = !filePlan.length ? 'done' : 'running';
-    const planJson = filePlan.length ? JSON.stringify({ files: filePlan, idx: 0, mp: null }) : '';
+    if (!filePlan.length && moveSource && srcFolderIds.length) {
+      for (const oldFid of [...srcFolderIds].reverse()) {
+        await db.prepare('DELETE FROM folders WHERE id = ?').bind(oldFid).run();
+      }
+    }
+    const planJson = filePlan.length ? JSON.stringify({ files: filePlan, idx: 0, mp: null, moveSource, srcFolderIds }) : '';
 
     const totalItems = Math.max(1, filePlan.length || planFolders.length);
     const title = String(body?.title || '').trim() || (

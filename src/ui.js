@@ -2398,10 +2398,15 @@ window.openBatchMoveModal = async () => {
     const opts = ['<option value="">/ 根目录</option>'].concat(
       all.filter((f) => !skipSet.has(f.id)).map((f) => \`<option value="\${f.id}" \${S.folderId===f.id?'selected':''}>📁 \${esc(fullPath(f))}</option>\`)
     ).join('');
+    const chanOpts = ['<option value="">保持原存储渠道（仅移动目录位置）</option>'].concat(
+      (S.channels || []).map((c) => \`<option value="\${c.id}">\${esc(c.name)} [\${c.type.toUpperCase()}]\${c.is_default?' (默认)':''}</option>\`)
+    ).join('');
     openModal(\`
       <h3 style="margin:0 0 10px">📦 批量移动 \${total} 项</h3>
       <label>选择目标文件夹（也可直接按住任意已选项拖到文件夹或面包屑上）</label>
       <select id="bMoveTarget">\${opts}</select>
+      <label>选择目标存储渠道（可选，选择后将迁移到新存储渠道并删除原存储副本）</label>
+      <select id="bMoveChannel">\${chanOpts}</select>
       <div class="row" style="margin-top:16px;justify-content:flex-end">
         <button class="btn btn-ghost" onclick="closeModal()">取消</button>
         <button class="btn" id="bMoveSaveBtn">确认移动</button>
@@ -2409,8 +2414,30 @@ window.openBatchMoveModal = async () => {
     \`);
     $('#bMoveSaveBtn').onclick = async () => {
       const v = $('#bMoveTarget').value;
+      const chVal = $('#bMoveChannel').value;
       closeModal();
-      await moveItemsTo(folderIds, fileIds, v ? Number(v) : null);
+      if (chVal) {
+        try {
+          await api('/api/copy-tasks', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              folder_ids: folderIds,
+              file_ids: fileIds,
+              folder_id: v ? Number(v) : null,
+              channel_id: Number(chVal),
+              move_source: true,
+              title: '批量移动 (' + total + ' 项)'
+            })
+          });
+          S.selectedFolderIds = [];
+          S.selectedFileIds = [];
+          S.lastSelectedItemKey = null;
+          toast('已提交后台迁移移动任务（完成后自动清理原存储副本，可在「传输列表」查看）');
+          loadDrive();
+        } catch (err) { toast(err.message); }
+      } else {
+        await moveItemsTo(folderIds, fileIds, v ? Number(v) : null);
+      }
     };
   } catch (e) { toast(e.message); }
 };
@@ -2599,10 +2626,15 @@ window.openMoveModal = async (fileId, name, currentFolderId) => {
     const opts = ['<option value="">/ 根目录</option>'].concat(
       all.map((f) => \`<option value="\${f.id}" \${currentFolderId===f.id?'selected':''}>📁 \${esc(fullPath(f))}</option>\`)
     ).join('');
+    const chanOpts = ['<option value="">保持原存储渠道（仅移动目录位置）</option>'].concat(
+      (S.channels || []).map((c) => \`<option value="\${c.id}">\${esc(c.name)} [\${c.type.toUpperCase()}]\${c.is_default?' (默认)':''}</option>\`)
+    ).join('');
     openModal(\`
       <h3 style="margin:0 0 10px">移动文件：\${esc(name)}</h3>
       <label>选择目标文件夹（也可以在列表直接把文件拖到文件夹或面包屑上）</label>
       <select id="moveTarget">\${opts}</select>
+      <label>选择目标存储渠道（可选，选择后将迁移到新存储渠道并删除原存储副本）</label>
+      <select id="moveChannel">\${chanOpts}</select>
       <div class="row" style="margin-top:16px;justify-content:flex-end">
         <button class="btn btn-ghost" onclick="closeModal()">取消</button>
         <button class="btn" id="moveSaveBtn">确认移动</button>
@@ -2610,8 +2642,26 @@ window.openMoveModal = async (fileId, name, currentFolderId) => {
     \`);
     $('#moveSaveBtn').onclick = async () => {
       const v = $('#moveTarget').value;
+      const chVal = $('#moveChannel').value;
       closeModal();
-      await moveFileTo(fileId, v ? Number(v) : null);
+      if (chVal) {
+        try {
+          await api('/api/copy-tasks', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              file_ids: [fileId],
+              folder_id: v ? Number(v) : null,
+              channel_id: Number(chVal),
+              move_source: true,
+              title: '移动文件：' + name
+            })
+          });
+          toast('已提交后台迁移移动任务（完成后自动清理原存储副本，可在「传输列表」查看）');
+          loadDrive();
+        } catch (err) { toast(err.message); }
+      } else {
+        await moveFileTo(fileId, v ? Number(v) : null);
+      }
     };
   } catch (e) { toast(e.message); }
 };
@@ -2674,10 +2724,15 @@ window.openMoveFolderModal = async (folderId, name, currentParentId) => {
         .filter((f) => !isDescendant(f.id))
         .map((f) => \`<option value="\${f.id}" \${currentParentId===f.id?'selected':''}>📁 \${esc(fullPath(f))}</option>\`)
     ).join('');
+    const chanOpts = ['<option value="">保持原存储渠道（仅移动目录位置）</option>'].concat(
+      (S.channels || []).map((c) => \`<option value="\${c.id}">\${esc(c.name)} [\${c.type.toUpperCase()}]\${c.is_default?' (默认)':''}</option>\`)
+    ).join('');
     openModal(\`
       <h3 style="margin:0 0 10px">移动文件夹：\${esc(name)}</h3>
       <label>选择目标上级目录</label>
       <select id="moveFolderTarget">\${opts}</select>
+      <label>选择目标存储渠道（可选，选择后将迁移目录内所有文件到新渠道并清理原副本）</label>
+      <select id="moveFolderChannel">\${chanOpts}</select>
       <div class="row" style="margin-top:16px;justify-content:flex-end">
         <button class="btn btn-ghost" onclick="closeModal()">取消</button>
         <button class="btn" id="moveFolderSaveBtn">确认移动</button>
@@ -2685,15 +2740,33 @@ window.openMoveFolderModal = async (folderId, name, currentParentId) => {
     \`);
     $('#moveFolderSaveBtn').onclick = async () => {
       const v = $('#moveFolderTarget').value;
+      const chVal = $('#moveFolderChannel').value;
       closeModal();
-      try {
-        await api('/api/folders/' + folderId, {
-          method: 'PATCH', headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ parent_id: v ? Number(v) : null })
-        });
-        toast('文件夹已移动');
-        loadDrive();
-      } catch (e) { toast(e.message); }
+      if (chVal) {
+        try {
+          await api('/api/copy-tasks', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              folder_ids: [folderId],
+              folder_id: v ? Number(v) : null,
+              channel_id: Number(chVal),
+              move_source: true,
+              title: '移动文件夹：' + name
+            })
+          });
+          toast('已提交后台迁移移动任务（完成后自动清理原存储副本，可在「传输列表」查看）');
+          loadDrive();
+        } catch (err) { toast(err.message); }
+      } else {
+        try {
+          await api('/api/folders/' + folderId, {
+            method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ parent_id: v ? Number(v) : null })
+          });
+          toast('文件夹已移动');
+          loadDrive();
+        } catch (e) { toast(e.message); }
+      }
     };
   } catch (e) { toast(e.message); }
 };
