@@ -359,6 +359,8 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
   let chunksProcessed = 0;
 
   while (idx < files.length && smallProcessed < MAX_SMALL_FILES && chunksProcessed < MAX_CHUNKS) {
+    const alive = await db.prepare('SELECT status FROM copy_tasks WHERE id = ?').bind(taskId).first();
+    if (!alive || alive.status !== 'running') return alive;
     const entry = files[idx];
     const fileRow = await db.prepare('SELECT * FROM files WHERE id = ?').bind(entry.fileId).first();
     if (!fileRow) {
@@ -568,7 +570,9 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
     return db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(taskId).first();
   }
 
-  // Release lock before chaining next Worker invocation
+  // Release lock before chaining next Worker invocation (skip if paused/deleted mid-step)
+  const afterStep = await db.prepare('SELECT status FROM copy_tasks WHERE id = ?').bind(taskId).first();
+  if (!afterStep || afterStep.status !== 'running') return afterStep;
   await db
     .prepare('UPDATE copy_tasks SET plan_json = ?, updated_at = ? WHERE id = ?')
     .bind(JSON.stringify({ files, idx, mp, lockUntil: 0 }), nowIso(), taskId)
@@ -1353,14 +1357,70 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     return jsonResponse({ ok: false, error: 'Unsupported delete query' }, 400);
   }
 
-  const copyTaskDelMatch = path.match(/^\/api\/copy-tasks\/(\d+)$/);
-  if (copyTaskDelMatch && method === 'DELETE') {
-    const tid = Number(copyTaskDelMatch[1]);
-    const row = await db.prepare('SELECT id, owner_id FROM copy_tasks WHERE id = ?').bind(tid).first();
+  const copyTaskItemMatch = path.match(/^\/api\/copy-tasks\/(\d+)$/);
+  if (copyTaskItemMatch && method === 'PATCH') {
+    const tid = Number(copyTaskItemMatch[1]);
+    const row = await db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(tid).first();
+    if (!row) return jsonResponse({ ok: false, error: '任务不存在' }, 404);
+    if (user.role !== 'admin' && Number(row.owner_id) !== user.id) {
+      return jsonResponse({ ok: false, error: '无权操作此任务' }, 403);
+    }
+    const body = await readJson(request);
+    const action = String(body?.action || '').toLowerCase();
+    let plan = {};
+    try { plan = JSON.parse(row.plan_json || '{}'); } catch {}
+    plan.lockUntil = 0;
+    if (action === 'pause') {
+      if (row.status !== 'running') return jsonResponse({ ok: true, task: row });
+      await db
+        .prepare("UPDATE copy_tasks SET status = 'paused', plan_json = ?, updated_at = ? WHERE id = ?")
+        .bind(JSON.stringify(plan), nowIso(), tid)
+        .run();
+      const updated = await db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(tid).first();
+      return jsonResponse({ ok: true, task: updated });
+    }
+    if (action === 'resume') {
+      if (row.status !== 'paused' && row.status !== 'running') {
+        return jsonResponse({ ok: false, error: '该任务已结束，无法继续' }, 400);
+      }
+      await db
+        .prepare("UPDATE copy_tasks SET status = 'running', plan_json = ?, updated_at = ? WHERE id = ?")
+        .bind(JSON.stringify(plan), nowIso(), tid)
+        .run();
+      if (ctx && typeof ctx.waitUntil === 'function') {
+        ctx.waitUntil(runCopyTaskStep({ db, env, taskId: tid, origin: url.origin, ctx }));
+      } else {
+        await runCopyTaskStep({ db, env, taskId: tid, origin: url.origin, ctx: null });
+      }
+      const updated = await db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(tid).first();
+      return jsonResponse({ ok: true, task: updated });
+    }
+    return jsonResponse({ ok: false, error: 'Invalid action (use pause or resume)' }, 400);
+  }
+
+  if (copyTaskItemMatch && method === 'DELETE') {
+    const tid = Number(copyTaskItemMatch[1]);
+    const row = await db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(tid).first();
     if (!row) return jsonResponse({ ok: false, error: '任务不存在' }, 404);
     if (user.role !== 'admin' && Number(row.owner_id) !== user.id) {
       return jsonResponse({ ok: false, error: '无权删除此任务' }, 403);
     }
+    try {
+      const plan = JSON.parse(row.plan_json || '{}');
+      const mp = plan?.mp;
+      if (mp && mp.uploadId) {
+        const ch = await resolveUploadChannel(db, env, row.target_channel_id ? Number(row.target_channel_id) : null).catch(() => null);
+        if (ch?.type === 'r2' && env.R2_BUCKET?.resumeMultipartUpload) {
+          await env.R2_BUCKET.resumeMultipartUpload(mp.storageKey, mp.uploadId).abort().catch(() => {});
+        } else if (ch?.type === 'onedrive') {
+          await abortOneDriveSession({ uploadUrl: mp.uploadId }).catch(() => {});
+        } else if (ch?.type === 'gdrive' || ch?.type === 'gdrive_shared') {
+          await abortGDriveSession({ uploadUrl: mp.uploadId }).catch(() => {});
+        } else if (ch) {
+          await abortS3Multipart({ channel: ch, storageKey: mp.storageKey, uploadId: mp.uploadId }).catch(() => {});
+        }
+      }
+    } catch {}
     await db.prepare('DELETE FROM copy_tasks WHERE id = ?').bind(tid).run();
     return jsonResponse({ ok: true });
   }

@@ -1092,12 +1092,24 @@ async function loadTransfers() {
   }
 }
 
+window.pauseBgCopyTask = async (id) => {
+  try {
+    await api('/api/copy-tasks/' + id, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'pause' }) });
+    toast('已暂停后台复制任务');
+    loadTransfers();
+  } catch (e) { toast(e.message); }
+};
 window.resumeBgCopyTask = async (id) => {
-  try { await api('/api/copy-tasks/' + id + '/step', { method: 'POST' }); toast('已触发后台继续复制'); loadTransfers(); } catch (e) { toast(e.message); }
+  try {
+    await api('/api/copy-tasks/' + id, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ action: 'resume' }) });
+    toast('已继续后台复制任务');
+    loadTransfers();
+  } catch (e) { toast(e.message); }
 };
 
 window.deleteBgCopyTask = async (id) => {
-  try { await api('/api/copy-tasks/' + id, { method: 'DELETE' }); loadTransfers(); } catch (e) { toast(e.message); }
+  if (!confirm('确认删除此后台复制任务？')) return;
+  try { await api('/api/copy-tasks/' + id, { method: 'DELETE' }); toast('已删除任务'); loadTransfers(); } catch (e) { toast(e.message); }
 };
 window.clearFinishedBgCopyTasks = async () => {
   try { await api('/api/copy-tasks?clear=finished', { method: 'DELETE' }); toast('已清理已结束的后台复制任务'); loadTransfers(); } catch (e) { toast(e.message); }
@@ -1114,6 +1126,23 @@ window.discardServerSession = async (id) => {
 window.resumeServerSession = (sid) => {
   const sess = (S.serverSessions || []).find((s) => s.id === sid);
   if (!sess) return;
+  const fp = String(sess.fingerprint || '');
+  if (fp.startsWith('copy:')) {
+    const parts = fp.split(':');
+    const srcFileId = Number(parts[1] || 0);
+    if (!srcFileId) return toast('无法识别源云端文件 ID');
+    const targetChan = (S.channels || []).find((c) => Number(c.id) === Number(sess.channel_id))
+      || { id: sess.channel_id || null, name: sess.channel_type || '目标渠道', type: sess.channel_type || 'r2' };
+    enqueueCopyTasks([{
+      id: srcFileId,
+      original_name: sess.filename,
+      size: Number(sess.size || 0),
+      mime_type: sess.mime_type || '',
+      target_folder_id: sess.folder_id ? Number(sess.folder_id) : null,
+    }], targetChan);
+    toast('已从断点继续云端复制');
+    return;
+  }
   const picker = document.createElement('input');
   picker.type = 'file';
   picker.onchange = () => {
@@ -1170,7 +1199,7 @@ function renderTransfers() {
             const pct = s.size > 0 ? Math.min(99, Math.round((s.uploaded_bytes / s.size) * 100)) : 0;
             return \`<tr>
               <td>
-                <strong>\${esc(s.filename)}</strong>
+                <strong>\${esc(s.filename)}</strong>\${String(s.fingerprint || '').startsWith('copy:') ? ' <span class="badge" style="background:#e0f2fe;color:#0369a1">云端复制</span>' : ''}
                 <div class="bar" style="max-width:280px;margin-top:5px"><span style="width:\${Math.max(pct>0?2:0,pct)}%"></span></div>
                 <div class="muted" style="font-size:11.5px;margin-top:2px">已传 \${fmtSize(s.uploaded_bytes)} / \${fmtSize(s.size)} (\${pct}%)</div>
               </td>
@@ -1220,9 +1249,11 @@ function renderTransfers() {
               ? '<span class="badge badge-on">已完成</span>'
               : t.status === 'running'
                 ? '<span class="badge">后台复制中</span>'
-                : t.status === 'partial'
-                  ? '<span class="badge badge-s3">部分失败</span>'
-                  : '<span class="badge" style="background:#fee2e2;color:#b91c1c">失败</span>';
+                : t.status === 'paused'
+                  ? '<span class="badge badge-s3">已暂停</span>'
+                  : t.status === 'partial'
+                    ? '<span class="badge badge-s3">部分失败</span>'
+                    : '<span class="badge" style="background:#fee2e2;color:#b91c1c">失败</span>';
             return \`<tr>
               <td>
                 <strong>\${esc(t.title)}</strong>
@@ -1233,7 +1264,9 @@ function renderTransfers() {
               <td>
                 <div class="row" style="gap:6px">
                   \${badge}
-                  \${t.status === 'running' ? \`<button class="btn btn-sm btn-ghost" onclick="resumeBgCopyTask(\${t.id})">继续</button>\` : \`<button class="btn btn-sm btn-ghost" onclick="deleteBgCopyTask(\${t.id})">删除</button>\`}
+                  \${t.status === 'running' ? \`<button class="btn btn-sm btn-ghost" onclick="pauseBgCopyTask(\${t.id})">⏸ 暂停</button>\` : ''}
+                  \${t.status === 'paused' ? \`<button class="btn btn-sm" onclick="resumeBgCopyTask(\${t.id})">▶️ 继续</button>\` : ''}
+                  <button class="btn btn-sm btn-danger" onclick="deleteBgCopyTask(\${t.id})">删除</button>
                 </div>
               </td>
             </tr>\`;
