@@ -401,7 +401,7 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
             uploadId = r2Up.uploadId;
           } else if (chType === 'onedrive') {
             const init = await initOneDriveSession({ channel: targetChannel, key: objectName });
-            uploadId = init.uploadUrl;
+            uploadId = init.uploadId || init.uploadUrl;
             storageKey = init.storageKey;
           } else if (chType === 'gdrive' || chType === 'gdrive_shared') {
             const init = await initGDriveSession({ channel: targetChannel, key: objectName, size: totalSize, mimeType: mime });
@@ -1136,16 +1136,20 @@ export async function handleApiRoute(request, env, url, ctx = null) {
 
   // Folders
   if (path === '/api/folders/all' && method === 'GET') {
+    const hiddenIds = await getHiddenChannelIds();
+    const hiddenFolderIds = await getHiddenFolderIds(hiddenIds);
     const { results } = await db
       .prepare('SELECT id, name, parent_id FROM folders ORDER BY name ASC')
       .all();
     return jsonResponse({
       ok: true,
-      folders: (results || []).map((f) => ({
-        id: Number(f.id),
-        name: f.name,
-        parent_id: f.parent_id ? Number(f.parent_id) : null,
-      })),
+      folders: (results || [])
+        .filter((f) => !hiddenFolderIds.has(Number(f.id)))
+        .map((f) => ({
+          id: Number(f.id),
+          name: f.name,
+          parent_id: f.parent_id ? Number(f.parent_id) : null,
+        })),
     });
   }
 
