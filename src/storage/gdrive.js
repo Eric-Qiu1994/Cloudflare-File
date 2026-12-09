@@ -177,9 +177,12 @@ export async function uploadResumablePart({ uploadUrl, partNumber, start, end, t
       }
       lastErr = new Error(`Google Drive chunk upload failed (${res.status}): ${data.error?.message || ''}`);
       const retryable = res.status === 499 || res.status === 408 || res.status === 429 || res.status >= 500;
+      lastErr.retryable = retryable;
       if (!retryable || attempt >= maxAttempts || !rawBytes) throw lastErr;
     } else if (attempt >= maxAttempts || !rawBytes) {
-      throw lastErr || new Error('Google Drive chunk upload network error');
+      const err = lastErr || new Error('Google Drive chunk upload network error');
+      err.retryable = true;
+      throw err;
     }
 
     // Backoff & query Google's committed byte offset before retrying

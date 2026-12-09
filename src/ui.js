@@ -1083,11 +1083,11 @@ async function loadTransfers() {
   clearTimeout(S._bgPollTimer);
   const runningTasks = (S.bgCopyTasks || []).filter((t) => t.status === 'running');
   if (S.view === 'transfers' && runningTasks.length) {
-    // Fallback nudge if a running task hasn't progressed for >12s (e.g. workers.dev self-fetch restriction)
+    // Fallback nudge only if a running task hasn't progressed for >50s (avoids colliding with active chunk uploads)
     const nowMs = Date.now();
     for (const rt of runningTasks) {
       const upd = Date.parse(rt.updated_at || '');
-      if (upd && nowMs - upd > 12000) {
+      if (upd && nowMs - upd > 50000) {
         api('/api/copy-tasks/' + rt.id + '/step', { method: 'POST' }).catch(() => {});
         break;
       }

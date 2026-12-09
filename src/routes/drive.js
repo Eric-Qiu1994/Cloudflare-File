@@ -317,6 +317,20 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
   let failed = Number(task.failed_items || 0);
   let lastErr = String(task.error_msg || '');
 
+  // Prevent overlapping /step invocations from colliding on the same resumable upload URL
+  if (plan.lockUntil && Date.now() < Number(plan.lockUntil)) {
+    return task;
+  }
+  const lockUntil = Date.now() + 45000;
+  const lockNow = nowIso();
+  const lockRes = await db
+    .prepare('UPDATE copy_tasks SET plan_json = ?, updated_at = ? WHERE id = ? AND updated_at = ?')
+    .bind(JSON.stringify({ files, idx, mp, lockUntil }), lockNow, taskId, task.updated_at)
+    .run();
+  if (lockRes.meta && Number(lockRes.meta.changes) === 0) {
+    return db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(taskId).first();
+  }
+
   if (idx >= files.length) {
     const finalStatus = failed > 0 ? (done > 0 ? 'partial' : 'failed') : 'done';
     await db
@@ -426,7 +440,15 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
           }
           mp.nextStart = end + 1;
           mp.partNumber++;
+          mp.retries = 0;
+          lastErr = '';
           chunksProcessed++;
+          const pct = Math.min(99, Math.round((mp.nextStart / Math.max(1, mp.totalSize)) * 100));
+          const curLabel = `${fileRow.original_name} (${(mp.nextStart / 1048576).toFixed(1)}/${(mp.totalSize / 1048576).toFixed(1)} MB · ${pct}%)`;
+          await db
+            .prepare('UPDATE copy_tasks SET current_item = ?, error_msg = ?, plan_json = ?, updated_at = ? WHERE id = ?')
+            .bind(curLabel, '', JSON.stringify({ files, idx, mp, lockUntil: Date.now() + 45000 }), nowIso(), taskId)
+            .run();
         }
 
         if (mp.nextStart >= mp.totalSize) {
@@ -451,6 +473,22 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
         }
       }
     } catch (err) {
+      const isTransient = Boolean(
+        mp &&
+        !err?.expired &&
+        (err?.retryable || /\((499|408|429|5\d\d)\)/.test(err?.message || '')) &&
+        Number(mp.retries || 0) < 10
+      );
+      if (isTransient) {
+        mp.retries = Number(mp.retries || 0) + 1;
+        lastErr = `云端临时波动，自动续传重试 (${mp.retries}/10): ${err?.message || ''}`;
+        await db
+          .prepare('UPDATE copy_tasks SET error_msg = ?, plan_json = ?, updated_at = ? WHERE id = ?')
+          .bind(lastErr.slice(0, 300), JSON.stringify({ files, idx, mp, lockUntil: 0 }), nowIso(), taskId)
+          .run();
+        await new Promise((r) => setTimeout(r, 2000));
+        break;
+      }
       if (mp) {
         if (chType === 'r2' && env.R2_BUCKET?.resumeMultipartUpload) {
           await env.R2_BUCKET.resumeMultipartUpload(mp.storageKey, mp.uploadId).abort().catch(() => {});
@@ -471,7 +509,7 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
 
     await db
       .prepare('UPDATE copy_tasks SET done_items = ?, failed_items = ?, error_msg = ?, plan_json = ?, updated_at = ? WHERE id = ?')
-      .bind(done, failed, lastErr.slice(0, 300), JSON.stringify({ files, idx, mp }), nowIso(), taskId)
+      .bind(done, failed, lastErr.slice(0, 300), JSON.stringify({ files, idx, mp, lockUntil: Date.now() + 45000 }), nowIso(), taskId)
       .run();
   }
 
@@ -483,6 +521,12 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
       .run();
     return db.prepare('SELECT * FROM copy_tasks WHERE id = ?').bind(taskId).first();
   }
+
+  // Release lock before chaining next Worker invocation
+  await db
+    .prepare('UPDATE copy_tasks SET plan_json = ?, updated_at = ? WHERE id = ?')
+    .bind(JSON.stringify({ files, idx, mp, lockUntil: 0 }), nowIso(), taskId)
+    .run();
 
   // More items or chunks remain -> chain a fresh Worker invocation to reset subrequest quota!
   if (ctx && typeof ctx.waitUntil === 'function' && origin) {
