@@ -1151,7 +1151,11 @@ export async function handleApiRoute(request, env, url, ctx = null) {
   // Profile (Personal Center)
   if (path === '/api/profile' && method === 'GET') {
     const myFiles = await db
-      .prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_size FROM files WHERE owner_id = ?')
+      .prepare(
+        `SELECT COUNT(*) AS cnt, COALESCE(SUM(f.size), 0) AS total_size
+         FROM files f LEFT JOIN channels c ON c.id = f.channel_id
+         WHERE f.owner_id = ? AND (c.id IS NULL OR c.enabled = 1)`
+      )
       .bind(user.id)
       .first();
     const myShares = await db
@@ -1294,22 +1298,27 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     }
     const parentId = body?.parent_id ? Number(body.parent_id) || null : null;
     const syncInfo = parentId ? await resolveSyncedFolderInfo(db, parentId) : null;
-    const isSynced = Boolean(syncInfo?.channelId);
+    const hasExplicitChannel = body && Object.prototype.hasOwnProperty.call(body, 'channel_id');
+    const targetChannelId = hasExplicitChannel
+      ? (body.channel_id ? Number(body.channel_id) || null : null)
+      : (syncInfo?.channelId || null);
+    const isSynced = Boolean(targetChannelId);
     const res = await db
       .prepare('INSERT INTO folders (name, parent_id, owner_id, imported, channel_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-      .bind(name, parentId, user.id, isSynced ? 1 : 0, isSynced ? syncInfo.channelId : null, nowIso())
+      .bind(name, parentId, user.id, isSynced ? 1 : 0, targetChannelId, nowIso())
       .run();
     const newId = Number(res.meta?.last_row_id || 0);
     if (isSynced) {
       try {
-        const chRow = await db.prepare('SELECT * FROM channels WHERE id = ?').bind(syncInfo.channelId).first();
+        const chRow = await db.prepare('SELECT * FROM channels WHERE id = ?').bind(targetChannelId).first();
         if (chRow) {
           const channel = parseChannelRow(chRow);
-          await createFolderInChannel({ env, channel, relParts: [...syncInfo.relParts, name] });
+          const relParts = syncInfo && syncInfo.channelId === targetChannelId ? [...syncInfo.relParts, name] : [name];
+          await createFolderInChannel({ env, channel, relParts });
         }
       } catch {}
     }
-    return jsonResponse({ ok: true, id: newId, name, parent_id: parentId }, 201);
+    return jsonResponse({ ok: true, id: newId, name, parent_id: parentId, channel_id: targetChannelId }, 201);
   }
 
   const folderCopyMatch = path.match(/^\/api\/folders\/(\d+)\/copy$/);
@@ -1802,9 +1811,11 @@ export async function handleApiRoute(request, env, url, ctx = null) {
 
     const hiddenFolderIds = await getHiddenFolderIds(hiddenIds);
     const breadcrumbs = await getFolderBreadcrumbs(db, folderId);
+    const curSync = folderId ? await resolveSyncedFolderInfo(db, folderId) : null;
     return jsonResponse({
       ok: true,
       folder_id: folderId,
+      current_channel_id: curSync?.channelId || null,
       breadcrumbs,
       folders: (foldersRes.results || [])
         .map((f) => ({ ...f, id: Number(f.id) }))
@@ -3214,13 +3225,24 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     if (user.role !== 'admin') return jsonResponse({ ok: false, error: '需要管理员权限' }, 403);
 
     if (path === '/api/admin/stats' && method === 'GET') {
-      const filesStat = await db.prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_size FROM files').first();
+      const filesStat = await db
+        .prepare(
+          `SELECT COUNT(*) AS cnt, COALESCE(SUM(f.size), 0) AS total_size
+           FROM files f LEFT JOIN channels c ON c.id = f.channel_id
+           WHERE (c.id IS NULL OR c.enabled = 1)`
+        )
+        .first();
       const usersStat = await db.prepare('SELECT COUNT(*) AS cnt FROM users').first();
       const sharesStat = await db
         .prepare('SELECT COUNT(*) AS cnt, COALESCE(SUM(views), 0) AS views, COALESCE(SUM(downloads), 0) AS downloads FROM shares')
         .first();
       const { results: byChannel } = await db
-        .prepare('SELECT channel_type, COUNT(*) AS cnt, COALESCE(SUM(size), 0) AS total_size FROM files GROUP BY channel_type')
+        .prepare(
+          `SELECT f.channel_type, COUNT(*) AS cnt, COALESCE(SUM(f.size), 0) AS total_size
+           FROM files f LEFT JOIN channels c ON c.id = f.channel_id
+           WHERE (c.id IS NULL OR c.enabled = 1)
+           GROUP BY f.channel_type`
+        )
         .all();
       return jsonResponse({
         ok: true,

@@ -695,6 +695,7 @@ async function loadDrive() {
   if (S.search) qs.set('q', S.search);
   const data = await api('/api/files?' + qs.toString());
   S.breadcrumbs = data.breadcrumbs || [];
+  S.currentFolderChannelId = data.current_channel_id || null;
   S.folders = data.folders || [];
   S.files = data.files || [];
   const validIds = new Set(S.files.map((f) => f.id));
@@ -2123,14 +2124,53 @@ window.toggleDriveSort = (col) => {
   renderDrive();
 };
 window.copyText = (t) => { navigator.clipboard?.writeText(t); toast('已复制到剪贴板'); };
-window.createFolderPrompt = async () => {
-  const name = prompt('请输入新文件夹名称：');
-  if (!name || !name.trim()) return;
-  try {
-    await api('/api/folders', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: name.trim(), parent_id: S.folderId }) });
-    toast('文件夹已创建');
-    loadDrive();
-  } catch (e) { toast(e.message); }
+window.createFolderPrompt = () => {
+  const defaultChId = S.currentFolderChannelId || S.selectedChannelId || '';
+  const chanOpts = ['<option value="">仅在云盘内新建（不绑定存储渠道）</option>'].concat(
+    (S.channels || []).map((c) => \`<option value="\${c.id}" \${String(defaultChId)===String(c.id)?'selected':''}>\${esc(c.name)} [\${c.type.toUpperCase()}]\${c.is_default?' (默认)':''}</option>\`)
+  ).join('');
+  const curPath = ['根目录', ...(S.breadcrumbs || []).map((b) => b.name)].join(' / ');
+  openModal(\`
+    <h3 style="margin:0 0 10px">📁 新建文件夹</h3>
+    <div class="muted" style="margin-bottom:10px">当前位置：\${esc(curPath)}</div>
+    <label>文件夹名称</label>
+    <input id="newFolderName" placeholder="请输入文件夹名称">
+    <label>选择目标存储目录（绑定后将同步在对应网盘/存储中新建目录，且上传至此目录的文件自动同步）</label>
+    <select id="newFolderChannel">\${chanOpts}</select>
+    <div class="row" style="margin-top:16px;justify-content:flex-end">
+      <button class="btn btn-ghost" onclick="closeModal()">取消</button>
+      <button class="btn" id="newFolderSaveBtn">确认新建</button>
+    </div>
+  \`);
+  const inp = $('#newFolderName');
+  if (inp) {
+    inp.focus();
+    inp.onkeydown = (e) => { if (e.key === 'Enter') $('#newFolderSaveBtn')?.click(); };
+  }
+  $('#newFolderSaveBtn').onclick = async () => {
+    const name = ($('#newFolderName')?.value || '').trim();
+    if (!name) return toast('请输入文件夹名称');
+    const chVal = $('#newFolderChannel')?.value || '';
+    const btn = $('#newFolderSaveBtn');
+    btn.disabled = true; btn.textContent = '创建中...';
+    try {
+      await api('/api/folders', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          name,
+          parent_id: S.folderId,
+          channel_id: chVal ? Number(chVal) : null
+        })
+      });
+      closeModal();
+      toast(chVal ? '文件夹已创建并同步到存储渠道' : '文件夹已创建');
+      loadDrive();
+    } catch (e) {
+      toast(e.message);
+      btn.disabled = false; btn.textContent = '确认新建';
+    }
+  };
 };
 window.delFolder = async (id) => {
   if (!confirm('确认永久删除该文件夹及其内部所有子文件夹和文件？此操作不可恢复！')) return;

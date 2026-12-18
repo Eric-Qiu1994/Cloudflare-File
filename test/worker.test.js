@@ -2915,6 +2915,40 @@ describe('Cloudflare-File Worker', () => {
       assert.equal(up.ok, true);
       assert.equal(up.file.channel_id, chan.id);
       assert.ok(ops.some(([t, p]) => t === 'put' && p === '/pan/NewSub/hello.txt'));
+
+      // 5. Creating a root folder with explicit channel_id creates it in remote storage
+      const directDir = await (
+        await worker.fetch(
+          new Request('https://drive.test/api/folders', {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: 'DirectBound', parent_id: null, channel_id: chan.id }),
+          }),
+          env
+        )
+      ).json();
+      assert.equal(directDir.ok, true);
+      assert.equal(directDir.channel_id, chan.id);
+      assert.ok(ops.some(([t, p]) => t === 'mkdir' && p === '/pan/DirectBound'));
+
+      // 6. Disabling a channel excludes its files from /api/profile and /api/admin/stats
+      const profBefore = await (await worker.fetch(new Request('https://drive.test/api/profile', { headers: auth }), env)).json();
+      const statsBefore = await (await worker.fetch(new Request('https://drive.test/api/admin/stats', { headers: auth }), env)).json();
+      assert.ok(profBefore.stats.files >= 1);
+      assert.ok(statsBefore.stats.files >= 1);
+
+      await worker.fetch(
+        new Request(`https://drive.test/api/admin/channels/${chan.id}`, {
+          method: 'PATCH',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ enabled: false }),
+        }),
+        env
+      );
+      const profAfter = await (await worker.fetch(new Request('https://drive.test/api/profile', { headers: auth }), env)).json();
+      const statsAfter = await (await worker.fetch(new Request('https://drive.test/api/admin/stats', { headers: auth }), env)).json();
+      assert.equal(profAfter.stats.files, profBefore.stats.files - 1);
+      assert.equal(statsAfter.stats.files, statsBefore.stats.files - 1);
     } finally {
       globalThis.fetch = origFetch;
     }
