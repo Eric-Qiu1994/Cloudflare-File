@@ -321,6 +321,9 @@ export async function moveFile({ channel, storageKey, meta, fileName, targetRelP
   const curName = idx >= 0 ? storageKey.slice(idx + 1) : fileName;
   const newKey = dstDir ? `${dstDir}/${curName}` : curName;
   if (newKey === storageKey) return null;
+  if (targetRelParts.length) {
+    await createFolder({ channel, relParts: targetRelParts }).catch(() => {});
+  }
   const itemUrl = meta?.itemId
     ? `${graph}/me/drive/items/${encodeURIComponent(meta.itemId)}`
     : `${graph}/me/drive/root:/${encodeGraphPath(storageKey)}`;

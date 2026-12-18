@@ -434,15 +434,42 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
         await db.prepare('DELETE FROM files WHERE id = ?').bind(fileRow.id).run();
       };
 
+      const destSync = entry.destFolderId ? await resolveSyncedFolderInfo(db, entry.destFolderId) : null;
+      const syncDestRel = destSync && Number(destSync.channelId) === Number(targetChannel.id || 0) ? destSync.relParts : null;
+
       if (moveSource && Number(fileRow.channel_id || 0) === Number(targetChannel.id || 0)) {
-        // Already on target storage channel -> instant metadata move
-        await db.prepare('UPDATE files SET folder_id = ? WHERE id = ?').bind(entry.destFolderId, fileRow.id).run();
+        // Already on target storage channel -> move in remote folder if synced, then update D1
+        let nextKey = fileRow.storage_key;
+        let nextMeta = fileRow.storage_meta || '{}';
+        if (syncDestRel) {
+          const moved = await moveFileInChannel({ env, channel: targetChannel, fileRow, targetRelParts: syncDestRel }).catch(() => null);
+          if (moved) {
+            nextKey = moved.storageKey || nextKey;
+            nextMeta = JSON.stringify(moved.meta || {});
+          }
+        }
+        await db
+          .prepare('UPDATE files SET folder_id = ?, storage_key = ?, storage_meta = ?, imported = ? WHERE id = ?')
+          .bind(entry.destFolderId, nextKey, nextMeta, syncDestRel ? 1 : Number(fileRow.imported || 0), fileRow.id)
+          .run();
         done++;
         idx++;
         smallProcessed++;
         mp = null;
       } else if (!useChunked) {
         const copied = await copySingleFileToChannel({ db, env, user: ownerUser, fileRow, targetChannel, targetFolderId: entry.destFolderId });
+        if (copied?.id && syncDestRel) {
+          const newRow = await db.prepare('SELECT * FROM files WHERE id = ?').bind(copied.id).first();
+          if (newRow) {
+            const moved = syncDestRel.length
+              ? await moveFileInChannel({ env, channel: targetChannel, fileRow: newRow, targetRelParts: syncDestRel }).catch(() => null)
+              : null;
+            await db
+              .prepare('UPDATE files SET storage_key = ?, storage_meta = ?, imported = 1 WHERE id = ?')
+              .bind(moved?.storageKey || newRow.storage_key, moved ? JSON.stringify(moved.meta || {}) : (newRow.storage_meta || '{}'), newRow.id)
+              .run();
+          }
+        }
         await cleanupMovedSource(copied?.id || 0);
         done++;
         idx++;
@@ -567,14 +594,26 @@ async function runCopyTaskStep({ db, env, taskId, origin, ctx }) {
           } else if (chType !== 'onedrive' && chType !== 'gdrive' && chType !== 'gdrive_shared') {
             await completeS3Multipart({ channel: targetChannel, storageKey: mp.storageKey, uploadId: mp.uploadId, parts: mp.parts });
           }
-          const finalKey = (chType === 'gdrive' || chType === 'gdrive_shared') && mp.finalItemId ? mp.finalItemId : mp.storageKey;
-          const metaObj = chType === 'onedrive' && mp.finalItemId ? { itemId: mp.finalItemId } : {};
+          let finalKey = (chType === 'gdrive' || chType === 'gdrive_shared') && mp.finalItemId ? mp.finalItemId : mp.storageKey;
+          let metaObj = chType === 'onedrive' && mp.finalItemId ? { itemId: mp.finalItemId } : {};
+          if (syncDestRel?.length) {
+            const moved = await moveFileInChannel({
+              env,
+              channel: targetChannel,
+              fileRow: { original_name: fileRow.original_name, storage_key: finalKey, storage_meta: JSON.stringify(metaObj) },
+              targetRelParts: syncDestRel,
+            }).catch(() => null);
+            if (moved) {
+              finalKey = moved.storageKey || finalKey;
+              metaObj = moved.meta || metaObj;
+            }
+          }
           const insFile = await db
             .prepare(
-              `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+              `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, imported, created_at)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
             )
-            .bind(fileRow.original_name, mp.savedName, mp.totalSize, mp.mime, entry.destFolderId, ownerUser.id, targetChannel.id, targetChannel.type, finalKey, JSON.stringify(metaObj), nowIso())
+            .bind(fileRow.original_name, mp.savedName, mp.totalSize, mp.mime, entry.destFolderId, ownerUser.id, targetChannel.id, targetChannel.type, finalKey, JSON.stringify(metaObj), syncDestRel ? 1 : 0, nowIso())
             .run();
           await cleanupMovedSource(Number(insFile.meta?.last_row_id || 0));
           done++;
@@ -3071,7 +3110,10 @@ export async function handleApiRoute(request, env, url, ctx = null) {
       let curStorageMeta = row.storage_meta || '{}';
       const prevFolderId = row.folder_id ? Number(row.folder_id) : null;
       const nextFidNum = nextFolderId ? Number(nextFolderId) : null;
-      const needRemoteSync = Number(row.imported) === 1;
+      const nextSync = nextFidNum ? await resolveSyncedFolderInfo(db, nextFidNum) : null;
+      const movingIntoSameChanSyncDir = Boolean(nextSync && Number(row.channel_id || 0) === Number(nextSync.channelId));
+      const needRemoteSync = Number(row.imported) === 1 || movingIntoSameChanSyncDir;
+      let nextImported = movingIntoSameChanSyncDir ? 1 : Number(row.imported || 0);
       if (needRemoteSync && (nextOrigName !== row.original_name || nextFidNum !== prevFolderId)) {
         const channel = await resolveFileChannel(db, env, row).catch(() => null);
         if (channel) {
@@ -3085,7 +3127,7 @@ export async function handleApiRoute(request, env, url, ctx = null) {
             }
           }
           if (nextFidNum !== prevFolderId) {
-            const targetRelParts = await getSyncedRelParts(db, nextFidNum);
+            const targetRelParts = movingIntoSameChanSyncDir ? nextSync.relParts : await getSyncedRelParts(db, nextFidNum);
             const moved = await moveFileInChannel({ env, channel, fileRow: workingRow, targetRelParts }).catch(() => null);
             if (moved) {
               curStorageKey = moved.storageKey || curStorageKey;
@@ -3095,8 +3137,8 @@ export async function handleApiRoute(request, env, url, ctx = null) {
         }
       }
       await db
-        .prepare('UPDATE files SET original_name = ?, folder_id = ?, direct_enabled = ?, storage_key = ?, storage_meta = ? WHERE id = ?')
-        .bind(nextOrigName, nextFolderId, nextDirect, curStorageKey, curStorageMeta, id)
+        .prepare('UPDATE files SET original_name = ?, folder_id = ?, direct_enabled = ?, storage_key = ?, storage_meta = ?, imported = ? WHERE id = ?')
+        .bind(nextOrigName, nextFolderId, nextDirect, curStorageKey, curStorageMeta, nextImported, id)
         .run();
       return jsonResponse({
         ok: true,

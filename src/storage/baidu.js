@@ -251,6 +251,9 @@ export async function moveFile({ channel, storageKey, meta, fileName, targetRelP
   const srcDir = idx > 0 ? meta.path.slice(0, idx) : '/';
   const curName = meta.path.slice(idx + 1) || fileName;
   if (srcDir === dstDir) return null;
+  if (targetRelParts.length) {
+    await createFolder({ channel, relParts: targetRelParts }).catch(() => {});
+  }
   const res = await fetch(`${PAN_API}/file?method=filemanager&access_token=${encodeURIComponent(token)}&opera=move`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
