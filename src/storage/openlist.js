@@ -212,3 +212,21 @@ export async function moveFile({ channel, storageKey, meta, targetRelParts = [] 
   if (!res.ok || data.code !== 200) throw new Error(`OpenList 移动失败: ${data.message || res.status}`);
   return { storageKey: dstDir === '/' ? `/${curName}` : `${dstDir}/${curName}`, meta };
 }
+
+export async function createFolder({ channel, relParts = [] }) {
+  const cfg = channel.config;
+  const base = getBase(cfg);
+  if (!base || !relParts.length) return null;
+  const token = await getToken(cfg);
+  let acc = [];
+  for (const part of relParts) {
+    acc.push(part);
+    const dirPath = buildRemotePath(cfg, acc.join('/')).replace(/\/+$/, '') || '/';
+    await fetch(`${base}/api/fs/mkdir`, {
+      method: 'POST',
+      headers: { Authorization: token, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ path: dirPath }),
+    }).catch(() => {});
+  }
+  return { ok: true };
+}

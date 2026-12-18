@@ -153,6 +153,7 @@ export async function ensureInitialized(env) {
     'ALTER TABLE files ADD COLUMN direct_enabled INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE files ADD COLUMN imported INTEGER NOT NULL DEFAULT 0',
     'ALTER TABLE folders ADD COLUMN imported INTEGER NOT NULL DEFAULT 0',
+    'ALTER TABLE folders ADD COLUMN channel_id INTEGER',
     'ALTER TABLE shares ADD COLUMN folder_id INTEGER',
     "ALTER TABLE copy_tasks ADD COLUMN plan_json TEXT NOT NULL DEFAULT ''",
   ]) {

@@ -167,3 +167,11 @@ export async function moveFileInChannel({ env, channel, fileRow, targetRelParts 
     targetRelParts,
   });
 }
+
+export async function createFolderInChannel({ env, channel, relParts = [] }) {
+  const adapter = ADAPTERS[channel?.type];
+  if (!adapter || typeof adapter.createFolder !== 'function') return null;
+  const cleanParts = (relParts || []).map((p) => String(p || '').trim()).filter(Boolean);
+  if (!cleanParts.length) return null;
+  return adapter.createFolder({ env, channel, relParts: cleanParts });
+}

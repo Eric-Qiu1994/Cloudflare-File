@@ -2797,4 +2797,126 @@ describe('Cloudflare-File Worker', () => {
     const dlText = await (await worker.fetch(new Request(`https://drive.test/api/files/${movedFiles.files[0].id}/download`, { headers: auth }), env)).text();
     assert.equal(dlText, 'MOVE-ME-DATA');
   });
+
+  it('prunes remotely deleted files on sync and mirrors new folders & uploads inside synced folders to remote storage', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    const chan = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: 'OLFullSync', type: 'openlist', config: { url: 'https://ol-full.mock', mountPath: '/pan', token: 'tok' } }),
+        }),
+        env
+      )
+    ).json();
+    const mountDir = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/folders', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: '网盘挂载' }),
+        }),
+        env
+      )
+    ).json();
+
+    let remoteHasOld = true;
+    const ops = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u === 'https://ol-full.mock/api/fs/list') {
+        const body = JSON.parse(init.body || '{}');
+        if (body.path === '/pan') {
+          return new Response(JSON.stringify({
+            code: 200,
+            data: { content: remoteHasOld ? [{ name: 'olddir', is_dir: true, size: 0 }] : [] },
+          }));
+        }
+        if (body.path === '/pan/olddir') {
+          return new Response(JSON.stringify({
+            code: 200,
+            data: { content: remoteHasOld ? [{ name: 'old.txt', is_dir: false, size: 5 }] : [] },
+          }));
+        }
+      }
+      if (u === 'https://ol-full.mock/api/fs/mkdir') {
+        ops.push(['mkdir', JSON.parse(init.body || '{}').path]);
+        return new Response(JSON.stringify({ code: 200 }));
+      }
+      if (u === 'https://ol-full.mock/api/fs/put') {
+        ops.push(['put', decodeURIComponent(init.headers?.['File-Path'] || '')]);
+        return new Response(JSON.stringify({ code: 200 }));
+      }
+      throw new Error(`Unexpected OL full sync fetch: ${u}`);
+    };
+    try {
+      // 1. Initial sync imports /pan/olddir/old.txt
+      const s1 = await (
+        await worker.fetch(
+          new Request(`https://drive.test/api/admin/channels/${chan.id}/sync`, {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ folder_id: mountDir.id }),
+          }),
+          env
+        )
+      ).json();
+      assert.equal(s1.imported_files, 1);
+
+      // 2. Remote deletes old.txt -> re-sync prunes DB file and empty imported folder
+      remoteHasOld = false;
+      const s2 = await (
+        await worker.fetch(
+          new Request(`https://drive.test/api/admin/channels/${chan.id}/sync`, {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ folder_id: mountDir.id }),
+          }),
+          env
+        )
+      ).json();
+      assert.equal(s2.pruned_files, 1);
+      assert.equal(s2.pruned_folders, 1);
+
+      // 3. Creating a folder inside mountDir creates /pan/NewSub in remote storage
+      const newSub = await (
+        await worker.fetch(
+          new Request('https://drive.test/api/folders', {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: 'NewSub', parent_id: mountDir.id }),
+          }),
+          env
+        )
+      ).json();
+      assert.equal(newSub.ok, true);
+      assert.ok(ops.some(([t, p]) => t === 'mkdir' && p === '/pan/NewSub'));
+
+      // 4. Uploading a file into NewSub uploads directly to /pan/NewSub/hello.txt
+      const fd = new FormData();
+      fd.append('file', new File(['SYNC-UP'], 'hello.txt', { type: 'text/plain' }));
+      fd.append('folder_id', String(newSub.id));
+      const up = await (
+        await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd }), env)
+      ).json();
+      assert.equal(up.ok, true);
+      assert.equal(up.file.channel_id, chan.id);
+      assert.ok(ops.some(([t, p]) => t === 'put' && p === '/pan/NewSub/hello.txt'));
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

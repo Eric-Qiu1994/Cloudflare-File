@@ -3949,7 +3949,7 @@ window.openSyncChannelModal = async (id, name, type) => {
           body: JSON.stringify({ folder_id: fv ? Number(fv) : null })
         });
         closeModal();
-        toast(\`同步完成：新增 \${r.imported_files} 个文件、\${r.created_folders} 个目录，跳过 \${r.skipped_files} 个\`);
+        toast(\`同步完成：新增 \${r.imported_files} 个文件、\${r.created_folders} 个目录，跳过 \${r.skipped_files} 个\${r.pruned_files ? \`，清理远端已删 \${r.pruned_files} 个\` : ''}\`);
         loadProfile();
       } catch (e) {
         if (msgEl) msgEl.textContent = '同步失败：' + e.message;

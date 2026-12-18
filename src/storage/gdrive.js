@@ -373,3 +373,32 @@ export async function moveFile({ channel, storageKey, meta, targetRelParts = [] 
   if (!mvRes.ok) throw new Error(`Google Drive 移动失败 (${mvRes.status})`);
   return { storageKey, meta };
 }
+
+export async function createFolder({ channel, relParts = [] }) {
+  const cfg = channel.config;
+  if (!cfg.refreshToken || !relParts.length) return null;
+  const token = await getAccessToken(cfg);
+  let parentId = String(cfg.folderId || cfg.driveId || 'root').trim() || 'root';
+  for (const part of relParts) {
+    if (!part) continue;
+    const q = `'${parentId.replace(/'/g, "\\'")}' in parents and name='${part.replace(/'/g, "\\'")}' and mimeType='application/vnd.google-apps.folder' and trashed=false`;
+    const listRes = await fetch(
+      `https://www.googleapis.com/drive/v3/files?q=${encodeURIComponent(q)}&supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id)`,
+      { headers: { Authorization: `Bearer ${token}` } }
+    );
+    const listData = await listRes.json().catch(() => ({}));
+    if (listData.files?.[0]?.id) {
+      parentId = listData.files[0].id;
+      continue;
+    }
+    const mkRes = await fetch('https://www.googleapis.com/drive/v3/files?supportsAllDrives=true&fields=id', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: part, mimeType: 'application/vnd.google-apps.folder', parents: [parentId] }),
+    });
+    const mkData = await mkRes.json().catch(() => ({}));
+    if (!mkRes.ok || !mkData.id) throw new Error(`Google Drive 创建目录失败 (${mkRes.status})`);
+    parentId = mkData.id;
+  }
+  return { ok: true, id: parentId };
+}

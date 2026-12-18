@@ -175,3 +175,14 @@ export async function moveFile({ channel, storageKey, meta, fileName, targetRelP
   if (!res.ok && res.status !== 201 && res.status !== 204) throw new Error(`WebDAV 移动失败 (${res.status})`);
   return { storageKey: newKey, meta };
 }
+
+export async function createFolder({ channel, relParts = [] }) {
+  const cfg = channel.config;
+  if (!cfg.url || !relParts.length) return null;
+  let acc = '';
+  for (const part of relParts) {
+    acc = acc ? `${acc}/${part}` : part;
+    await fetch(targetUrl(cfg, acc) + '/', { method: 'MKCOL', headers: authHeader(cfg) }).catch(() => {});
+  }
+  return { ok: true };
+}

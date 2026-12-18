@@ -170,3 +170,18 @@ export async function moveFile({ channel, storageKey, meta, fileName, targetRelP
   if (!res.ok) throw new Error(`Yandex 移动失败 (${res.status})`);
   return { storageKey: newPath, meta };
 }
+
+export async function createFolder({ channel, relParts = [] }) {
+  const cfg = channel.config;
+  if (!cfg.token || !relParts.length) return null;
+  const acc = [];
+  for (const part of relParts) {
+    acc.push(part);
+    const dirPath = buildDiskPath(cfg, acc.join('/'));
+    await fetch(`${API_BASE}/resources?path=${encodeURIComponent(dirPath)}`, {
+      method: 'PUT',
+      headers: authHeaders(cfg),
+    }).catch(() => {});
+  }
+  return { ok: true };
+}

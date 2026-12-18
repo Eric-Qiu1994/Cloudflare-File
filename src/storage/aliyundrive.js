@@ -228,3 +228,34 @@ export async function moveFile({ channel, storageKey, meta, targetRelParts = [] 
   if (!mvRes.ok) throw new Error(`阿里云盘移动失败 (${mvRes.status}): ${mvData.message || ''}`);
   return { storageKey, meta: { ...(meta || {}), driveId } };
 }
+
+export async function createFolder({ channel, relParts = [] }) {
+  const cfg = channel.config;
+  if (!cfg.refreshToken || !relParts.length) return null;
+  const token = await getAccessToken(cfg);
+  const driveId = await getDriveId(token, cfg);
+  let parentId = String(cfg.rootFolderId || 'root').trim() || 'root';
+  for (const part of relParts) {
+    if (!part) continue;
+    const listRes = await fetch(`${API_BASE}/adrive/v1.0/openFile/list`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ drive_id: driveId, parent_file_id: parentId, limit: 100 }),
+    });
+    const listData = await listRes.json().catch(() => ({}));
+    const existing = (listData.items || []).find((x) => x.type === 'folder' && x.name === part);
+    if (existing?.file_id) {
+      parentId = existing.file_id;
+      continue;
+    }
+    const mkRes = await fetch(`${API_BASE}/adrive/v1.0/openFile/create`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ drive_id: driveId, parent_file_id: parentId, name: part, type: 'folder', check_name_mode: 'refuse' }),
+    });
+    const mkData = await mkRes.json().catch(() => ({}));
+    if (!mkRes.ok || !mkData.file_id) throw new Error(`阿里云盘创建目录失败 (${mkRes.status}): ${mkData.message || ''}`);
+    parentId = mkData.file_id;
+  }
+  return { ok: true, fileId: parentId };
+}

@@ -272,3 +272,34 @@ export async function moveFile({ channel, storageKey, meta, targetRelParts = [] 
   }
   return { storageKey, meta };
 }
+
+export async function createFolder({ channel, relParts = [] }) {
+  const cfg = channel.config;
+  if (!cfg.cookie || !relParts.length) return null;
+  let pdir = String(cfg.rootFolderId || '0').trim() || '0';
+  const hdrs = { ...quarkHeaders(cfg), 'Content-Type': 'application/json' };
+  for (const part of relParts) {
+    if (!part) continue;
+    const listRes = await fetch(
+      `${API_BASE}/file/sort?pr=ucpro&fr=pc&pdir_fid=${encodeURIComponent(pdir)}&_page=1&_size=200`,
+      { headers: quarkHeaders(cfg) }
+    );
+    const listData = await listRes.json().catch(() => ({}));
+    const existing = (listData.data?.list || []).find((x) => x.dir && x.file_name === part);
+    if (existing?.fid) {
+      pdir = existing.fid;
+      continue;
+    }
+    const mkRes = await fetch(`${API_BASE}/file?pr=ucpro&fr=pc&uc_param_str=`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({ pdir_fid: pdir, file_name: part, dir_init_lock: false, dir_path: '' }),
+    });
+    const mkData = await mkRes.json().catch(() => ({}));
+    if (!mkRes.ok || !mkData.data?.fid) {
+      throw new Error(`夸克网盘创建目录失败 (${mkRes.status}): ${mkData.message || ''}`);
+    }
+    pdir = mkData.data.fid;
+  }
+  return { ok: true, fid: pdir };
+}

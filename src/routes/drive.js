@@ -20,6 +20,7 @@ import {
 } from '../storage/s3.js';
 import {
   SUPPORTED_CHANNEL_TYPES,
+  createFolderInChannel,
   downloadFromChannel,
   listChannelFiles,
   moveFileInChannel,
@@ -134,7 +135,7 @@ async function getSyncedRelParts(db, folderId) {
   let cur = Number(folderId);
   let guard = 0;
   while (cur && guard++ < 30) {
-    const f = await db.prepare('SELECT id, name, parent_id, imported FROM folders WHERE id = ?').bind(cur).first();
+    const f = await db.prepare('SELECT id, name, parent_id, imported, channel_id FROM folders WHERE id = ?').bind(cur).first();
     if (!f) break;
     chain.unshift(f);
     cur = f.parent_id ? Number(f.parent_id) : 0;
@@ -142,6 +143,43 @@ async function getSyncedRelParts(db, folderId) {
   const idx = chain.findIndex((f) => Number(f.imported) === 1);
   return idx >= 0 ? chain.slice(idx).map((f) => f.name) : [];
 }
+
+async function resolveSyncedFolderInfo(db, folderId) {
+  if (!folderId) return null;
+  const chain = [];
+  let cur = Number(folderId);
+  let guard = 0;
+  while (cur && guard++ < 30) {
+    const f = await db.prepare('SELECT id, name, parent_id, imported, channel_id FROM folders WHERE id = ?').bind(cur).first();
+    if (!f) break;
+    chain.unshift(f);
+    cur = f.parent_id ? Number(f.parent_id) : 0;
+  }
+  if (!chain.length) return null;
+  let channelId = 0;
+  for (let i = chain.length - 1; i >= 0; i--) {
+    if (chain[i].channel_id) {
+      channelId = Number(chain[i].channel_id);
+      break;
+    }
+  }
+  if (!channelId) {
+    // Fallback for folders synced prior to channel_id column
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const sample = await db.prepare('SELECT channel_id FROM files WHERE folder_id = ? AND imported = 1 AND channel_id IS NOT NULL LIMIT 1').bind(chain[i].id).first();
+      if (sample?.channel_id) {
+        channelId = Number(sample.channel_id);
+        break;
+      }
+    }
+  }
+  if (!channelId) return null;
+  const impIdx = chain.findIndex((f) => Number(f.imported) === 1);
+  const relParts = impIdx >= 0 ? chain.slice(impIdx).map((f) => f.name) : [];
+  return { channelId, relParts };
+}
+
+const ID_BASED_SYNC_CHANNELS = new Set(['quark', 'aliyundrive', 'gdrive', 'gdrive_shared']);
 
 async function buildZipDownloadResponse({ db, env, user, folderIds = [], fileIds = [], zipName = 'download.zip' }) {
   const entries = [];
@@ -1255,11 +1293,23 @@ export async function handleApiRoute(request, env, url, ctx = null) {
       return jsonResponse({ ok: false, error: '文件夹名称不合法' }, 400);
     }
     const parentId = body?.parent_id ? Number(body.parent_id) || null : null;
+    const syncInfo = parentId ? await resolveSyncedFolderInfo(db, parentId) : null;
+    const isSynced = Boolean(syncInfo?.channelId);
     const res = await db
-      .prepare('INSERT INTO folders (name, parent_id, owner_id, created_at) VALUES (?, ?, ?, ?)')
-      .bind(name, parentId, user.id, nowIso())
+      .prepare('INSERT INTO folders (name, parent_id, owner_id, imported, channel_id, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .bind(name, parentId, user.id, isSynced ? 1 : 0, isSynced ? syncInfo.channelId : null, nowIso())
       .run();
-    return jsonResponse({ ok: true, id: Number(res.meta?.last_row_id || 0), name, parent_id: parentId }, 201);
+    const newId = Number(res.meta?.last_row_id || 0);
+    if (isSynced) {
+      try {
+        const chRow = await db.prepare('SELECT * FROM channels WHERE id = ?').bind(syncInfo.channelId).first();
+        if (chRow) {
+          const channel = parseChannelRow(chRow);
+          await createFolderInChannel({ env, channel, relParts: [...syncInfo.relParts, name] });
+        }
+      } catch {}
+    }
+    return jsonResponse({ ok: true, id: newId, name, parent_id: parentId }, 201);
   }
 
   const folderCopyMatch = path.match(/^\/api\/folders\/(\d+)\/copy$/);
@@ -1788,7 +1838,10 @@ export async function handleApiRoute(request, env, url, ctx = null) {
       return jsonResponse({ ok: false, error: `文件大小超过上限 ${maxMb} MB` }, 413);
     }
     const folderId = body?.folder_id ? Number(body.folder_id) || null : null;
-    const channelId = body?.channel_id ? Number(body.channel_id) : null;
+    const syncInfo = folderId ? await resolveSyncedFolderInfo(db, folderId) : null;
+    const reqChanId = body?.channel_id ? Number(body.channel_id) : null;
+    const useSyncDir = Boolean(syncInfo?.channelId && (!reqChanId || reqChanId === syncInfo.channelId));
+    const channelId = useSyncDir ? syncInfo.channelId : reqChanId;
     let channel;
     try {
       channel = await resolveUploadChannel(db, env, channelId);
@@ -1796,21 +1849,33 @@ export async function handleApiRoute(request, env, url, ctx = null) {
       return jsonResponse({ ok: false, error: err.message }, 400);
     }
     const savedName = generateSavedName(origName);
-    const objectName = chooseObjectName(channel, origName, savedName);
+    const baseObjName = useSyncDir ? origName : chooseObjectName(channel, origName, savedName);
+    const objectName = useSyncDir && syncInfo.relParts.length && !ID_BASED_SYNC_CHANNELS.has(channel.type)
+      ? [...syncInfo.relParts, origName].join('/')
+      : baseObjName;
     const mime = guessMimeType(origName, 'text/plain; charset=utf-8');
     let stored;
     try {
       stored = await uploadToChannel({ env, channel, key: objectName, bytes, filename: origName, mimeType: mime });
+      if (useSyncDir && syncInfo.relParts.length && ID_BASED_SYNC_CHANNELS.has(channel.type)) {
+        const moved = await moveFileInChannel({
+          env,
+          channel,
+          fileRow: { original_name: origName, storage_key: stored.storageKey, storage_meta: JSON.stringify(stored.meta || {}) },
+          targetRelParts: syncInfo.relParts,
+        }).catch(() => null);
+        if (moved) stored = { storageKey: moved.storageKey || stored.storageKey, meta: moved.meta || stored.meta };
+      }
     } catch (err) {
       return jsonResponse({ ok: false, error: err.message || '写入存储渠道失败' }, 502);
     }
     const now = nowIso();
     const res = await db
       .prepare(
-        `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, imported, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
-      .bind(origName, savedName, bytes.byteLength, mime, folderId, user.id, channel.id, channel.type, stored.storageKey, JSON.stringify(stored.meta || {}), now)
+      .bind(origName, savedName, bytes.byteLength, mime, folderId, user.id, channel.id, channel.type, stored.storageKey, JSON.stringify(stored.meta || {}), useSyncDir ? 1 : 0, now)
       .run();
     const id = Number(res.meta?.last_row_id || 0);
     return jsonResponse({
@@ -2630,20 +2695,35 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     const folderId = folderIdRaw ? Number(folderIdRaw) || null : null;
     const channelIdRaw = formData.get('channel_id');
     const overwriteId = Number(formData.get('overwrite_file_id') || 0) || 0;
+    const syncInfo = folderId ? await resolveSyncedFolderInfo(db, folderId) : null;
+    const reqChanId = channelIdRaw ? Number(channelIdRaw) : null;
+    const useSyncDir = Boolean(syncInfo?.channelId && (!reqChanId || reqChanId === syncInfo.channelId));
 
     let channel;
     try {
-      channel = await resolveUploadChannel(db, env, channelIdRaw ? Number(channelIdRaw) : null);
+      channel = await resolveUploadChannel(db, env, useSyncDir ? syncInfo.channelId : reqChanId);
     } catch (err) {
       return jsonResponse({ ok: false, error: err.message }, 400);
     }
 
     const savedName = generateSavedName(origName);
-    const objectName = chooseObjectName(channel, origName, savedName);
+    const baseObjName = useSyncDir ? origName : chooseObjectName(channel, origName, savedName);
+    const objectName = useSyncDir && syncInfo.relParts.length && !ID_BASED_SYNC_CHANNELS.has(channel.type)
+      ? [...syncInfo.relParts, origName].join('/')
+      : baseObjName;
     const mime = guessMimeType(origName, uploaded.type);
     let stored;
     try {
       stored = await uploadToChannel({ env, channel, key: objectName, bytes, filename: origName, mimeType: mime });
+      if (useSyncDir && syncInfo.relParts.length && ID_BASED_SYNC_CHANNELS.has(channel.type)) {
+        const moved = await moveFileInChannel({
+          env,
+          channel,
+          fileRow: { original_name: origName, storage_key: stored.storageKey, storage_meta: JSON.stringify(stored.meta || {}) },
+          targetRelParts: syncInfo.relParts,
+        }).catch(() => null);
+        if (moved) stored = { storageKey: moved.storageKey || stored.storageKey, meta: moved.meta || stored.meta };
+      }
     } catch (err) {
       return jsonResponse({ ok: false, error: err.message || '上传到存储渠道失败' }, 502);
     }
@@ -2684,8 +2764,8 @@ export async function handleApiRoute(request, env, url, ctx = null) {
 
     const res = await db
       .prepare(
-        `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO files (original_name, saved_name, size, mime_type, folder_id, owner_id, channel_id, channel_type, storage_key, storage_meta, imported, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .bind(
         origName,
@@ -2698,6 +2778,7 @@ export async function handleApiRoute(request, env, url, ctx = null) {
         channel.type,
         stored.storageKey,
         JSON.stringify(stored.meta || {}),
+        useSyncDir ? 1 : 0,
         now
       )
       .run();
@@ -3369,22 +3450,62 @@ export async function handleApiRoute(request, env, url, ctx = null) {
       const body = await readJson(request);
       const targetFolderId = body?.folder_id ? Number(body.folder_id) || null : null;
       if (targetFolderId) {
-        const tf = await db.prepare('SELECT id FROM folders WHERE id = ?').bind(targetFolderId).first();
+        const tf = await db.prepare('SELECT id, channel_id FROM folders WHERE id = ?').bind(targetFolderId).first();
         if (!tf) return jsonResponse({ ok: false, error: '目标文件夹不存在' }, 404);
+        if (!tf.channel_id) {
+          await db.prepare('UPDATE folders SET channel_id = ? WHERE id = ?').bind(cid, targetFolderId).run();
+        }
       }
 
+      const maxScan = 1000;
       let remoteEntries;
       try {
-        remoteEntries = await listChannelFiles({ env, channel, maxItems: 1000 });
+        remoteEntries = await listChannelFiles({ env, channel, maxItems: maxScan });
       } catch (err) {
         return jsonResponse({ ok: false, error: err.message || '扫描存储渠道失败' }, 400);
       }
 
+      const remoteKeySet = new Set((remoteEntries || []).map((e) => String(e?.storageKey || '')).filter(Boolean));
       const { results: existingRows } = await db
-        .prepare('SELECT storage_key FROM files WHERE channel_id = ?')
+        .prepare('SELECT id, storage_key FROM files WHERE channel_id = ?')
         .bind(cid)
         .all();
-      const existingKeys = new Set((existingRows || []).map((r) => String(r.storage_key || '')));
+
+      // Prune files that were deleted directly in the remote storage channel (only when full scan completed under maxScan)
+      let prunedFiles = 0;
+      let prunedFolders = 0;
+      const existingKeys = new Set();
+      const canPrune = (remoteEntries || []).length < maxScan;
+      for (const r of existingRows || []) {
+        const sk = String(r.storage_key || '');
+        if (canPrune && sk && !remoteKeySet.has(sk)) {
+          await db.prepare('DELETE FROM shares WHERE file_id = ?').bind(Number(r.id)).run();
+          await db.prepare('DELETE FROM files WHERE id = ?').bind(Number(r.id)).run();
+          prunedFiles++;
+        } else if (sk) {
+          existingKeys.add(sk);
+        }
+      }
+      if (prunedFiles > 0) {
+        for (let pass = 0; pass < 30; pass++) {
+          const { results: emptyImp } = await db
+            .prepare(
+              `SELECT fo.id FROM folders fo
+               WHERE fo.imported = 1
+                 AND (fo.channel_id = ? OR fo.channel_id IS NULL)
+                 AND NOT EXISTS (SELECT 1 FROM files fi WHERE fi.folder_id = fo.id)
+                 AND NOT EXISTS (SELECT 1 FROM folders ch WHERE ch.parent_id = fo.id)`
+            )
+            .bind(cid)
+            .all();
+          if (!emptyImp || emptyImp.length === 0) break;
+          for (const ef of emptyImp) {
+            await db.prepare('DELETE FROM shares WHERE folder_id = ?').bind(Number(ef.id)).run();
+            await db.prepare('DELETE FROM folders WHERE id = ?').bind(Number(ef.id)).run();
+            prunedFolders++;
+          }
+        }
+      }
 
       const { results: allFolders } = await db.prepare('SELECT id, name, parent_id FROM folders').all();
       const folderMap = new Map();
@@ -3404,8 +3525,8 @@ export async function handleApiRoute(request, env, url, ctx = null) {
             continue;
           }
           const ins = await db
-            .prepare('INSERT INTO folders (name, parent_id, owner_id, imported, created_at) VALUES (?, ?, ?, 1, ?)')
-            .bind(part, parentId, user.id, nowIso())
+            .prepare('INSERT INTO folders (name, parent_id, owner_id, imported, channel_id, created_at) VALUES (?, ?, ?, 1, ?, ?)')
+            .bind(part, parentId, user.id, cid, nowIso())
             .run();
           const newFid = Number(ins.meta?.last_row_id || 0);
           folderMap.set(mapKey, newFid);
@@ -3471,6 +3592,8 @@ export async function handleApiRoute(request, env, url, ctx = null) {
         imported_files: importedFiles,
         skipped_files: skippedFiles,
         created_folders: createdFolders,
+        pruned_files: prunedFiles,
+        pruned_folders: prunedFolders,
       });
     }
 

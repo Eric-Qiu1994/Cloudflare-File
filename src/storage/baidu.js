@@ -265,3 +265,20 @@ export async function moveFile({ channel, storageKey, meta, fileName, targetRelP
   }
   return { storageKey, meta: { ...(meta || {}), path: dstDir === '/' ? `/${curName}` : `${dstDir}/${curName}` } };
 }
+
+export async function createFolder({ channel, relParts = [] }) {
+  const cfg = channel.config;
+  if (!relParts.length) return null;
+  const token = await getAccessToken(cfg);
+  const acc = [];
+  for (const part of relParts) {
+    acc.push(part);
+    const dirPath = buildRemotePath(cfg, acc.join('/')).replace(/\/+$/, '');
+    await fetch(`${PAN_API}/file?method=create&access_token=${encodeURIComponent(token)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ path: dirPath, isdir: '1', rtype: '0' }),
+    }).catch(() => {});
+  }
+  return { ok: true };
+}

@@ -334,3 +334,24 @@ export async function moveFile({ channel, storageKey, meta, fileName, targetRelP
   if (!res.ok) throw new Error(`OneDrive 移动失败 (${res.status}): ${data.error?.message || ''}`);
   return { storageKey: newKey, meta: { ...(meta || {}), itemId: data.id || meta?.itemId || '' } };
 }
+
+export async function createFolder({ channel, relParts = [] }) {
+  const cfg = channel.config;
+  if (!cfg.refreshToken || !relParts.length) return null;
+  const token = await getAccessToken(cfg);
+  const { graph } = endpoints(cfg);
+  const acc = [];
+  for (const part of relParts) {
+    const parentPath = fullPath(cfg, acc.join('/'));
+    const childrenUrl = parentPath
+      ? `${graph}/me/drive/root:/${encodeGraphPath(parentPath)}:/children`
+      : `${graph}/me/drive/root/children`;
+    await fetch(childrenUrl, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: part, folder: {}, '@microsoft.graph.conflictBehavior': 'fail' }),
+    }).catch(() => {});
+    acc.push(part);
+  }
+  return { ok: true };
+}
