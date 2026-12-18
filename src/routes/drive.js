@@ -1697,12 +1697,15 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     }
     await db.prepare('UPDATE folders SET name = ?, parent_id = ? WHERE id = ?').bind(nextName, nextParentId, id).run();
     if (nextName !== folder.name || nextParentId !== (folder.parent_id ? Number(folder.parent_id) : null)) {
-      const { results: allFolders } = await db.prepare('SELECT id, parent_id FROM folders').all();
+      const { results: allFolders } = await db.prepare('SELECT id, name, parent_id, imported, channel_id FROM folders').all();
+      const folderById = new Map();
       const childrenByParent = new Map();
       for (const fo of allFolders || []) {
+        const fidNum = Number(fo.id);
+        folderById.set(fidNum, { ...fo, id: fidNum, parent_id: fo.parent_id ? Number(fo.parent_id) : null });
         const pid = fo.parent_id ? Number(fo.parent_id) : 0;
         if (!childrenByParent.has(pid)) childrenByParent.set(pid, []);
-        childrenByParent.get(pid).push(Number(fo.id));
+        childrenByParent.get(pid).push(fidNum);
       }
       const subIds = [];
       const seen = new Set([id]);
@@ -1714,27 +1717,60 @@ export async function handleApiRoute(request, env, url, ctx = null) {
           if (!seen.has(ch)) { seen.add(ch); q.push(ch); }
         }
       }
-      const relCache = new Map();
-      for (const fid of subIds) {
-        const { results: subFiles } = await db.prepare('SELECT * FROM files WHERE folder_id = ? AND imported = 1').bind(fid).all();
-        if (!subFiles?.length) continue;
-        let targetRelParts = relCache.get(fid);
-        if (!targetRelParts) {
-          targetRelParts = await getSyncedRelParts(db, fid);
-          relCache.set(fid, targetRelParts);
+      // Always preserve the moved folder's own name (never collapse to remote root [] when moving to root)
+      const parentRel = nextParentId ? await getSyncedRelParts(db, nextParentId) : [];
+      const baseRel = [...parentRel, nextName];
+      const relForSub = (fid) => {
+        const suffix = [];
+        let cur = fid;
+        let g = 0;
+        while (cur && cur !== id && g++ < 30) {
+          const fo = folderById.get(cur);
+          if (!fo) break;
+          suffix.unshift(fo.name);
+          cur = fo.parent_id;
         }
-        for (const fileRow of subFiles) {
+        return [...baseRel, ...suffix];
+      };
+
+      const folderChanId = folder.channel_id ? Number(folder.channel_id) : null;
+      let movedAnySynced = false;
+      for (const fid of subIds) {
+        const targetRelParts = relForSub(fid);
+        const { results: subFiles } = folderChanId
+          ? await db.prepare('SELECT * FROM files WHERE folder_id = ? AND (imported = 1 OR channel_id = ?)').bind(fid, folderChanId).all()
+          : await db.prepare('SELECT * FROM files WHERE folder_id = ? AND imported = 1').bind(fid).all();
+
+        const createdChans = new Set();
+        for (const fileRow of subFiles || []) {
           try {
             const channel = await resolveFileChannel(db, env, fileRow);
+            if (!createdChans.has(channel.id)) {
+              createdChans.add(channel.id);
+              await createFolderInChannel({ env, channel, relParts: targetRelParts }).catch(() => {});
+            }
             const moved = await moveFileInChannel({ env, channel, fileRow, targetRelParts });
             if (moved) {
+              movedAnySynced = true;
               await db
-                .prepare('UPDATE files SET storage_key = ?, storage_meta = ? WHERE id = ?')
+                .prepare('UPDATE files SET storage_key = ?, storage_meta = ?, imported = 1 WHERE id = ?')
                 .bind(moved.storageKey || fileRow.storage_key, JSON.stringify(moved.meta || {}), fileRow.id)
                 .run();
             }
           } catch {}
         }
+        // Also ensure empty bound folders are created at the new remote location
+        if ((!subFiles || !subFiles.length) && folderChanId) {
+          try {
+            const chRow = await db.prepare('SELECT * FROM channels WHERE id = ?').bind(folderChanId).first();
+            if (chRow) {
+              await createFolderInChannel({ env, channel: parseChannelRow(chRow), relParts: targetRelParts }).catch(() => {});
+            }
+          } catch {}
+        }
+      }
+      if (movedAnySynced && Number(folder.imported || 0) !== 1) {
+        await db.prepare('UPDATE folders SET imported = 1 WHERE id = ?').bind(id).run();
       }
     }
     return jsonResponse({ ok: true, folder: { id, name: nextName, parent_id: nextParentId } });

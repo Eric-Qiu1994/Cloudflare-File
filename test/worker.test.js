@@ -2860,6 +2860,10 @@ describe('Cloudflare-File Worker', () => {
         ops.push(['put', decodeURIComponent(init.headers?.['File-Path'] || '')]);
         return new Response(JSON.stringify({ code: 200 }));
       }
+      if (u === 'https://ol-full.mock/api/fs/move') {
+        ops.push(['move', JSON.parse(init.body || '{}')]);
+        return new Response(JSON.stringify({ code: 200 }));
+      }
       throw new Error(`Unexpected OL full sync fetch: ${u}`);
     };
     try {
@@ -2916,6 +2920,35 @@ describe('Cloudflare-File Worker', () => {
       assert.equal(up.file.channel_id, chan.id);
       assert.ok(ops.some(([t, p]) => t === 'put' && p === '/pan/NewSub/hello.txt'));
 
+      // 4b. Moving a nested folder (SubA/LeafDir) to root keeps LeafDir in remote path (/pan/LeafDir, NOT /pan!)
+      const leafDir = await (
+        await worker.fetch(
+          new Request('https://drive.test/api/folders', {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: 'LeafDir', parent_id: newSub.id }),
+          }),
+          env
+        )
+      ).json();
+      const fd2 = new FormData();
+      fd2.append('file', new File(['LEAF-DATA'], 'leaf.txt', { type: 'text/plain' }));
+      fd2.append('folder_id', String(leafDir.id));
+      await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: fd2 }), env);
+      const mvRoot = await worker.fetch(
+        new Request(`https://drive.test/api/folders/${leafDir.id}`, {
+          method: 'PATCH',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ parent_id: null }),
+        }),
+        env
+      );
+      assert.equal(mvRoot.status, 200);
+      assert.ok(
+        ops.some(([t, p]) => t === 'move' && p.src_dir === '/pan/NewSub/LeafDir' && p.dst_dir === '/pan/LeafDir' && p.names[0] === 'leaf.txt'),
+        `Expected move to /pan/LeafDir, got ${JSON.stringify(ops.filter(([t]) => t === 'move'))}`
+      );
+
       // 5. Creating a root folder with explicit channel_id creates it in remote storage
       const directDir = await (
         await worker.fetch(
@@ -2947,8 +2980,8 @@ describe('Cloudflare-File Worker', () => {
       );
       const profAfter = await (await worker.fetch(new Request('https://drive.test/api/profile', { headers: auth }), env)).json();
       const statsAfter = await (await worker.fetch(new Request('https://drive.test/api/admin/stats', { headers: auth }), env)).json();
-      assert.equal(profAfter.stats.files, profBefore.stats.files - 1);
-      assert.equal(statsAfter.stats.files, statsBefore.stats.files - 1);
+      assert.equal(profAfter.stats.files, profBefore.stats.files - 2);
+      assert.equal(statsAfter.stats.files, statsBefore.stats.files - 2);
     } finally {
       globalThis.fetch = origFetch;
     }
