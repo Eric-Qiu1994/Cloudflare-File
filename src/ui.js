@@ -716,6 +716,7 @@ function renderDrive() {
   const cmpStr = (a, b) => String(a || '').localeCompare(String(b || ''), 'zh-CN', { numeric: true, sensitivity: 'base' }) * dirMul;
   const sortedFolders = [...S.folders].sort((a, b) => {
     if (S.sortBy === 'name') return cmpStr(a.name, b.name);
+    if (S.sortBy === 'channel') return cmpStr(a.channel_name || a.channel_type, b.channel_name || b.channel_type);
     if (S.sortBy === 'created_at') return cmpStr(a.created_at, b.created_at);
     return String(a.name || '').localeCompare(String(b.name || ''), 'zh-CN', { numeric: true });
   });
@@ -743,14 +744,20 @@ function renderDrive() {
 
   const rows = pageItems.map(({ kind, item: f }) => {
     if (kind === 'folder') {
+      const fChanBadge = f.channel_type
+        ? \`<span class="\${badgeClass(f.channel_type)}" title="\${esc(f.channel_type)}" style="text-transform:none">\${esc(f.channel_name || f.channel_type)}</span>\`
+        : '-';
       return \`<tr class="drop-target folder-row \${selFolderSet.has(f.id) ? 'selected' : ''}" data-did="\${f.id}" draggable="true" onclick="onItemRowClick(event, 'folder', \${f.id})" ondblclick="goFolder(\${f.id})" oncontextmenu="openCtxMenu(event, 'folder', \${f.id})" ondragstart="dragItemStart(event, 'folder', \${f.id})" ondragover="dragOverTarget(event)" ondragleave="dragLeaveTarget(event)" ondrop="dropToFolder(event, \${f.id})">
       <td>
-        <div class="row" style="gap:6px;flex-wrap:nowrap">
-          <span style="font-weight:600;color:var(--primary);flex:1;min-width:0;word-break:break-all">📁 \${esc(f.name)}</span>
+        <div class="row" style="gap:6px;flex-wrap:nowrap;align-items:flex-start">
+          <div style="flex:1;min-width:0">
+            <div style="font-weight:600;color:var(--primary);word-break:break-all">📁 \${esc(f.name)}</div>
+            \${f.channel_type ? \`<div class="mob-meta">\${fChanBadge}</div>\` : ''}
+          </div>
           <button type="button" class="mob-more" onclick="openBtnCtxMenu(event, 'folder', \${f.id})" title="操作菜单">⋮</button>
         </div>
       </td>
-      <td class="hide-sm">-</td>
+      <td class="hide-sm">\${fChanBadge}</td>
       <td class="hide-sm">-</td>
       <td class="hide-sm muted">\${esc(f.created_at)}</td>
       <td class="muted">-</td>

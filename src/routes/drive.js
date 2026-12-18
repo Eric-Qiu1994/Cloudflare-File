@@ -1807,7 +1807,11 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     if (q) {
       const like = `%${q}%`;
       foldersRes = await db
-        .prepare('SELECT id, name, parent_id, created_at FROM folders WHERE name LIKE ? ORDER BY name ASC')
+        .prepare(
+          `SELECT fo.id, fo.name, fo.parent_id, fo.channel_id, fo.created_at, c.name AS channel_name, c.type AS channel_type
+           FROM folders fo LEFT JOIN channels c ON c.id = fo.channel_id
+           WHERE fo.name LIKE ? ORDER BY fo.name ASC`
+        )
         .bind(like)
         .all();
       filesRes = await db
@@ -1821,7 +1825,11 @@ export async function handleApiRoute(request, env, url, ctx = null) {
         .all();
     } else if (folderId) {
       foldersRes = await db
-        .prepare('SELECT id, name, parent_id, created_at FROM folders WHERE parent_id = ? ORDER BY name ASC')
+        .prepare(
+          `SELECT fo.id, fo.name, fo.parent_id, fo.channel_id, fo.created_at, c.name AS channel_name, c.type AS channel_type
+           FROM folders fo LEFT JOIN channels c ON c.id = fo.channel_id
+           WHERE fo.parent_id = ? ORDER BY fo.name ASC`
+        )
         .bind(folderId)
         .all();
       filesRes = await db
@@ -1835,7 +1843,11 @@ export async function handleApiRoute(request, env, url, ctx = null) {
         .all();
     } else {
       foldersRes = await db
-        .prepare('SELECT id, name, parent_id, created_at FROM folders WHERE parent_id IS NULL ORDER BY name ASC')
+        .prepare(
+          `SELECT fo.id, fo.name, fo.parent_id, fo.channel_id, fo.created_at, c.name AS channel_name, c.type AS channel_type
+           FROM folders fo LEFT JOIN channels c ON c.id = fo.channel_id
+           WHERE fo.parent_id IS NULL ORDER BY fo.name ASC`
+        )
         .all();
       filesRes = await db
         .prepare(
@@ -1851,14 +1863,39 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     const hiddenFolderIds = await getHiddenFolderIds(hiddenIds);
     const breadcrumbs = await getFolderBreadcrumbs(db, folderId);
     const curSync = folderId ? await resolveSyncedFolderInfo(db, folderId) : null;
+    const curSyncChan = curSync?.channelId
+      ? await db.prepare('SELECT id, name, type FROM channels WHERE id = ?').bind(curSync.channelId).first()
+      : null;
+    const visibleFolders = [];
+    for (const rawFo of foldersRes.results || []) {
+      const fid = Number(rawFo.id);
+      if (hiddenFolderIds.has(fid)) continue;
+      let channelId = rawFo.channel_id ? Number(rawFo.channel_id) : null;
+      let channelName = rawFo.channel_name || '';
+      let channelType = rawFo.channel_type || '';
+      if (!channelType && curSyncChan) {
+        channelId = Number(curSyncChan.id);
+        channelName = curSyncChan.name;
+        channelType = curSyncChan.type;
+      } else if (!channelType) {
+        const sample = await db
+          .prepare('SELECT f.channel_id, f.channel_type, c.name AS channel_name FROM files f LEFT JOIN channels c ON c.id = f.channel_id WHERE f.folder_id = ? LIMIT 1')
+          .bind(fid)
+          .first();
+        if (sample?.channel_type) {
+          channelId = sample.channel_id ? Number(sample.channel_id) : null;
+          channelName = sample.channel_name || sample.channel_type;
+          channelType = sample.channel_type;
+        }
+      }
+      visibleFolders.push({ ...rawFo, id: fid, channel_id: channelId, channel_name: channelName, channel_type: channelType });
+    }
     return jsonResponse({
       ok: true,
       folder_id: folderId,
       current_channel_id: curSync?.channelId || null,
       breadcrumbs,
-      folders: (foldersRes.results || [])
-        .map((f) => ({ ...f, id: Number(f.id) }))
-        .filter((f) => !hiddenFolderIds.has(f.id)),
+      folders: visibleFolders,
       files: (filesRes.results || []).map((f) => ({
         ...f,
         id: Number(f.id),
