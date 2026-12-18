@@ -24,6 +24,7 @@ import {
   downloadFromChannel,
   listChannelFiles,
   moveFileInChannel,
+  moveFolderInChannel,
   parseChannelRow,
   removeFromChannel,
   renameFileInChannel,
@@ -1695,8 +1696,23 @@ export async function handleApiRoute(request, env, url, ctx = null) {
         }
       }
     }
+    const oldParentId = folder.parent_id ? Number(folder.parent_id) : null;
+    const oldParentRel = oldParentId ? await getSyncedRelParts(db, oldParentId) : [];
+    const oldRel = [...oldParentRel, folder.name];
+    const oldFullChain = [];
+    {
+      let c = oldParentId, g = 0;
+      while (c && g++ < 30) {
+        const pf = await db.prepare('SELECT id, name, parent_id FROM folders WHERE id = ?').bind(c).first();
+        if (!pf) break;
+        oldFullChain.unshift(pf.name);
+        c = pf.parent_id ? Number(pf.parent_id) : null;
+      }
+      oldFullChain.push(folder.name);
+    }
+
     await db.prepare('UPDATE folders SET name = ?, parent_id = ? WHERE id = ?').bind(nextName, nextParentId, id).run();
-    if (nextName !== folder.name || nextParentId !== (folder.parent_id ? Number(folder.parent_id) : null)) {
+    if (nextName !== folder.name || nextParentId !== oldParentId) {
       const { results: allFolders } = await db.prepare('SELECT id, name, parent_id, imported, channel_id FROM folders').all();
       const folderById = new Map();
       const childrenByParent = new Map();
@@ -1734,17 +1750,60 @@ export async function handleApiRoute(request, env, url, ctx = null) {
       };
 
       const folderChanId = folder.channel_id ? Number(folder.channel_id) : null;
-      let movedAnySynced = false;
+      // Collect candidate channels and try native folder move first (moves the folder itself in 1 call!)
+      const chanMap = new Map();
+      if (folderChanId) {
+        const chRow = await db.prepare('SELECT * FROM channels WHERE id = ?').bind(folderChanId).first();
+        if (chRow) chanMap.set(folderChanId, parseChannelRow(chRow));
+      }
+      const subFilesByFid = new Map();
       for (const fid of subIds) {
-        const targetRelParts = relForSub(fid);
         const { results: subFiles } = folderChanId
           ? await db.prepare('SELECT * FROM files WHERE folder_id = ? AND (imported = 1 OR channel_id = ?)').bind(fid, folderChanId).all()
           : await db.prepare('SELECT * FROM files WHERE folder_id = ? AND imported = 1').bind(fid).all();
+        subFilesByFid.set(fid, subFiles || []);
+        for (const fr of subFiles || []) {
+          if (fr.channel_id && !chanMap.has(Number(fr.channel_id))) {
+            const ch = await resolveFileChannel(db, env, fr).catch(() => null);
+            if (ch?.id) chanMap.set(Number(ch.id), ch);
+          }
+        }
+      }
 
+      const nativelyMovedChans = new Set();
+      let movedAnySynced = false;
+      for (const [cid, channel] of chanMap.entries()) {
+        let movedFolder = await moveFolderInChannel({ env, channel, oldRelParts: oldRel, newRelParts: baseRel }).catch(() => null);
+        if (!movedFolder && oldFullChain.join('/') !== oldRel.join('/')) {
+          movedFolder = await moveFolderInChannel({ env, channel, oldRelParts: oldFullChain, newRelParts: baseRel }).catch(() => null);
+        }
+        if (movedFolder?.ok) {
+          nativelyMovedChans.add(cid);
+          movedAnySynced = true;
+          if (movedFolder.oldPrefix && movedFolder.newPrefix) {
+            const oldPfx = `${movedFolder.oldPrefix}/`;
+            const newPfx = `${movedFolder.newPrefix}/`;
+            for (const fid of subIds) {
+              for (const fr of subFilesByFid.get(fid) || []) {
+                if (Number(fr.channel_id || 0) === cid && String(fr.storage_key || '').startsWith(oldPfx)) {
+                  const nextKey = newPfx + String(fr.storage_key).slice(oldPfx.length);
+                  await db.prepare('UPDATE files SET storage_key = ?, imported = 1 WHERE id = ?').bind(nextKey, fr.id).run();
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // Fallback per-file move for channels without native moveFolder (e.g. OpenList/Baidu/WebDAV/Yandex)
+      for (const fid of subIds) {
+        const targetRelParts = relForSub(fid);
+        const subFiles = subFilesByFid.get(fid) || [];
         const createdChans = new Set();
-        for (const fileRow of subFiles || []) {
+        for (const fileRow of subFiles) {
           try {
             const channel = await resolveFileChannel(db, env, fileRow);
+            if (channel?.id && nativelyMovedChans.has(Number(channel.id))) continue;
             if (!createdChans.has(channel.id)) {
               createdChans.add(channel.id);
               await createFolderInChannel({ env, channel, relParts: targetRelParts }).catch(() => {});
@@ -1759,14 +1818,9 @@ export async function handleApiRoute(request, env, url, ctx = null) {
             }
           } catch {}
         }
-        // Also ensure empty bound folders are created at the new remote location
-        if ((!subFiles || !subFiles.length) && folderChanId) {
-          try {
-            const chRow = await db.prepare('SELECT * FROM channels WHERE id = ?').bind(folderChanId).first();
-            if (chRow) {
-              await createFolderInChannel({ env, channel: parseChannelRow(chRow), relParts: targetRelParts }).catch(() => {});
-            }
-          } catch {}
+        if (!subFiles.length && folderChanId && !nativelyMovedChans.has(folderChanId)) {
+          const ch = chanMap.get(folderChanId);
+          if (ch) await createFolderInChannel({ env, channel: ch, relParts: targetRelParts }).catch(() => {});
         }
       }
       if (movedAnySynced && Number(folder.imported || 0) !== 1) {

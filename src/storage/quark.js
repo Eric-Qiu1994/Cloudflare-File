@@ -303,3 +303,42 @@ export async function createFolder({ channel, relParts = [] }) {
   }
   return { ok: true, fid: pdir };
 }
+
+export async function moveFolder({ channel, oldRelParts = [], newRelParts = [] }) {
+  const cfg = channel.config;
+  if (!cfg.cookie || !oldRelParts.length || !newRelParts.length) return null;
+  const rootFid = String(cfg.rootFolderId || '0').trim() || '0';
+  let folderFid = rootFid;
+  for (const part of oldRelParts) {
+    const listRes = await fetch(
+      `${API_BASE}/file/sort?pr=ucpro&fr=pc&pdir_fid=${encodeURIComponent(folderFid)}&_page=1&_size=200`,
+      { headers: quarkHeaders(cfg) }
+    );
+    const listData = await listRes.json().catch(() => ({}));
+    const found = (listData.data?.list || []).find((x) => x.dir && x.file_name === part);
+    if (!found?.fid) return null;
+    folderFid = found.fid;
+  }
+  const hdrs = { ...quarkHeaders(cfg), 'Content-Type': 'application/json' };
+  const oldParent = oldRelParts.slice(0, -1).join('/');
+  const newParentParts = newRelParts.slice(0, -1);
+  if (oldParent !== newParentParts.join('/')) {
+    const toPdir = newParentParts.length ? (await createFolder({ channel, relParts: newParentParts }))?.fid || rootFid : rootFid;
+    const mvRes = await fetch(`${API_BASE}/file/move?pr=ucpro&fr=pc&uc_param_str=`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({ action_type: 1, to_pdir_fid: toPdir, filelist: [folderFid], exclude_fids: [] }),
+    });
+    if (!mvRes.ok) throw new Error(`夸克网盘移动文件夹失败 (${mvRes.status})`);
+  }
+  const oldName = oldRelParts[oldRelParts.length - 1];
+  const newName = newRelParts[newRelParts.length - 1];
+  if (oldName !== newName) {
+    await fetch(`${API_BASE}/file/rename?pr=ucpro&fr=pc&uc_param_str=`, {
+      method: 'POST',
+      headers: hdrs,
+      body: JSON.stringify({ fid: folderFid, file_name: newName }),
+    });
+  }
+  return { ok: true, idBased: true };
+}

@@ -2986,4 +2986,96 @@ describe('Cloudflare-File Worker', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('natively moves Google Drive folder itself to root instead of dumping files and leaving folder behind', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    const gdChan = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/admin/channels', {
+          method: 'POST',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            name: 'Google存储',
+            type: 'gdrive',
+            config: { clientId: 'cid', clientSecret: 'csec', refreshToken: 'rtok' },
+          }),
+        }),
+        env
+      )
+    ).json();
+
+    const patches = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = async (url, init = {}) => {
+      const u = String(url);
+      if (u === 'https://oauth2.googleapis.com/token') {
+        return new Response(JSON.stringify({ access_token: 'gd_tok' }));
+      }
+      if (u.startsWith('https://www.googleapis.com/drive/v3/files?q=')) {
+        const q = decodeURIComponent(new URL(u).searchParams.get('q') || '');
+        if (q.includes("name='刷机操作'")) return new Response(JSON.stringify({ files: [{ id: 'gd_folder_flash' }] }));
+        if (q.includes("name='音源'") && q.includes("'gd_folder_flash' in parents")) {
+          return new Response(JSON.stringify({ files: [{ id: 'gd_folder_audio' }] }));
+        }
+        return new Response(JSON.stringify({ files: [] }));
+      }
+      if (u.startsWith('https://www.googleapis.com/drive/v3/files/gd_folder_audio') && (!init.method || init.method === 'GET')) {
+        return new Response(JSON.stringify({ id: 'gd_folder_audio', parents: ['gd_folder_flash'] }));
+      }
+      if (u.startsWith('https://www.googleapis.com/drive/v3/files/gd_folder_audio') && init.method === 'PATCH') {
+        patches.push({ url: u, body: JSON.parse(init.body || '{}') });
+        return new Response(JSON.stringify({ id: 'gd_folder_audio', name: '音源' }));
+      }
+      throw new Error(`Unexpected GDrive folder move fetch: ${init.method || 'GET'} ${u}`);
+    };
+    try {
+      const flashDir = await (
+        await worker.fetch(
+          new Request('https://drive.test/api/folders', {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: '刷机操作', parent_id: null, channel_id: gdChan.id }),
+          }),
+          env
+        )
+      ).json();
+      const audioDir = await (
+        await worker.fetch(
+          new Request('https://drive.test/api/folders', {
+            method: 'POST',
+            headers: { ...auth, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name: '音源', parent_id: flashDir.id, channel_id: gdChan.id }),
+          }),
+          env
+        )
+      ).json();
+
+      const mvRes = await worker.fetch(
+        new Request(`https://drive.test/api/folders/${audioDir.id}`, {
+          method: 'PATCH',
+          headers: { ...auth, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ parent_id: null }),
+        }),
+        env
+      );
+      assert.equal(mvRes.status, 200);
+      assert.equal(patches.length, 1);
+      assert.ok(patches[0].url.includes('addParents=root'));
+      assert.ok(patches[0].url.includes('removeParents=gd_folder_flash'));
+      assert.equal(patches[0].body.name, '音源');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
 });

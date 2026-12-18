@@ -259,3 +259,44 @@ export async function createFolder({ channel, relParts = [] }) {
   }
   return { ok: true, fileId: parentId };
 }
+
+export async function moveFolder({ channel, oldRelParts = [], newRelParts = [] }) {
+  const cfg = channel.config;
+  if (!cfg.refreshToken || !oldRelParts.length || !newRelParts.length) return null;
+  const token = await getAccessToken(cfg);
+  const driveId = await getDriveId(token, cfg);
+  const rootId = String(cfg.rootFolderId || 'root').trim() || 'root';
+  let folderId = rootId;
+  for (const part of oldRelParts) {
+    const listRes = await fetch(`${API_BASE}/adrive/v1.0/openFile/list`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ drive_id: driveId, parent_file_id: folderId, limit: 100 }),
+    });
+    const listData = await listRes.json().catch(() => ({}));
+    const found = (listData.items || []).find((x) => x.type === 'folder' && x.name === part);
+    if (!found?.file_id) return null;
+    folderId = found.file_id;
+  }
+  const oldParent = oldRelParts.slice(0, -1).join('/');
+  const newParentParts = newRelParts.slice(0, -1);
+  if (oldParent !== newParentParts.join('/')) {
+    const toParentId = newParentParts.length ? (await createFolder({ channel, relParts: newParentParts }))?.fileId || rootId : rootId;
+    const mvRes = await fetch(`${API_BASE}/adrive/v1.0/openFile/move`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ drive_id: driveId, file_id: folderId, to_parent_file_id: toParentId }),
+    });
+    if (!mvRes.ok) throw new Error(`阿里云盘移动文件夹失败 (${mvRes.status})`);
+  }
+  const oldName = oldRelParts[oldRelParts.length - 1];
+  const newName = newRelParts[newRelParts.length - 1];
+  if (oldName !== newName) {
+    await fetch(`${API_BASE}/adrive/v1.0/openFile/update`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ drive_id: driveId, file_id: folderId, name: newName }),
+    });
+  }
+  return { ok: true, idBased: true };
+}

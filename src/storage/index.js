@@ -175,3 +175,13 @@ export async function createFolderInChannel({ env, channel, relParts = [] }) {
   if (!cleanParts.length) return null;
   return adapter.createFolder({ env, channel, relParts: cleanParts });
 }
+
+export async function moveFolderInChannel({ env, channel, oldRelParts = [], newRelParts = [] }) {
+  const adapter = ADAPTERS[channel?.type];
+  if (!adapter || typeof adapter.moveFolder !== 'function') return null;
+  const cleanOld = (oldRelParts || []).map((p) => String(p || '').trim()).filter(Boolean);
+  const cleanNew = (newRelParts || []).map((p) => String(p || '').trim()).filter(Boolean);
+  if (!cleanOld.length || !cleanNew.length) return null;
+  if (cleanOld.join('/') === cleanNew.join('/')) return { ok: true, idBased: true };
+  return adapter.moveFolder({ env, channel, oldRelParts: cleanOld, newRelParts: cleanNew });
+}

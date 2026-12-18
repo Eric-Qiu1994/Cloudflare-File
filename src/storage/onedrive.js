@@ -358,3 +358,25 @@ export async function createFolder({ channel, relParts = [] }) {
   }
   return { ok: true };
 }
+
+export async function moveFolder({ channel, oldRelParts = [], newRelParts = [] }) {
+  const cfg = channel.config;
+  if (!cfg.refreshToken || !oldRelParts.length || !newRelParts.length) return null;
+  const token = await getAccessToken(cfg);
+  const { graph } = endpoints(cfg);
+  const oldPath = fullPath(cfg, oldRelParts.join('/'));
+  const newParentParts = newRelParts.slice(0, -1);
+  if (newParentParts.length) await createFolder({ channel, relParts: newParentParts }).catch(() => {});
+  const dstDir = fullPath(cfg, newParentParts.join('/'));
+  const parentPath = dstDir ? `/drive/root:/${encodeGraphPath(dstDir)}` : '/drive/root';
+  const newName = newRelParts[newRelParts.length - 1];
+  const res = await fetch(`${graph}/me/drive/root:/${encodeGraphPath(oldPath)}`, {
+    method: 'PATCH',
+    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ name: newName, parentReference: { path: parentPath } }),
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`OneDrive 移动文件夹失败 (${res.status})`);
+  const newPath = fullPath(cfg, newRelParts.join('/'));
+  return { ok: true, oldPrefix: oldPath, newPrefix: newPath };
+}
