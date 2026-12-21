@@ -431,6 +431,7 @@ describe('Cloudflare-File Worker', () => {
     );
     const { share } = await shRes.json();
     assert.equal(share.has_password, true);
+    assert.equal(share.share_url_with_pwd, `/s/${share.code}?pwd=secret`);
 
     // Public view share metadata -> increments views
     const infoRes = await worker.fetch(new Request(`https://drive.test/api/share/${share.code}`), env);

@@ -3396,6 +3396,7 @@ export async function handleApiRoute(request, env, url, ctx = null) {
         has_password: Boolean(password),
         expires_at: expiresAt,
         share_url: `/s/${code}`,
+        share_url_with_pwd: password ? `/s/${code}?pwd=${encodeURIComponent(password)}` : `/s/${code}`,
         created_at: now,
       },
     });

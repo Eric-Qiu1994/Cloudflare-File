@@ -317,6 +317,7 @@ async function renderPublicShare(code) {
     const data = await api('/api/share/' + encodeURIComponent(code));
     let sh = data.share;
     let shareToken = '';
+    const urlPwd = new URLSearchParams(location.search).get('pwd') || '';
     const loadSubfolder = async (fid) => {
       try {
         const qs = new URLSearchParams();
@@ -328,6 +329,26 @@ async function renderPublicShare(code) {
       } catch (e) { toast(e.message); }
     };
     window._openShareFolder = loadSubfolder;
+    const verifySharePwd = async (pwd, isAuto = false) => {
+      try {
+        const r = await api('/api/share/' + encodeURIComponent(code) + '/verify', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: pwd })
+        });
+        shareToken = r.share_token;
+        if (sh.type === 'folder') {
+          await loadSubfolder(sh.folder.id);
+          if (!isAuto) toast('验证成功');
+          return true;
+        }
+        if (!isAuto) toast('验证成功');
+        draw();
+        return true;
+      } catch (e) {
+        toast(isAuto ? '链接中的提取密码无效，请手动输入' : e.message);
+        return false;
+      }
+    };
     const draw = () => {
       const unlocked = !sh.requires_password || Boolean(shareToken);
       const isFolder = sh.type === 'folder';
@@ -391,24 +412,17 @@ async function renderPublicShare(code) {
           </div>
         </div>\`;
       if (!unlocked) {
-        $('#verifyBtn').onclick = async () => {
-          try {
-            const r = await api('/api/share/' + encodeURIComponent(code) + '/verify', {
-              method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ password: $('#sharePwd').value })
-            });
-            shareToken = r.share_token;
-            if (isFolder) {
-              await loadSubfolder(sh.folder.id);
-              toast('验证成功');
-              return;
-            }
-            toast('验证成功');
-            draw();
-          } catch (e) { toast(e.message); }
-        };
+        const pwdInp = $('#sharePwd');
+        if (pwdInp) {
+          pwdInp.onkeydown = (e) => { if (e.key === 'Enter') $('#verifyBtn')?.click(); };
+        }
+        $('#verifyBtn').onclick = () => verifySharePwd($('#sharePwd').value, false);
       }
     };
+    if (sh.requires_password && urlPwd) {
+      const ok = await verifySharePwd(urlPwd, true);
+      if (ok) return;
+    }
     draw();
   } catch (e) {
     $('#app').innerHTML = \`<header class="grad"><div class="brand" onclick="location.href='/'">☁️ \${esc(S.siteTitle)}</div></header><div class="wrap" style="max-width:520px"><div class="card"><h3>无法访问分享</h3><p class="muted">\${esc(e.message)}</p></div></div>\`;
@@ -3094,8 +3108,19 @@ window.openShareModal = (targetId, name, kind = 'file') => {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body)
       });
-      const full = location.origin + r.share.share_url;
-      $('#shRes').innerHTML = \`<div class="stat"><div class="k">分享链接已生成</div><div style="margin-top:6px;word-break:break-all"><a href="\${full}" target="_blank">\${full}</a></div><button class="btn btn-sm" style="margin-top:8px" onclick="copyText('\${full}')">复制链接</button></div>\`;
+      const plainUrl = location.origin + r.share.share_url;
+      const pwdUrl = location.origin + (r.share.share_url_with_pwd || r.share.share_url);
+      const hasPwd = Boolean(r.share.has_password);
+      $('#shRes').innerHTML = hasPwd
+        ? \`<div class="stat">
+            <div class="k">直达分享链接（已带密码，打开自动提取）</div>
+            <div style="margin-top:6px;word-break:break-all"><a href="\${esc(pwdUrl)}" target="_blank">\${esc(pwdUrl)}</a></div>
+            <div class="row" style="margin-top:8px;gap:8px">
+              <button class="btn btn-sm" onclick="copyText('\${esc(pwdUrl)}')">复制含密码链接</button>
+              <button class="btn btn-sm btn-ghost" onclick="copyText('\${esc(plainUrl)}')">仅复制普通链接</button>
+            </div>
+          </div>\`
+        : \`<div class="stat"><div class="k">分享链接已生成</div><div style="margin-top:6px;word-break:break-all"><a href="\${esc(plainUrl)}" target="_blank">\${esc(plainUrl)}</a></div><button class="btn btn-sm" style="margin-top:8px" onclick="copyText('\${esc(plainUrl)}')">复制链接</button></div>\`;
       toast('分享创建成功');
     } catch (e) { toast(e.message); }
   };
