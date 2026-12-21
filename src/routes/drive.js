@@ -716,6 +716,18 @@ export async function processPendingCopyTasks(env, ctx = null) {
   }
 }
 
+async function checkUploadAllowedExt(db, origName) {
+  const raw = String(await getSetting(db, 'upload_allowed_ext', '') || '').trim();
+  if (!raw) return null;
+  const allowed = new Set(raw.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean));
+  if (!allowed.size) return null;
+  const ext = getExtension(origName);
+  if (!ext || !allowed.has(ext)) {
+    return `仅允许上传以下格式的文件：${[...allowed].join(', ')}`;
+  }
+  return null;
+}
+
 export async function handleApiRoute(request, env, url, ctx = null) {
   const db = env.DB;
   const path = url.pathname;
@@ -2008,6 +2020,8 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     if (ext && BLOCKED_EXTENSIONS.has(ext)) {
       return jsonResponse({ ok: false, error: '不允许创建该后缀的危险文件' }, 400);
     }
+    const extNotAllowed = await checkUploadAllowedExt(db, origName);
+    if (extNotAllowed) return jsonResponse({ ok: false, error: extNotAllowed }, 400);
     const content = typeof body?.content === 'string' ? body.content : '';
     const bytes = new TextEncoder().encode(content);
     const maxMb = parseMaxMb(await getSetting(db, 'api_max_mb', '100'), 100);
@@ -2288,6 +2302,10 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     const ext = getExtension(origName);
     if (ext && BLOCKED_EXTENSIONS.has(ext)) {
       return jsonResponse({ ok: false, error: '不允许上传该后缀文件' }, 400);
+    }
+    if (!String(body?.fingerprint || '').startsWith('copy:')) {
+      const extNotAllowed = await checkUploadAllowedExt(db, origName);
+      if (extNotAllowed) return jsonResponse({ ok: false, error: extNotAllowed }, 400);
     }
     const channelId = body?.channel_id ? Number(body.channel_id) : null;
     const folderId = body?.folder_id ? Number(body.folder_id) || null : null;
@@ -2668,6 +2686,10 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     if (ext && BLOCKED_EXTENSIONS.has(ext)) {
       return jsonResponse({ ok: false, error: '不允许上传该后缀文件' }, 400);
     }
+    if (!String(body?.fingerprint || '').startsWith('copy:')) {
+      const extNotAllowed = await checkUploadAllowedExt(db, origName);
+      if (extNotAllowed) return jsonResponse({ ok: false, error: extNotAllowed }, 400);
+    }
     const channelId = body?.channel_id ? Number(body.channel_id) : null;
     let channel;
     try {
@@ -2867,6 +2889,8 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     const bytes = new Uint8Array(await uploaded.arrayBuffer());
     const validationErr = validateUploadFile(origName, bytes.byteLength, { maxMb, allowedExt: '' });
     if (validationErr) return jsonResponse({ ok: false, error: validationErr.error }, validationErr.status);
+    const extNotAllowed = await checkUploadAllowedExt(db, origName);
+    if (extNotAllowed) return jsonResponse({ ok: false, error: extNotAllowed }, 400);
 
     const folderIdRaw = formData.get('folder_id');
     const folderId = folderIdRaw ? Number(folderIdRaw) || null : null;
@@ -3883,6 +3907,10 @@ export async function handleApiRoute(request, env, url, ctx = null) {
       if (body?.editable_ext !== undefined) {
         const cleanEdit = String(body.editable_ext).toLowerCase().replace(/[^a-z0-9,]/g, '');
         await setSetting(db, 'editable_ext', cleanEdit);
+      }
+      if (body?.upload_allowed_ext !== undefined) {
+        const cleanUpload = String(body.upload_allowed_ext).toLowerCase().replace(/[^a-z0-9,]/g, '');
+        await setSetting(db, 'upload_allowed_ext', cleanUpload);
       }
       if (body?.api_max_mb !== undefined) {
         const maxMb = parseMaxMb(body.api_max_mb, 0);

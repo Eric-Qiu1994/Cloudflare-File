@@ -3413,6 +3413,8 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
       panelHtml = \`<h3 style="margin:0 0 12px">系统基础设置</h3>
         <form id="sysCfgForm" style="max-width:600px">
           <label>站点名称</label><input id="cTitle" value="\${esc(cfg.site_title||'')}">
+          <label>允许上传的文件格式（英文逗号分隔，如 jpg,png,pdf,zip,mp4；留空表示不限制）</label>
+          <input id="cUploadExt" value="\${esc(cfg.upload_allowed_ext||'')}" placeholder="留空表示允许全部安全格式，例如：jpg,png,pdf,zip,mp4">
           <label>允许在线编辑的文件后缀（英文逗号分隔，如 txt,md,json,key,conf；留空则关闭在线编辑）</label>
           <input id="cEditExt" value="\${esc(cfg.editable_ext||'')}" placeholder="txt,md,json,yml,yaml,key,conf,log">
           <label>单分片上传大小（除 R2 外，MB，5–60，默认 30；R2 固定 5 MB，OneDrive/GDrive 自动对齐基数）</label>
@@ -3612,6 +3614,7 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
             method: 'PUT', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
               site_title: $('#cTitle').value,
+              upload_allowed_ext: $('#cUploadExt').value,
               editable_ext: $('#cEditExt').value,
               onedrive_chunk_mb: Number($('#cOdChunk').value),
               copy_chunk_mb: Number($('#cCopyChunk').value)

@@ -3078,4 +3078,64 @@ describe('Cloudflare-File Worker', () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it('enforces admin-configured upload_allowed_ext on uploads and multipart init', async () => {
+    const login = await (
+      await worker.fetch(
+        new Request('https://drive.test/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ username: 'admin', password: env.ADMIN_PASSWORD }),
+        }),
+        env
+      )
+    ).json();
+    const auth = { Authorization: `Bearer ${login.token}` };
+
+    const setRes = await worker.fetch(
+      new Request('https://drive.test/api/admin/settings', {
+        method: 'PUT',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upload_allowed_ext: 'png, txt' }),
+      }),
+      env
+    );
+    assert.equal(setRes.status, 200);
+
+    // Disallowed extension blocked on normal upload & multipart init
+    const badFd = new FormData();
+    badFd.append('file', new File(['ZIPDATA'], 'archive.zip', { type: 'application/zip' }));
+    const badUp = await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: badFd }), env);
+    assert.equal(badUp.status, 400);
+
+    const badMp = await worker.fetch(
+      new Request('https://drive.test/api/files/multipart/init', {
+        method: 'POST',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: 'movie.mp4', size: 10 * 1024 * 1024 }),
+      }),
+      env
+    );
+    assert.equal(badMp.status, 400);
+
+    // Whitelisted extension succeeds
+    const okFd = new FormData();
+    okFd.append('file', new File(['OK-TXT'], 'note.txt', { type: 'text/plain' }));
+    const okUp = await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: okFd }), env);
+    assert.equal(okUp.status, 200);
+
+    // Clear restriction -> .zip allowed again
+    await worker.fetch(
+      new Request('https://drive.test/api/admin/settings', {
+        method: 'PUT',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upload_allowed_ext: '' }),
+      }),
+      env
+    );
+    const okZipFd = new FormData();
+    okZipFd.append('file', new File(['ZIPDATA'], 'archive.zip', { type: 'application/zip' }));
+    const okZip = await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: okZipFd }), env);
+    assert.equal(okZip.status, 200);
+  });
 });
