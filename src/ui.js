@@ -3440,6 +3440,8 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
           <label>站点名称</label><input id="cTitle" value="\${esc(cfg.site_title||'')}">
           <label>允许上传的文件格式（英文逗号分隔，如 jpg,png,pdf,zip,mp4；留空表示不限制）</label>
           <input id="cUploadExt" value="\${esc(cfg.upload_allowed_ext||'')}" placeholder="留空表示允许全部安全格式，例如：jpg,png,pdf,zip,mp4">
+          <label>不允许上传的文件格式（英文逗号分隔，如 exe,bat,zip；优先级高于允许列表）</label>
+          <input id="cBlockedExt" value="\${esc(cfg.upload_blocked_ext||'')}" placeholder="留空表示无额外禁止项，例如：exe,bat,msi,torrent">
           <label>允许在线编辑的文件后缀（英文逗号分隔，如 txt,md,json,key,conf；留空则关闭在线编辑）</label>
           <input id="cEditExt" value="\${esc(cfg.editable_ext||'')}" placeholder="txt,md,json,yml,yaml,key,conf,log">
           <label>单分片上传大小（除 R2 外，MB，5–60，默认 30；R2 固定 5 MB，OneDrive/GDrive 自动对齐基数）</label>
@@ -3640,6 +3642,7 @@ curl -X DELETE "\${apiUrl}?id=1" -H "Authorization: Bearer \${esc(cfg.api_token|
             body: JSON.stringify({
               site_title: $('#cTitle').value,
               upload_allowed_ext: $('#cUploadExt').value,
+              upload_blocked_ext: $('#cBlockedExt').value,
               editable_ext: $('#cEditExt').value,
               onedrive_chunk_mb: Number($('#cOdChunk').value),
               copy_chunk_mb: Number($('#cCopyChunk').value)

@@ -717,11 +717,18 @@ export async function processPendingCopyTasks(env, ctx = null) {
 }
 
 async function checkUploadAllowedExt(db, origName) {
+  const ext = getExtension(origName);
+  const blockedRaw = String(await getSetting(db, 'upload_blocked_ext', '') || '').trim();
+  if (blockedRaw && ext) {
+    const blocked = new Set(blockedRaw.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean));
+    if (blocked.has(ext)) {
+      return `不允许上传 .${ext} 格式的文件`;
+    }
+  }
   const raw = String(await getSetting(db, 'upload_allowed_ext', '') || '').trim();
   if (!raw) return null;
   const allowed = new Set(raw.toLowerCase().split(',').map((s) => s.trim()).filter(Boolean));
   if (!allowed.size) return null;
-  const ext = getExtension(origName);
   if (!ext || !allowed.has(ext)) {
     return `仅允许上传以下格式的文件：${[...allowed].join(', ')}`;
   }
@@ -3912,6 +3919,10 @@ export async function handleApiRoute(request, env, url, ctx = null) {
       if (body?.upload_allowed_ext !== undefined) {
         const cleanUpload = String(body.upload_allowed_ext).toLowerCase().replace(/[^a-z0-9,]/g, '');
         await setSetting(db, 'upload_allowed_ext', cleanUpload);
+      }
+      if (body?.upload_blocked_ext !== undefined) {
+        const cleanBlocked = String(body.upload_blocked_ext).toLowerCase().replace(/[^a-z0-9,]/g, '');
+        await setSetting(db, 'upload_blocked_ext', cleanBlocked);
       }
       if (body?.api_max_mb !== undefined) {
         const maxMb = parseMaxMb(body.api_max_mb, 0);

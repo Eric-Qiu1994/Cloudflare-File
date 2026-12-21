@@ -3138,5 +3138,24 @@ describe('Cloudflare-File Worker', () => {
     okZipFd.append('file', new File(['ZIPDATA'], 'archive.zip', { type: 'application/zip' }));
     const okZip = await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: okZipFd }), env);
     assert.equal(okZip.status, 200);
+
+    // Blacklist upload_blocked_ext blocks listed extension even if in whitelist
+    await worker.fetch(
+      new Request('https://drive.test/api/admin/settings', {
+        method: 'PUT',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upload_allowed_ext: 'txt,zip', upload_blocked_ext: 'zip, mp4' }),
+      }),
+      env
+    );
+    const blkZipFd = new FormData();
+    blkZipFd.append('file', new File(['ZIPDATA'], 'blocked.zip', { type: 'application/zip' }));
+    const blkZip = await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: blkZipFd }), env);
+    assert.equal(blkZip.status, 400);
+
+    const stillOkTxtFd = new FormData();
+    stillOkTxtFd.append('file', new File(['OK-TXT'], 'still-ok.txt', { type: 'text/plain' }));
+    const stillOkTxt = await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: stillOkTxtFd }), env);
+    assert.equal(stillOkTxt.status, 200);
   });
 });
