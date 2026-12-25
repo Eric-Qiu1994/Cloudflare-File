@@ -2023,10 +2023,6 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     if (!origName || origName === '.' || origName === '..') {
       return jsonResponse({ ok: false, error: '请输入有效的文件名' }, 400);
     }
-    const ext = getExtension(origName);
-    if (ext && BLOCKED_EXTENSIONS.has(ext)) {
-      return jsonResponse({ ok: false, error: '不允许创建该后缀的危险文件' }, 400);
-    }
     const extNotAllowed = await checkUploadAllowedExt(db, origName);
     if (extNotAllowed) return jsonResponse({ ok: false, error: extNotAllowed }, 400);
     const content = typeof body?.content === 'string' ? body.content : '';
@@ -2305,10 +2301,6 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     const size = Number(body?.size || 0);
     if (!origName || size <= 0) {
       return jsonResponse({ ok: false, error: '无效的文件名或文件大小' }, 400);
-    }
-    const ext = getExtension(origName);
-    if (ext && BLOCKED_EXTENSIONS.has(ext)) {
-      return jsonResponse({ ok: false, error: '不允许上传该后缀文件' }, 400);
     }
     if (!String(body?.fingerprint || '').startsWith('copy:')) {
       const extNotAllowed = await checkUploadAllowedExt(db, origName);
@@ -2689,10 +2681,6 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     if (!origName || size <= 0 || !/^[a-f0-9]{64}$/.test(oid)) {
       return jsonResponse({ ok: false, error: '无效的文件名、大小或 SHA-256 oid' }, 400);
     }
-    const ext = getExtension(origName);
-    if (ext && BLOCKED_EXTENSIONS.has(ext)) {
-      return jsonResponse({ ok: false, error: '不允许上传该后缀文件' }, 400);
-    }
     if (!String(body?.fingerprint || '').startsWith('copy:')) {
       const extNotAllowed = await checkUploadAllowedExt(db, origName);
       if (extNotAllowed) return jsonResponse({ ok: false, error: extNotAllowed }, 400);
@@ -2894,7 +2882,7 @@ export async function handleApiRoute(request, env, url, ctx = null) {
     const overrideName = formData.get('override_name');
     const origName = safeBaseName((typeof overrideName === 'string' && overrideName.trim()) ? overrideName.trim() : (uploaded.name || 'file'));
     const bytes = new Uint8Array(await uploaded.arrayBuffer());
-    const validationErr = validateUploadFile(origName, bytes.byteLength, { maxMb, allowedExt: '' });
+    const validationErr = validateUploadFile(origName, bytes.byteLength, { maxMb, allowedExt: '', blockedExt: '' });
     if (validationErr) return jsonResponse({ ok: false, error: validationErr.error }, validationErr.status);
     const extNotAllowed = await checkUploadAllowedExt(db, origName);
     if (extNotAllowed) return jsonResponse({ ok: false, error: extNotAllowed }, 400);
@@ -3258,10 +3246,8 @@ export async function handleApiRoute(request, env, url, ctx = null) {
         if (!candidate || candidate === '.' || candidate === '..') {
           return jsonResponse({ ok: false, error: '请输入有效的文件名' }, 400);
         }
-        const ext = getExtension(candidate);
-        if (ext && BLOCKED_EXTENSIONS.has(ext)) {
-          return jsonResponse({ ok: false, error: '不允许修改为该后缀的危险文件' }, 400);
-        }
+        const extNotAllowed = await checkUploadAllowedExt(db, candidate);
+        if (extNotAllowed) return jsonResponse({ ok: false, error: extNotAllowed }, 400);
         nextOrigName = candidate;
       }
       let curStorageKey = row.storage_key;
@@ -3771,11 +3757,6 @@ export async function handleApiRoute(request, env, url, ctx = null) {
         const relParts = String(entry.path || entry.name || '').split('/').filter(Boolean);
         const origName = safeBaseName(entry.name || relParts[relParts.length - 1] || 'file');
         if (!origName || origName === '.' || origName === '..') {
-          skippedFiles++;
-          continue;
-        }
-        const ext = getExtension(origName);
-        if (ext && BLOCKED_EXTENSIONS.has(ext)) {
           skippedFiles++;
           continue;
         }

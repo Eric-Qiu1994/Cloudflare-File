@@ -3157,5 +3157,21 @@ describe('Cloudflare-File Worker', () => {
     stillOkTxtFd.append('file', new File(['OK-TXT'], 'still-ok.txt', { type: 'text/plain' }));
     const stillOkTxt = await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: stillOkTxtFd }), env);
     assert.equal(stillOkTxt.status, 200);
+
+    // Clear both lists -> .sh and .exe are allowed when System Settings allow all
+    await worker.fetch(
+      new Request('https://drive.test/api/admin/settings', {
+        method: 'PUT',
+        headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ upload_allowed_ext: '', upload_blocked_ext: '' }),
+      }),
+      env
+    );
+    const shFd = new FormData();
+    shFd.append('file', new File(['#!/bin/sh\necho hi'], 'run.sh', { type: 'text/plain' }));
+    assert.equal((await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: shFd }), env)).status, 200);
+    const exeFd = new FormData();
+    exeFd.append('file', new File(['MZ-DEMO'], 'tool.exe', { type: 'application/octet-stream' }));
+    assert.equal((await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: exeFd }), env)).status, 200);
   });
 });

@@ -217,7 +217,7 @@ export function parseMaxMb(raw, fallback = 100) {
   return Math.floor(n); // 0 = unlimited
 }
 
-export function validateUploadFile(origName, size, { maxMb = 100, allowedExt = '' } = {}) {
+export function validateUploadFile(origName, size, { maxMb = 100, allowedExt = '', blockedExt = null } = {}) {
   if (size <= 0) {
     return { status: 413, error: 'File size must be at least 1 byte.' };
   }
@@ -225,8 +225,15 @@ export function validateUploadFile(origName, size, { maxMb = 100, allowedExt = '
     return { status: 413, error: `File size must be between 1 byte and ${maxMb} MB.` };
   }
   const ext = getExtension(origName);
-  if (ext && BLOCKED_EXTENSIONS.has(ext)) {
-    return { status: 400, error: 'File extension is not allowed.' };
+  if (blockedExt === null) {
+    if (ext && BLOCKED_EXTENSIONS.has(ext)) {
+      return { status: 400, error: 'File extension is not allowed.' };
+    }
+  } else if (String(blockedExt).trim() && ext) {
+    const blocked = new Set(String(blockedExt).toLowerCase().split(',').map((s) => s.trim()).filter(Boolean));
+    if (blocked.has(ext)) {
+      return { status: 400, error: `不允许上传 .${ext} 格式的文件` };
+    }
   }
   const trimmed = String(allowedExt || '').trim();
   if (trimmed) {
