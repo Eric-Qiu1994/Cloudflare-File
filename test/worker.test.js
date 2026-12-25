@@ -3093,6 +3093,11 @@ describe('Cloudflare-File Worker', () => {
     ).json();
     const auth = { Authorization: `Bearer ${login.token}` };
 
+    // Default blacklist contains html,htm,svg (blocks .html/.svg until cleared)
+    const defHtmlFd = new FormData();
+    defHtmlFd.append('file', new File(['<script>alert(1)</script>'], 'x.html', { type: 'text/html' }));
+    assert.equal((await worker.fetch(new Request('https://drive.test/api/files/upload', { method: 'POST', headers: auth, body: defHtmlFd }), env)).status, 400);
+
     const setRes = await worker.fetch(
       new Request('https://drive.test/api/admin/settings', {
         method: 'PUT',

@@ -183,7 +183,7 @@ export async function ensureInitialized(env) {
     ['api_token', defaultToken],
     ['api_allowed_ext', ''],
     ['upload_allowed_ext', ''],
-    ['upload_blocked_ext', ''],
+    ['upload_blocked_ext', 'html,htm,svg'],
     ['api_max_mb', '100'],
     ['onedrive_chunk_mb', '30'],
     ['copy_chunk_mb', '10'],
